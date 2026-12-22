@@ -1,0 +1,185 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#06100f">
+  <title>Parts Bin · FastAPI + SQLite inventory</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='16' fill='%2306100f'/%3E%3Cpath d='M14 24l18-10 18 10-18 10z' fill='%232dd4bf'/%3E%3Cpath d='M14 32l18 10 18-10M14 40l18 10 18-10' fill='none' stroke='%235eead4' stroke-width='5' stroke-linejoin='round'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <div class="bg" aria-hidden="true"><i></i><i></i><i></i></div>
+
+  <header class="topbar">
+    <a class="brand" href="/" aria-label="Parts Bin home">
+      <span class="brand-mark" aria-hidden="true">
+        <svg viewBox="0 0 32 32"><path d="M4 10.5 16 4l12 6.5L16 17 4 10.5Z"/><path d="m4 16 12 6.5L28 16M4 21.5 16 28l12-6.5" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linejoin="round"/></svg>
+      </span>
+      <span><b>Parts Bin</b><small>FastAPI · SQLite</small></span>
+    </a>
+    <div class="top-actions">
+      <div class="search-wrap">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="6.5"/><path d="m16 16 5 5"/></svg>
+        <input id="search" type="search" placeholder="Search name, SKU, category…  /" autocomplete="off" aria-label="Search inventory">
+      </div>
+      <span id="connPill" class="pill online"><i></i><span>API online</span></span>
+      <button id="addBtn" class="btn primary" type="button">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
+        Add item
+      </button>
+    </div>
+  </header>
+
+  <main>
+    <section class="hero">
+      <div>
+        <p class="eyebrow"><i></i>Live stock ledger</p>
+        <h1>Every component,<br><em>accounted for.</em></h1>
+        <p class="sub">A real REST API backed by SQLite — stock adjustments run in transactions with a full movement audit trail, served through <code>Minnow</code> on <code>:8086</code>.</p>
+      </div>
+      <div class="hero-meta glass">
+        <span class="tag teal">Python 3.12</span>
+        <span class="tag">FastAPI + Uvicorn</span>
+        <span class="tag amber">SQLite WAL · FK on</span>
+        <p id="lastSync">Waiting for API…</p>
+      </div>
+    </section>
+
+    <section class="stats-grid" aria-label="Inventory statistics">
+      <article class="stat glass">
+        <div class="stat-top"><span>Total SKUs</span><b class="ic teal">▦</b></div>
+        <strong id="statItems">—</strong>
+        <small id="statItemsSub">distinct parts tracked</small>
+      </article>
+      <article class="stat glass">
+        <div class="stat-top"><span>Units on hand</span><b class="ic cyan">⬡</b></div>
+        <strong id="statUnits">—</strong>
+        <small id="statUnitsSub">across all bins</small>
+      </article>
+      <article class="stat glass">
+        <div class="stat-top"><span>Inventory value</span><b class="ic violet">$</b></div>
+        <strong id="statValue">—</strong>
+        <small id="statValueSub">quantity × unit price</small>
+      </article>
+      <article class="stat glass warn">
+        <div class="stat-top"><span>Low stock</span><b class="ic amber">!</b></div>
+        <strong id="statLow">—</strong>
+        <small id="statLowSub">at or below reorder level</small>
+      </article>
+    </section>
+
+    <div class="content-grid">
+      <section class="panel glass inventory-panel">
+        <div class="panel-head">
+          <div>
+            <h2>Inventory</h2>
+            <p id="itemCount">Loading…</p>
+          </div>
+          <div class="filters">
+            <select id="categoryFilter" aria-label="Filter by category"><option value="">All categories</option></select>
+            <label class="toggle"><input id="lowOnly" type="checkbox"><span></span>Low stock only</label>
+            <button id="refreshBtn" class="btn ghost icon-btn" type="button" title="Refresh inventory" aria-label="Refresh inventory">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2.3 5.7M20 4v7h-7"/></svg>
+            </button>
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table class="items-table">
+            <thead>
+              <tr><th>Component</th><th>On hand</th><th>Unit price</th><th>Value</th><th class="right">Actions</th></tr>
+            </thead>
+            <tbody id="itemsBody">
+              <tr><td colspan="5" class="empty">Loading inventory…</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <aside class="side-col">
+        <section class="panel glass">
+          <div class="panel-head compact">
+            <div><h2>Categories</h2><p>Value distribution</p></div>
+          </div>
+          <div id="categoryBars" class="cat-bars"><p class="empty small">Loading…</p></div>
+        </section>
+        <section class="panel glass">
+          <div class="panel-head compact">
+            <div><h2>Stock movements</h2><p>Latest audit trail entries</p></div>
+          </div>
+          <ol id="movementList" class="movements"><li class="empty small">Loading…</li></ol>
+        </section>
+      </aside>
+    </div>
+  </main>
+
+  <!-- Add / edit item -->
+  <dialog id="itemDialog" class="modal">
+    <form id="itemForm" method="dialog">
+      <div class="modal-head">
+        <div><p class="eyebrow small"><i></i><span id="itemDialogKicker">New part</span></p><h2 id="itemDialogTitle">Add inventory item</h2></div>
+        <button class="x-btn" type="button" data-close aria-label="Close">×</button>
+      </div>
+      <div class="form-grid">
+        <label><span>SKU</span><input name="sku" id="fSku" required maxlength="32" pattern="[A-Za-z0-9][A-Za-z0-9._\-]{1,31}" placeholder="ESP32-S3" autocomplete="off"></label>
+        <label><span>Category</span><input name="category" id="fCategory" required maxlength="40" list="categoryList" placeholder="Boards" autocomplete="off"><datalist id="categoryList"></datalist></label>
+        <label class="wide"><span>Name</span><input name="name" id="fName" required maxlength="80" placeholder="ESP32-S3 DevKitC-1" autocomplete="off"></label>
+        <label><span>Quantity</span><input name="quantity" id="fQuantity" type="number" required min="0" max="1000000" step="1" value="0"></label>
+        <label><span>Reorder at</span><input name="reorder_level" id="fReorder" type="number" required min="0" max="1000000" step="1" value="5"></label>
+        <label><span>Unit price (USD)</span><input name="unit_price" id="fPrice" type="number" required min="0" max="10000000" step="0.01" value="0"></label>
+      </div>
+      <p class="form-error" id="itemError" role="alert"></p>
+      <div class="modal-foot">
+        <button class="btn ghost" type="button" data-close>Cancel</button>
+        <button class="btn primary" id="itemSaveBtn" type="submit">Save item</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Stock adjustment -->
+  <dialog id="adjustDialog" class="modal narrow">
+    <form id="adjustForm" method="dialog">
+      <div class="modal-head">
+        <div><p class="eyebrow small"><i></i>Stock movement</p><h2 id="adjustTitle">Adjust stock</h2></div>
+        <button class="x-btn" type="button" data-close aria-label="Close">×</button>
+      </div>
+      <p class="adjust-current" id="adjustCurrent"></p>
+      <div class="chips" id="deltaChips" aria-label="Quick deltas">
+        <button type="button" data-delta="-5">−5</button>
+        <button type="button" data-delta="-1">−1</button>
+        <button type="button" data-delta="1">+1</button>
+        <button type="button" data-delta="5">+5</button>
+        <button type="button" data-delta="10">+10</button>
+      </div>
+      <div class="form-grid">
+        <label><span>Delta (+ in / − out)</span><input name="delta" id="fDelta" type="number" required step="1" placeholder="e.g. -3 or +10"></label>
+        <label><span>Reason</span><input name="reason" id="fReason" maxlength="80" placeholder="received shipment" autocomplete="off"></label>
+      </div>
+      <p class="form-error" id="adjustError" role="alert"></p>
+      <div class="modal-foot">
+        <button class="btn ghost" type="button" data-close>Cancel</button>
+        <button class="btn primary" type="submit">Apply adjustment</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Delete confirm -->
+  <dialog id="deleteDialog" class="modal narrow">
+    <form id="deleteForm" method="dialog">
+      <div class="modal-head">
+        <div><p class="eyebrow small danger"><i></i>Remove part</p><h2>Delete item?</h2></div>
+        <button class="x-btn" type="button" data-close aria-label="Close">×</button>
+      </div>
+      <p class="delete-copy">This removes <b id="deleteName">the item</b> and its movement history from the SQLite database. This cannot be undone.</p>
+      <p class="form-error" id="deleteError" role="alert"></p>
+      <div class="modal-foot">
+        <button class="btn ghost" type="button" data-close>Keep it</button>
+        <button class="btn danger" type="submit">Delete permanently</button>
+      </div>
+    </form>
+  </dialog>
+
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+  <script src="app.js"></script>
+</body>
+</html>
