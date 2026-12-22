@@ -1,0 +1,91 @@
+# Minnow build
+#
+#   make          build webserver (mbedTLS backend, vendored static)
+#   make TLS_BACKEND=openssl   build against system OpenSSL shared libs
+#   make TLS_BACKEND=openssl OPENSSL_PREFIX=/path/to/openssl
+#                             build against a non-system OpenSSL (e.g. 4.1.1)
+#   make test     run the test suite (needs node + python3 + openssl CLI)
+#   make run      build and run with webserver.conf
+#   make clean
+
+CC      ?= gcc
+CFLAGS  ?= -O2 -Wall -Wextra -g0
+LDFLAGS ?=
+PREFIX  ?= /usr/local
+
+TLS_BACKEND ?= mbedtls
+OPENSSL_PREFIX ?=
+MBEDTLS_DIR := third-party/mbedTLS
+TLS_CFLAGS :=
+TLS_DEPS   :=
+TLS_ID     := $(TLS_BACKEND)
+ifeq ($(TLS_BACKEND),openssl)
+# OpenSSL (libssl/libcrypto, dynamically linked). By default the system
+# libraries are used; set OPENSSL_PREFIX to link a non-system install with an
+# rpath (OpenSSL >= 3.5 adds native ML-KEM/ML-DSA; 4.x adds ECH/QUIC).
+TLS_SRC   := src/tls/tls_openssl.c
+ifneq ($(strip $(OPENSSL_PREFIX)),)
+TLS_CFLAGS := -I$(OPENSSL_PREFIX)/include
+TLS_LIBS  := -L$(OPENSSL_PREFIX)/lib -Wl,-rpath,$(OPENSSL_PREFIX)/lib -lssl -lcrypto
+TLS_ID    := openssl:$(OPENSSL_PREFIX)
+else
+TLS_LIBS  := -lssl -lcrypto
+endif
+else ifeq ($(TLS_BACKEND),mbedtls)
+# Vendored Mbed TLS 3.6.5 (minimal server profile): third-party/mbedTLS
+MBEDTLS_A   := $(MBEDTLS_DIR)/libmbed.a
+CFLAGS      += -I$(MBEDTLS_DIR)/include
+TLS_SRC   := src/tls/tls_mbedtls.c
+TLS_LIBS  := $(MBEDTLS_A)
+TLS_DEPS  := $(MBEDTLS_A)
+else
+$(error unknown TLS_BACKEND '$(TLS_BACKEND)' (use mbedtls or openssl))
+endif
+
+SRCS    := $(wildcard src/*.c) $(TLS_SRC)
+ASMS    := src/header_end_x86_64.S
+OBJS    := $(SRCS:.c=.o) src/header_end_x86_64.o
+TARGET  := webserver
+CONF    := webserver.conf
+
+.PHONY: all clean test run install FORCE
+
+all: $(TARGET)
+
+# Track the selected backend (and OpenSSL prefix) so switching TLS_BACKEND
+# always relinks the binary and rebuilds the TLS object if the headers change.
+TLS_STAMP := .tls_backend
+$(TLS_STAMP): FORCE
+	@printf '%s\n' '$(TLS_ID)' | cmp -s - $@ 2>/dev/null || printf '%s\n' '$(TLS_ID)' > $@
+FORCE:
+
+$(TARGET): $(OBJS) $(TLS_DEPS) $(TLS_STAMP)
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $(OBJS) $(TLS_LIBS) $(LDFLAGS)
+
+$(MBEDTLS_A): $(MBEDTLS_DIR)/Makefile $(MBEDTLS_DIR)/entropy_alt.c $(wildcard $(MBEDTLS_DIR)/library/*.c $(MBEDTLS_DIR)/library/*.h $(MBEDTLS_DIR)/include/mbedtls/*.h)
+	$(MAKE) -C $(MBEDTLS_DIR)
+
+src/%.o: src/%.c src/common.h src/http.h src/util.h src/backend.h src/cache.h src/ws.h src/sha1.h src/tls_api.h
+	$(CC) $(CFLAGS) -c $< -o $@
+
+src/tls/%.o: src/tls/%.c src/tls_api.h src/common.h $(TLS_STAMP)
+	$(CC) $(CFLAGS) $(TLS_CFLAGS) -Isrc -c $< -o $@
+
+src/header_end_x86_64.o: src/header_end_x86_64.S
+	$(CC) $(CFLAGS) -c $< -o $@
+
+run: $(TARGET)
+	./$(TARGET) $(CONF)
+
+test: $(TARGET)
+	@sh test/run_tests.sh ./$(TARGET) ./$(CONF)
+
+install: $(TARGET)
+	install -d $(DESTDIR)$(PREFIX)/bin
+	install -m 755 $(TARGET) $(DESTDIR)$(PREFIX)/bin/$(TARGET)
+	install -d $(DESTDIR)$(PREFIX)/etc/$(TARGET)
+	install -m 644 $(CONF) $(DESTDIR)$(PREFIX)/etc/$(TARGET)/$(CONF)
+
+clean:
+	rm -f $(OBJS) src/tls/tls_mbedtls.o src/tls/tls_openssl.o src/header_end_x86_64.o $(TARGET) $(TLS_STAMP)
+	$(MAKE) -C $(MBEDTLS_DIR) clean
