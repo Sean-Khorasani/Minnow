@@ -1,0 +1,150 @@
+#ifndef MF_RUNTIME_H
+#define MF_RUNTIME_H
+
+#include "common.h"
+#include "http.h"
+#include "util.h"
+
+#include <stdint.h>
+#include <sys/epoll.h>
+#include <sys/types.h>
+
+/* Runtime control plane.
+ *
+ * A shared-memory control block, created once before fork and inherited by
+ * every worker, carries:
+ *   - per-site state (running / paused) — pause/resume without killing the
+ *     server or dropping in-flight connections (the site's cache, keep-alive
+ *     buffers and WebSocket tunnels all survive a pause);
+ *   - atomic per-site stats (requests, 4xx/5xx, bytes out, active conns);
+ *   - a connection table (fd, client, site, state) for `conns`;
+ *   - the worker PID registry used by `quit`.
+ *
+ * The admin control socket (config: admin_listen, default
+ * /tmp/mfws-admin-<uid>.sock, mode 0600) exposes a line protocol:
+ *   ping | list | status <site> | stats | conns | pause <site> |
+ *   resume <site> | enable <site> | drain <site> | undrain <site> | quit
+ * where <site> is a site index or a server_name. The same operations are
+ * available from the CLI (`webserver list`, `webserver pause 2`, ...):
+ * state-changing verbs go through the socket, read-only verbs read the
+ * SHM block directly. */
+
+#define MF_CTL_MAGIC 0x4d4643544c3031ULL /* "MFCTL01" */
+#define MF_CTL_MAX_CONNS 4096
+#define MF_CTL_MAX_WORKERS 256
+
+typedef enum {
+    MF_SITE_RUNNING = 0,
+    MF_SITE_PAUSED = 1,
+    MF_SITE_DRAINING = 2 /* accept new conns; new requests get 503 */
+} SiteState;
+
+typedef struct {
+    uint64_t magic;
+    uint32_t version;
+    uint32_t site_count;
+    uint32_t max_sites;
+    uint64_t boot_ms;          /* CLOCK_MONOTONIC ms at creation */
+    pid_t master_pid;
+    uint32_t worker_count;
+    pid_t workers[MF_CTL_MAX_WORKERS];
+    /* Per-site control + stats. */
+    struct {
+        volatile uint32_t state;   /* SiteState */
+        volatile uint32_t active;  /* open connections attributed here */
+        volatile uint64_t requests;
+        volatile uint64_t err_4xx;
+        volatile uint64_t err_5xx;
+        volatile uint64_t bytes_out;
+    } sites[MF_MAX_SITES];
+    /* Connection table: slot allocation is a CAS free-list. */
+    volatile uint32_t conn_free_head;             /* index, or UINT32_MAX */
+    volatile uint32_t conn_count;
+    struct ConnRow {
+        volatile uint32_t in_use;
+        volatile uint32_t fd;
+        volatile uint32_t site;    /* site index, UINT32_MAX = unattributed */
+        volatile uint32_t state;   /* Conn state: 0 req 1 backend 2 send 3 ws */
+        volatile uint64_t opened_ms;
+        volatile uint64_t deadline;
+        char client[48];
+    } conns[MF_CTL_MAX_CONNS];
+    volatile uint32_t free_list[MF_CTL_MAX_CONNS];
+} MfCtl;
+
+/* --- server side (worker processes) --- */
+
+/* The shared control block created in main() before fork. NULL when
+ * unavailable (e.g. /dev/shm missing); every helper tolerates it. */
+extern MfCtl *mf_ctl;
+
+/* Creates/opens the SHM control block (called once in main before fork).
+ * On success also publishes it via mf_admin_set_ctl(). Returns 0, or -1
+ * (errno) — the server then runs without runtime control. */
+int mf_ctl_init(void);
+
+/* Sets the admin socket path used by CLI verbs (client mode). */
+void mf_admin_set_path(const char *path);
+
+/* Creates the admin listener (unix socket at path, 0600) and binds it.
+ * Called once in main() before fork; workers inherit the fd. Returns the
+ * fd, or -1 (errno) when unavailable. */
+int mf_admin_listen(const char *path);
+
+/* Starts the admin control thread (epoll over the inherited listener fd
+ * plus one connection per admin client). Called once per process inside
+ * worker_loop(), after fork. Requires mf_admin_listen() to have
+ * succeeded; without it there is no admin control plane. */
+void mf_admin_thread_start(void);
+
+/* Accepts and drains pending admin connections. Called from the worker's
+ * epoll loop when the admin listener fires (level-triggered). Requires
+ * mf_admin_listen() to have succeeded (otherwise it is a no-op). */
+void mf_admin_accept(void);
+
+/* Registers this worker's PID in the registry (idempotent per worker). */
+void mf_ctl_register_worker(MfCtl *ctl, pid_t pid);
+
+/* Per-site state helpers. idx >= cfg.site_count is inert. */
+int mf_site_state(unsigned idx);                 /* SiteState, or -1 */
+void mf_site_set_state(unsigned idx, SiteState st);
+const char *mf_site_state_name(SiteState st);
+
+/* Stats: attribute one completed request to a site. */
+void mf_stat_request(unsigned idx, int status, uint64_t bytes);
+
+/* Connection table: reserve a row for an accepted connection.
+ * Returns the slot index, or UINT32_MAX when the table is full. */
+uint32_t mf_conn_add(uint32_t fd, unsigned site, uint64_t now);
+void mf_conn_update(uint32_t slot, uint32_t state, uint64_t deadline);
+void mf_conn_set_site(uint32_t slot, unsigned site);
+void mf_conn_set_client(uint32_t slot, const char *client);
+void mf_conn_del(uint32_t slot);
+
+/* Resolves a "<site>" argument (index or server_name) to a site index.
+ * Returns 0 on success, -1 when unknown/ambiguous. */
+int mf_ctl_resolve_site(const char *arg, unsigned *out);
+
+/* Shared server_name matcher (exact + single-label wildcard). Host must
+ * be lower-cased (config names are stored lower-cased). */
+int mf_name_matches(const SiteName *name, Slice host);
+
+/* Executes one admin-socket command line; appends the reply (without the
+ * trailing newline) to out. Returns 0 on success (reply written), or a
+ * negative errno-style code the caller maps to a protocol error. When
+ * `int arg` is nonzero, the command line may carry a second token
+ * (e.g. "pause 2") which is passed through as the site argument. */
+int mf_admin_command(const char *line, int argc, char **argv, Buffer *out);
+
+/* --- client side (CLI verbs) --- */
+
+/* Default admin socket path for the current user:
+ * /tmp/mfws-admin-<uid>.sock (override: MFWS_ADMIN env). */
+const char *mf_admin_socket_path(void);
+
+/* Sends one command line to the admin socket and returns the reply in
+ * *out (Buffer). Returns 0 on success, -1 on transport error
+ * (errno describes it: ENOENT = no server running, etc.). */
+int mf_admin_request(const char *socket_path, const char *line, Buffer *out);
+
+#endif
