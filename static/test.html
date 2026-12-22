@@ -1,0 +1,138 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Test page — Minnow</title>
+    <style>
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+        body {
+            font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+            background: linear-gradient(135deg, #312e81 0%, #0e7490 100%);
+            color: #e2e8f0;
+            min-height: 100vh;
+            padding: 40px 20px;
+            line-height: 1.6;
+        }
+        .container {
+            max-width: 720px;
+            margin: 0 auto;
+            background: rgba(255, 255, 255, 0.07);
+            border: 1px solid rgba(255, 255, 255, 0.12);
+            border-radius: 20px;
+            padding: 40px;
+            box-shadow: 0 24px 60px rgba(0, 0, 0, 0.3);
+        }
+        h1 { font-size: 2.3rem; margin-bottom: 12px; }
+        p { color: #dbeafe; margin-bottom: 16px; }
+        .test-box {
+            background: rgba(255, 255, 255, 0.08);
+            border: 1px solid rgba(255, 255, 255, 0.1);
+            border-radius: 12px;
+            padding: 20px;
+            margin: 18px 0;
+        }
+        .test-box h2 { font-size: 1.1rem; margin-bottom: 12px; color: #a5f3fc; }
+        button {
+            background: #67e8f9;
+            border: none;
+            padding: 10px 18px;
+            border-radius: 9px;
+            color: #0f172a;
+            font-weight: 600;
+            font-size: 0.92rem;
+            cursor: pointer;
+            margin: 4px 6px 4px 0;
+        }
+        button:hover { filter: brightness(1.08); }
+        #result {
+            margin-top: 14px;
+            padding: 12px 14px;
+            background: rgba(0, 0, 0, 0.28);
+            border-radius: 8px;
+            font-family: ui-monospace, "SFMono-Regular", Consolas, monospace;
+            font-size: 0.9rem;
+            min-height: 46px;
+        }
+        dl { display: grid; grid-template-columns: max-content 1fr; gap: 6px 18px; }
+        dt { color: #a5f3fc; }
+        dd { color: #e2e8f0; }
+        .back {
+            display: inline-block;
+            margin-top: 18px;
+            padding: 9px 18px;
+            background: rgba(255, 255, 255, 0.14);
+            border-radius: 10px;
+            text-decoration: none;
+            color: #e2e8f0;
+            font-weight: 600;
+        }
+        .back:hover { background: rgba(255, 255, 255, 0.22); }
+        @media (max-width: 600px) {
+            .container { padding: 26px; }
+            h1 { font-size: 1.9rem; }
+        }
+    </style>
+</head>
+<body>
+    <div class="container">
+        <h1>Test page</h1>
+        <p>
+            A self-contained page for checking static file serving and
+            browser-side JavaScript. The buttons below fetch
+            <code>/index.html</code> and report browser-observed timing, which
+            includes network and browser overhead.
+        </p>
+
+        <div class="test-box">
+            <h2>Performance check</h2>
+            <button onclick="testLatency()">Measure latency</button>
+            <button onclick="testMultiple()">10 requests</button>
+            <div id="result">Ready.</div>
+        </div>
+
+        <div class="test-box">
+            <h2>Server info</h2>
+            <dl>
+                <dt>Server</dt><dd>Minnow</dd>
+                <dt>Protocol</dt><dd>HTTP/1.1</dd>
+                <dt>Response</dt><dd>Static file from cache / sendfile</dd>
+                <dt>Time</dt><dd><span id="time"></span></dd>
+            </dl>
+        </div>
+
+        <a href="/" class="back">← Back to home</a>
+    </div>
+
+    <script>
+        function updateTime() {
+            document.getElementById('time').textContent = new Date().toLocaleTimeString();
+        }
+        setInterval(updateTime, 1000);
+        updateTime();
+
+        async function testLatency() {
+            const result = document.getElementById('result');
+            result.textContent = 'Testing...';
+            const start = performance.now();
+            await fetch('/index.html', { cache: 'no-store' });
+            const end = performance.now();
+            result.textContent = `Latency: ${(end - start).toFixed(2)} ms (includes browser overhead)`;
+        }
+
+        async function testMultiple() {
+            const result = document.getElementById('result');
+            result.textContent = 'Running 10 requests...';
+            const start = performance.now();
+            const promises = [];
+            for (let i = 0; i < 10; i++) {
+                promises.push(fetch('/index.html', { cache: 'no-store' }));
+            }
+            await Promise.all(promises);
+            const end = performance.now();
+            const total = end - start;
+            result.textContent = `10 requests: ${total.toFixed(2)} ms total, ${(total / 10).toFixed(2)} ms average`;
+        }
+    </script>
+</body>
+</html>
