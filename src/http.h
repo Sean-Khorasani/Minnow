@@ -1,0 +1,39 @@
+#ifndef MF_HTTP_H
+#define MF_HTTP_H
+
+#include "util.h"
+
+#include <stddef.h>
+#include <stdint.h>
+
+typedef struct { const char *p; size_t n; } Slice;
+
+typedef struct {
+    Slice method, target, host, if_none_match, content_type;
+    const char *body;
+    size_t body_len;
+    size_t header_len;
+    int minor;
+    int keep_alive;
+} HttpRequest;
+
+typedef struct { const char *p, *end; } HttpHeaderIter;
+
+/* Returns bytes through the first CRLFCRLF, or -1 if not present. */
+ptrdiff_t mf_header_end(const char *data, size_t len);
+ptrdiff_t mf_header_end_c(const char *data, size_t len);
+
+/* 0 = complete, 1 = more input required, otherwise an HTTP error status. */
+int http_parse(HttpRequest *request, const char *data, size_t len,
+               size_t max_header, size_t max_body);
+void http_header_iter_init(const HttpRequest *request, const char *data,
+                           HttpHeaderIter *iter);
+int http_header_next(HttpHeaderIter *iter, Slice *name, Slice *value);
+int slice_ieq(Slice slice, const char *text);
+int http_header_hop(Slice name);
+int http_decode_path(Slice target, char *output, size_t cap, Slice *query);
+const char *http_mime(const char *path);
+void http_format_date(uint64_t epoch, char output[30]);
+int http_parse_date(Slice value, uint64_t *epoch);
+
+#endif
