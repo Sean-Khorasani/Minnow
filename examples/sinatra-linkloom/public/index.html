@@ -1,0 +1,153 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#0b0716">
+  <title>Linkloom · Sinatra + SQLite link shortener</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='16' fill='%230b0716'/%3E%3Cpath d='M27 37 37 27M26 20l4-4a10 10 0 0 1 14 14l-4 4M38 44l-4 4A10 10 0 0 1 20 34l4-4' fill='none' stroke='%23c4b5fd' stroke-width='6' stroke-linecap='round'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <div class="bg" aria-hidden="true"><i></i><i></i><i></i></div>
+
+  <header class="topbar">
+    <a class="brand" href="/" aria-label="Linkloom home">
+      <span class="brand-mark" aria-hidden="true">
+        <svg viewBox="0 0 32 32"><path d="M13 19 19 13M12.5 9.5l3-3a6.4 6.4 0 0 1 9 9l-3 3M19.5 22.5l-3 3a6.4 6.4 0 0 1-9-9l3-3" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/></svg>
+      </span>
+      <span><b>Linkloom</b><small>Sinatra · SQLite</small></span>
+    </a>
+    <div class="top-actions">
+      <div class="search-wrap">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="6.5"/><path d="m16 16 5 5"/></svg>
+        <input id="search" type="search" placeholder="Search title, slug, URL…  /" autocomplete="off" aria-label="Search links">
+      </div>
+      <span id="connPill" class="pill online"><i></i><span>API online</span></span>
+      <button id="newBtn" class="btn primary" type="button">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
+        New link
+      </button>
+    </div>
+  </header>
+
+  <main>
+    <section class="hero">
+      <div>
+        <p class="eyebrow"><i></i>Short links, audited clicks</p>
+        <h1>Long URLs in,<br><em>tiny links out.</em></h1>
+        <p class="sub">A Ruby 3.2 <b>Sinatra</b> app with a <b>SQLite</b> ledger behind it: every redirect writes a visit row with its referer source, inside one transaction. Served through <code>Minnow</code> on <code>:8087</code>.</p>
+      </div>
+      <form id="shortenForm" class="shorten glass" autocomplete="off">
+        <label class="s-label" for="sUrl">Paste a long URL</label>
+        <div class="s-row">
+          <input id="sUrl" type="text" placeholder="https://www.ruby-lang.org/en/documentation/" spellcheck="false" required>
+          <button class="btn primary" id="sBtn" type="submit">Shorten</button>
+        </div>
+        <div class="s-options">
+          <input id="sSlug" type="text" placeholder="custom slug (optional)" spellcheck="false" pattern="[A-Za-z0-9][A-Za-z0-9_-]{1,31}" maxlength="32">
+          <input id="sTitle" type="text" placeholder="title (optional)" maxlength="80">
+        </div>
+        <p class="s-hint" id="sHint">Leave the slug empty and a random 6-character one is minted.</p>
+      </form>
+    </section>
+
+    <section class="stats-grid" aria-label="Link statistics">
+      <article class="stat glass">
+        <div class="stat-top"><span>Links</span><b class="ic violet">⛓</b></div>
+        <strong id="statLinks">—</strong>
+        <small id="statLinksSub">slugs minted</small>
+      </article>
+      <article class="stat glass">
+        <div class="stat-top"><span>Total clicks</span><b class="ic rose">↗</b></div>
+        <strong id="statClicks">—</strong>
+        <small id="statClicksSub">tracked redirects</small>
+      </article>
+      <article class="stat glass">
+        <div class="stat-top"><span>Clicks · 7 days</span><b class="ic pink">◔</b></div>
+        <strong id="stat7d">—</strong>
+        <small id="stat7dSub">visits in the last week</small>
+      </article>
+      <article class="stat glass">
+        <div class="stat-top"><span>Avg per link</span><b class="ic amber">Ø</b></div>
+        <strong id="statAvg">—</strong>
+        <small id="statAvgSub">clicks / active link</small>
+      </article>
+    </section>
+
+    <div class="content-grid">
+      <section class="panel glass">
+        <div class="panel-head">
+          <div>
+            <h2>Your links</h2>
+            <p id="linkCount">Loading…</p>
+          </div>
+        </div>
+        <ol id="linkList" class="links">
+          <li class="empty">Loading links…</li>
+        </ol>
+      </section>
+
+      <aside class="side-col">
+        <section class="panel glass">
+          <div class="panel-head compact">
+            <div><h2>Clicks · last 7 days</h2><p>Daily visit totals</p></div>
+          </div>
+          <div id="chart" class="chart"><p class="empty small">Loading…</p></div>
+        </section>
+        <section class="panel glass">
+          <div class="panel-head compact">
+            <div><h2>Top links</h2><p>Most clicked all-time</p></div>
+          </div>
+          <ol id="topList" class="top-links"><li class="empty small">Loading…</li></ol>
+        </section>
+        <section class="panel glass">
+          <div class="panel-head compact">
+            <div><h2>Recent visits</h2><p>Live redirect ledger</p></div>
+          </div>
+          <ol id="visitFeed" class="visits"><li class="empty small">Loading…</li></ol>
+        </section>
+      </aside>
+    </div>
+  </main>
+
+  <!-- Edit link -->
+  <dialog id="editDialog" class="modal narrow">
+    <form id="editForm" method="dialog">
+      <div class="modal-head">
+        <div><p class="eyebrow small"><i></i>Edit link</p><h2 id="editTitle">Edit link</h2></div>
+        <button class="x-btn" type="button" data-close aria-label="Close">×</button>
+      </div>
+      <div class="form-grid">
+        <label class="wide"><span>Destination URL</span><input id="fUrl" type="text" spellcheck="false" maxlength="2048"></label>
+        <label class="wide"><span>Title</span><input id="fTitle" type="text" maxlength="80"></label>
+        <label><span>Slug</span><input id="fSlug" type="text" spellcheck="false" pattern="[A-Za-z0-9][A-Za-z0-9_-]{1,31}" maxlength="32"></label>
+      </div>
+      <p class="form-error" id="editError" role="alert"></p>
+      <div class="modal-foot">
+        <button class="btn ghost" type="button" data-close>Cancel</button>
+        <button class="btn primary" id="editSaveBtn" type="submit">Save changes</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Delete confirm -->
+  <dialog id="deleteDialog" class="modal narrow">
+    <form id="deleteForm" method="dialog">
+      <div class="modal-head">
+        <div><p class="eyebrow small danger"><i></i>Remove link</p><h2>Delete link?</h2></div>
+        <button class="x-btn" type="button" data-close aria-label="Close">×</button>
+      </div>
+      <p class="delete-copy">This permanently deletes <b id="deleteName">the link</b> and its <span id="deleteClicks">0</span> tracked visit(s) from SQLite.</p>
+      <p class="form-error" id="deleteError" role="alert"></p>
+      <div class="modal-foot">
+        <button class="btn ghost" type="button" data-close>Keep it</button>
+        <button class="btn danger" type="submit">Delete link</button>
+      </div>
+    </form>
+  </dialog>
+
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+  <script src="app.js"></script>
+</body>
+</html>
