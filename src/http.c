@@ -1,0 +1,311 @@
+#include "http.h"
+
+#include <ctype.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+#if defined(__x86_64__) || defined(_M_X64)
+ptrdiff_t mf_header_end(const char *data, size_t len);
+#else
+ptrdiff_t mf_header_end(const char *data, size_t len) {
+    return mf_header_end_c(data, len);
+}
+#endif
+
+ptrdiff_t mf_header_end_c(const char *data, size_t len) {
+    size_t i;
+    if (len < 4) return -1;
+    for (i = 0; i + 4 <= len; i++) {
+        if (data[i] == '\r' && data[i + 1] == '\n' &&
+            data[i + 2] == '\r' && data[i + 3] == '\n') return (ptrdiff_t)(i + 4);
+    }
+    return -1;
+}
+
+static int token_char(unsigned char c) {
+    return isalnum(c) || strchr("!#$%&'*+-.^_`|~", c) != NULL;
+}
+
+static int slice_eq(Slice a, const char *text) {
+    size_t n = strlen(text);
+    return a.n == n && !memcmp(a.p, text, n);
+}
+
+int slice_ieq(Slice a, const char *text) {
+    size_t i, n = strlen(text);
+    if (a.n != n) return 0;
+    for (i = 0; i < n; i++) {
+        if (tolower((unsigned char)a.p[i]) != tolower((unsigned char)text[i])) return 0;
+    }
+    return 1;
+}
+
+static int contains_token(Slice value, const char *token) {
+    size_t i = 0;
+    while (i < value.n) {
+        size_t start, end;
+        while (i < value.n && (value.p[i] == ' ' || value.p[i] == '\t' || value.p[i] == ',')) i++;
+        start = i;
+        while (i < value.n && value.p[i] != ',') i++;
+        end = i;
+        while (end > start && (value.p[end - 1] == ' ' || value.p[end - 1] == '\t')) end--;
+        if (slice_ieq((Slice){value.p + start, end - start}, token)) return 1;
+    }
+    return 0;
+}
+
+void http_header_iter_init(const HttpRequest *request, const char *data,
+                           HttpHeaderIter *iter) {
+    const char *line_end = memchr(data, '\n', request->header_len);
+    iter->p = line_end ? line_end + 1 : data + request->header_len;
+    iter->end = data + request->header_len - 2;
+}
+
+int http_header_next(HttpHeaderIter *iter, Slice *name, Slice *value) {
+    const char *colon, *line_end;
+    if (iter->p >= iter->end) return 0;
+    line_end = memchr(iter->p, '\n', (size_t)(iter->end - iter->p));
+    if (!line_end) return 0;
+    colon = memchr(iter->p, ':', (size_t)(line_end - iter->p));
+    name->p = iter->p;
+    name->n = (size_t)(colon - iter->p);
+    value->p = colon + 1;
+    value->n = (size_t)(line_end - value->p - 1);
+    while (value->n && (*value->p == ' ' || *value->p == '\t')) { value->p++; value->n--; }
+    while (value->n && (value->p[value->n - 1] == ' ' || value->p[value->n - 1] == '\t')) value->n--;
+    iter->p = line_end + 1;
+    return 1;
+}
+
+int http_header_hop(Slice name) {
+    return slice_ieq(name, "connection") || slice_ieq(name, "proxy-connection") ||
+           slice_ieq(name, "keep-alive") || slice_ieq(name, "te") ||
+           slice_ieq(name, "trailer") || slice_ieq(name, "transfer-encoding") ||
+           slice_ieq(name, "upgrade");
+}
+
+int http_parse(HttpRequest *r, const char *data, size_t len,
+               size_t max_header, size_t max_body) {
+    ptrdiff_t end;
+    const char *line_end, *p, *limit;
+    size_t content_length = 0;
+    int have_host = 0, have_length = 0, close = 0, keep_alive = 0;
+    memset(r, 0, sizeof(*r));
+    if (len > max_header) {
+        end = mf_header_end(data, max_header + 1);
+        if (end < 0) return 431;
+    }
+    end = mf_header_end(data, len < max_header + 1 ? len : max_header + 1);
+    if (end < 0) return len > max_header ? 431 : 1;
+    r->header_len = (size_t)end;
+    line_end = memchr(data, '\n', r->header_len);
+    if (!line_end || line_end == data || line_end[-1] != '\r') return 400;
+    if ((size_t)(line_end - data) > 8192) return 414;
+    p = data;
+    while (p < line_end && *p != ' ') p++;
+    if (p == line_end) return 400;
+    r->method = (Slice){data, (size_t)(p - data)};
+    if (!r->method.n) return 400;
+    { size_t i; for (i = 0; i < r->method.n; i++) if (!token_char((unsigned char)r->method.p[i])) return 400; }
+    p++;
+    r->target.p = p;
+    while (p < line_end && *p != ' ') p++;
+    r->target.n = (size_t)(p - r->target.p);
+    if (!r->target.n || r->target.n > 8192) return 414;
+    if (r->target.p[0] != '/' && !slice_eq(r->target, "*")) return 400;
+    { size_t i; for (i = 0; i < r->target.n; i++) {
+        unsigned char c = (unsigned char)r->target.p[i];
+        if (c < 0x20 || c == 0x7f) return 400;
+    } }
+    if ((size_t)(line_end - p) != 10) return 400;
+    if (!memcmp(p, " HTTP/1.1\r", 10)) r->minor = 1;
+    else if (!memcmp(p, " HTTP/1.0\r", 10)) r->minor = 0;
+    else return 505;
+    limit = data + r->header_len - 2;
+    p = line_end + 1;
+    while (p < limit) {
+        Slice name, value;
+        const char *colon;
+        size_t i;
+        line_end = memchr(p, '\n', (size_t)(limit - p));
+        if (!line_end || line_end == p || line_end[-1] != '\r') return 400;
+        if (*p == ' ' || *p == '\t') return 400;
+        colon = memchr(p, ':', (size_t)(line_end - p));
+        if (!colon || colon == p) return 400;
+        name = (Slice){p, (size_t)(colon - p)};
+        for (i = 0; i < name.n; i++) if (!token_char((unsigned char)name.p[i])) return 400;
+        value.p = colon + 1;
+        value.n = (size_t)(line_end - value.p - 1);
+        while (value.n && (*value.p == ' ' || *value.p == '\t')) { value.p++; value.n--; }
+        while (value.n && (value.p[value.n - 1] == ' ' || value.p[value.n - 1] == '\t')) value.n--;
+        for (i = 0; i < value.n; i++) {
+            unsigned char c = (unsigned char)value.p[i];
+            if ((c < 0x20 && c != '\t') || c == 0x7f) return 400;
+        }
+        if (slice_ieq(name, "host")) {
+            if (have_host++ || !value.n) return 400;
+            r->host = value;
+        } else if (slice_ieq(name, "content-length")) {
+            size_t n = 0;
+            if (have_length++ || !value.n) return 400;
+            for (i = 0; i < value.n; i++) {
+                unsigned digit;
+                if (!isdigit((unsigned char)value.p[i])) return 400;
+                digit = (unsigned)(value.p[i] - '0');
+                if (n > (SIZE_MAX - digit) / 10) return 413;
+                n = n * 10 + digit;
+            }
+            content_length = n;
+        } else if (slice_ieq(name, "transfer-encoding")) {
+            return 501;
+        } else if (slice_ieq(name, "expect")) {
+            if (value.n) return 417;
+        } else if (slice_ieq(name, "connection")) {
+            if (contains_token(value, "close")) close = 1;
+            if (contains_token(value, "keep-alive")) keep_alive = 1;
+        } else if (slice_ieq(name, "if-none-match")) {
+            r->if_none_match = value;
+        } else if (slice_ieq(name, "content-type")) {
+            r->content_type = value;
+        }
+        p = line_end + 1;
+    }
+    if (r->minor && !have_host) return 400;
+    if (content_length > max_body) return 413;
+    if (content_length > SIZE_MAX - r->header_len) return 413;
+    if (len < r->header_len + content_length) return 1;
+    r->body = data + r->header_len;
+    r->body_len = content_length;
+    r->keep_alive = r->minor ? !close : keep_alive && !close;
+    return 0;
+}
+
+static int hex_value(unsigned char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+int http_decode_path(Slice target, char *output, size_t cap, Slice *query) {
+    size_t i = 0, out = 0, path_len = target.n;
+    const char *q = memchr(target.p, '?', target.n);
+    if (q) {
+        path_len = (size_t)(q - target.p);
+        query->p = q + 1;
+        query->n = target.n - path_len - 1;
+    } else {
+        query->p = NULL;
+        query->n = 0;
+    }
+    if (!path_len || target.p[0] != '/') return 400;
+    while (i < path_len) {
+        unsigned char c = (unsigned char)target.p[i++];
+        if (c == '%') {
+            int hi, lo;
+            if (i + 2 > path_len) return 400;
+            hi = hex_value((unsigned char)target.p[i]);
+            lo = hex_value((unsigned char)target.p[i + 1]);
+            if (hi < 0 || lo < 0) return 400;
+            c = (unsigned char)((hi << 4) | lo);
+            i += 2;
+        }
+        if (!c || c < 0x20 || c == 0x7f || c == '\\') return 400;
+        if (c == '/') {
+            size_t start = out;
+            while (start && output[start - 1] != '/') start--;
+            if (out - start == 1 && output[start] == '.') return 403;
+            if (out - start == 2 && output[start] == '.' && output[start + 1] == '.') return 403;
+        }
+        if (out + 1 >= cap) return 414;
+        output[out++] = (char)c;
+    }
+    if (out && output[out - 1] != '/') {
+        size_t start = out;
+        while (start && output[start - 1] != '/') start--;
+        if ((out - start == 1 && output[start] == '.') ||
+            (out - start == 2 && output[start] == '.' && output[start + 1] == '.')) return 403;
+    }
+    output[out] = 0;
+    return 0;
+}
+
+const char *http_mime(const char *path) {
+    const char *dot = strrchr(path, '.');
+    if (!dot) return "application/octet-stream";
+    dot++;
+    if (!strcasecmp(dot, "html") || !strcasecmp(dot, "htm")) return "text/html; charset=utf-8";
+    if (!strcasecmp(dot, "css")) return "text/css; charset=utf-8";
+    if (!strcasecmp(dot, "js") || !strcasecmp(dot, "mjs")) return "text/javascript; charset=utf-8";
+    if (!strcasecmp(dot, "json")) return "application/json; charset=utf-8";
+    if (!strcasecmp(dot, "txt")) return "text/plain; charset=utf-8";
+    if (!strcasecmp(dot, "svg")) return "image/svg+xml";
+    if (!strcasecmp(dot, "png")) return "image/png";
+    if (!strcasecmp(dot, "jpg") || !strcasecmp(dot, "jpeg")) return "image/jpeg";
+    if (!strcasecmp(dot, "gif")) return "image/gif";
+    if (!strcasecmp(dot, "webp")) return "image/webp";
+    if (!strcasecmp(dot, "ico")) return "image/x-icon";
+    if (!strcasecmp(dot, "woff")) return "font/woff";
+    if (!strcasecmp(dot, "woff2")) return "font/woff2";
+    if (!strcasecmp(dot, "wasm")) return "application/wasm";
+    if (!strcasecmp(dot, "webmanifest")) return "application/manifest+json";
+    if (!strcasecmp(dot, "pdf")) return "application/pdf";
+    if (!strcasecmp(dot, "xml")) return "application/xml";
+    return "application/octet-stream";
+}
+
+void http_format_date(uint64_t epoch, char output[30]) {
+    static const char *days[] = {"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"};
+    static const char *months[] = {"Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
+    time_t value = (time_t)epoch;
+    struct tm tm;
+#ifdef _WIN32
+    if (gmtime_s(&tm, &value)) { output[0] = 0; return; }
+#else
+    if (!gmtime_r(&value, &tm)) { output[0] = 0; return; }
+#endif
+    {
+        char formatted[64];
+        int n = snprintf(formatted, sizeof(formatted),
+                         "%s, %02d %s %04d %02d:%02d:%02d GMT",
+                         days[tm.tm_wday], tm.tm_mday, months[tm.tm_mon],
+                         tm.tm_year + 1900, tm.tm_hour, tm.tm_min, tm.tm_sec);
+        if (n < 0) n = 0;
+        if (n > 29) n = 29;
+        memcpy(output, formatted, (size_t)n);
+        output[n] = 0;
+    }
+}
+
+int http_parse_date(Slice value, uint64_t *epoch) {
+    char text[64], weekday[4], month[4];
+    struct tm tm;
+    time_t result;
+    int day, year, hour, minute, second;
+    static const char *months = "JanFebMarAprMayJunJulAugSepOctNovDec";
+    const char *found;
+    if (value.n >= sizeof(text)) return -1;
+    memcpy(text, value.p, value.n);
+    text[value.n] = 0;
+    memset(&tm, 0, sizeof(tm));
+    if (sscanf(text, "%3s, %d %3s %d %d:%d:%d GMT", weekday, &day, month,
+               &year, &hour, &minute, &second) != 7) return -1;
+    found = strstr(months, month);
+    if (!found || (found - months) % 3) return -1;
+    tm.tm_mday = day;
+    tm.tm_mon = (int)(found - months) / 3;
+    tm.tm_year = year - 1900;
+    tm.tm_hour = hour;
+    tm.tm_min = minute;
+    tm.tm_sec = second;
+#ifdef _WIN32
+    result = _mkgmtime(&tm);
+#else
+    result = timegm(&tm);
+#endif
+    if (result < 0) return -1;
+    *epoch = (uint64_t)result;
+    return 0;
+}
