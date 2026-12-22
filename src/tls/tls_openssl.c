@@ -1,0 +1,1073 @@
+/* OpenSSL TLS backend.
+ *
+ * Implements src/tls_api.h over the system OpenSSL 3.x shared libraries.
+ * Design (mirrors tls_mbedtls.c so both backends behave identically):
+ *   - One MfTlsContext per config (created in main, inherited by workers):
+ *     holds one SSL_CTX with the explicit suite order + groups, session-ticket
+ *     keys, the ALPN wire list and per-site cert/key material.
+ *   - One MfTlsConn per connection: an SSL over a custom queue BIO. The BIO
+ *     reads from the connection's raw input queue (WANT_READ when empty) and
+ *     writes ciphertext to the nonblocking fd (WANT_WRITE on EAGAIN), exactly
+ *     like the socket BIO contract, so OpenSSL's record-layer buffering and
+ *     retry semantics apply unchanged.
+ *   - SNI: the ClientHello server_name callback picks the server block and
+ *     installs that site's cert/key on the SSL object (SSL_use_certificate /
+ *     SSL_use_PrivateKey ref the parsed material, so it is shared safely).
+ *     Exact names win over single-label wildcards, then default_server, then
+ *     the first loaded site — restricted to the listener's site mask.
+ *   - Suite order is explicit (RFC 9325 section 4.2 / RFC 7905) with
+ *     SSL_OP_CIPHER_SERVER_PREFERENCE so the server preference order governs
+ *     both TLS 1.2 (cipher list) and TLS 1.3 (ciphersuites).
+ *   - Per-site minimum versions are enforced after the handshake (the same
+ *     post-handshake check the mbedTLS backend uses), so a shared-IP SNI site
+ *     may demand 1.3 while another site allows 1.2.
+ *   - Ticket keys are generated once before fork (80 bytes: 16 key name +
+ *     32 HMAC + 32 AES) so all workers issue/accept the same tickets.
+ *   - OpenSSL 3.0's default DRBG tracks fork ids and auto-reseeds; the
+ *     worker-side reseed hook calls RAND_poll() as belt-and-suspenders.
+ */
+#include "tls_api.h"
+#include "common.h"
+#include "util.h"
+
+#include <ctype.h>
+#include <errno.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+#include <openssl/bio.h>
+#include <openssl/err.h>
+#include <openssl/opensslv.h>
+#include <openssl/pem.h>
+#include <openssl/rand.h>
+#include <openssl/ssl.h>
+#include <openssl/x509.h>
+
+/* Bound raw ciphertext queued for one handshake/read pump. The server feeds
+ * one socket read chunk at a time and immediately pumps OpenSSL; this cap is
+ * a defensive ceiling against a caller feeding without draining. */
+#define MF_TLS_INPUT_MAX (256u * 1024u)
+
+/* Suite preference order (RFC 9325 section 4.2, RFC 7905). TLS 1.2 names are
+ * OpenSSL cipher-string names; TLS 1.3 uses SSL_CTX_set_ciphersuites. Both
+ * lists are applied with server preference (SSL_OP_CIPHER_SERVER_PREFERENCE),
+ * matching the mbedTLS backend's explicit ordering. */
+#define TLS12_CIPHER_LIST \
+    "ECDHE-ECDSA-AES256-GCM-SHA384:" \
+    "ECDHE-RSA-AES256-GCM-SHA384:" \
+    "ECDHE-ECDSA-AES128-GCM-SHA256:" \
+    "ECDHE-RSA-AES128-GCM-SHA256:" \
+    "ECDHE-ECDSA-CHACHA20-POLY1305:" \
+    "ECDHE-RSA-CHACHA20-POLY1305"
+#define TLS13_CIPHER_LIST \
+    "TLS_AES_256_GCM_SHA384:" \
+    "TLS_AES_128_GCM_SHA256:" \
+    "TLS_CHACHA20_POLY1305_SHA256"
+#define TLS_GROUP_LIST "X25519:P-256:P-384"
+
+typedef struct {
+    X509 *x509;                /* owned */
+    EVP_PKEY *pkey;            /* owned */
+    SiteName names[MF_MAX_NAMES];
+    unsigned name_count;
+    unsigned min_minor;
+    int is_default;
+    int loaded;
+} SiteTlsMaterial;
+
+struct MfTlsContext {
+    SSL_CTX *ssl_ctx;
+    BIO_METHOD *bio_meth;      /* queue BIO method (owned) */
+    X509_CRL *crl;             /* owned ref (store holds its own) */
+    int crl_loaded;
+    SiteTlsMaterial *site_mat; /* MF_MAX_SITES entries */
+    int default_site;           /* -1 until finalize picks one */
+    int any_cert;
+    unsigned char ticket_keys[80]; /* 16 name + 32 hmac + 32 aes */
+    int ticket_ready;
+    int tickets_enabled;
+    unsigned char *alpn_wire;   /* length-prefixed ALPN list (owned) */
+    size_t alpn_wire_len;
+    unsigned char *ocsp_der;    /* DER OCSP response (owned) */
+    size_t ocsp_len;
+    unsigned min_major;
+    unsigned min_minor;
+};
+
+struct MfTlsConn {
+    MfTlsContext *ctx;
+    SSL *ssl;
+    Buffer in;          /* raw ciphertext not yet consumed by OpenSSL */
+    size_t in_off;      /* consumed prefix of in */
+    int fd;
+    int want_read;
+    int want_write;
+    int input_eof;
+    int handshake_done;
+    int dead;
+    int site;           /* SNI-selected (or listener default) site index */
+    uint64_t site_mask; /* cfg.sites[] indices served by this listener */
+    int default_site;   /* fallback site when SNI is absent/unmatched */
+    char alpn[256];     /* negotiated ALPN protocol (NUL-terminated) */
+};
+
+/* ---------- error reporting ---------- */
+
+/* ---------- hostname matching (SNI) ---------- */
+
+static void ascii_lower(char *out, const unsigned char *in, size_t len) {
+    size_t i;
+    for (i = 0; i < len; i++) {
+        unsigned char c = in[i];
+        out[i] = (char)((c >= 'A' && c <= 'Z') ? c + 32 : c);
+    }
+    out[len] = 0;
+}
+
+static int sni_name_match(const SiteName *name, const char *host) {
+    size_t hn = strlen(host), nn;
+    if (!name->name[0]) return 0;
+    nn = strlen(name->name);
+    if (!name->is_wildcard)
+        return hn == nn && !memcmp(host, name->name, nn);
+    {
+        /* "*.suffix" matches exactly one leading DNS label: one dot in the
+         * whole host, and the suffix after it matches byte-for-byte. */
+        size_t suffix_len;
+        const char *dot;
+        if (nn < 3 || name->name[0] != '*' || name->name[1] != '.') return 0;
+        suffix_len = nn - 2;
+        if (hn < 2) return 0;
+        dot = memchr(host, '.', hn);
+        if (!dot || dot == host) return 0;
+        if (memchr(dot + 1, '.', (size_t)(host + hn - dot - 1))) return 0;
+        if ((size_t)(host + hn - dot - 1) != suffix_len) return 0;
+        return !memcmp(dot + 1, name->name + 2, suffix_len);
+    }
+}
+
+/* Apache/nginx-like precedence: exact, single-label wildcard, listener
+ * default, first allowed site. Only sites in site_mask (sites bound to the
+ * accepting tls_listen socket) may be selected. Returns -1 when no allowed
+ * site has a loaded certificate. */
+static int select_site(MfTlsContext *ctx, const char *host, uint64_t mask,
+                       int preferred_default) {
+    int exact = -1, wild = -1, def = -1, first = -1, site_default = -1;
+    unsigned i;
+    if (!mask) mask = ~(uint64_t)0;
+    for (i = 0; i < MF_MAX_SITES; i++) {
+        SiteTlsMaterial *mat = &ctx->site_mat[i];
+        unsigned k;
+        if (!(mask & ((uint64_t)1 << i))) continue;
+        if (!mat->loaded) continue;
+        if (first < 0) first = (int)i;
+        if (mat->is_default && site_default < 0) site_default = (int)i;
+        if (host) {
+            for (k = 0; k < mat->name_count; k++) {
+                if (sni_name_match(&mat->names[k], host)) {
+                    if (mat->names[k].is_wildcard) {
+                        if (wild < 0) wild = (int)i;
+                    } else if (exact < 0) {
+                        exact = (int)i;
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    if (preferred_default >= 0 && preferred_default < MF_MAX_SITES &&
+        (mask & ((uint64_t)1 << preferred_default)) &&
+        ctx->site_mat[preferred_default].loaded)
+        def = preferred_default;
+    else if (site_default >= 0)
+        def = site_default;
+    if (host) {
+        if (exact >= 0) return exact;
+        if (wild >= 0) return wild;
+    }
+    if (def >= 0) return def;
+    return first;
+}
+
+/* ---------- callbacks ---------- */
+
+/* ClientHello server_name callback. Picks the site by SNI within the
+ * listener's site mask and installs that site's cert/key on this SSL object.
+ * SSL_use_certificate/SSL_use_PrivateKey up-ref the parsed material, so the
+ * context-owned X509/EVP_PKEY stay valid for the connection lifetime. */
+static int sni_callback(SSL *s, int *al, void *arg) {
+    MfTlsConn *conn = (MfTlsConn *)SSL_get_app_data(s);
+    MfTlsContext *ctx = conn ? conn->ctx : NULL;
+    const char *sni;
+    char host[256];
+    int idx;
+    SiteTlsMaterial *mat;
+    (void)arg;
+    if (!ctx || !conn) return SSL_TLSEXT_ERR_ALERT_FATAL;
+    sni = SSL_get_servername(s, TLSEXT_NAMETYPE_host_name);
+    if (sni) {
+        size_t len = strlen(sni);
+        if (len >= sizeof(host)) {
+            *al = SSL_AD_HANDSHAKE_FAILURE;
+            return SSL_TLSEXT_ERR_ALERT_FATAL;
+        }
+        ascii_lower(host, (const unsigned char *)sni, len);
+        idx = select_site(ctx, host, conn->site_mask, conn->default_site);
+    } else {
+        idx = select_site(ctx, NULL, conn->site_mask, conn->default_site);
+    }
+    if (idx < 0) {
+        *al = SSL_AD_HANDSHAKE_FAILURE;
+        return SSL_TLSEXT_ERR_ALERT_FATAL;
+    }
+    mat = &ctx->site_mat[idx];
+    if (!mat->loaded || !mat->x509 || !mat->pkey) {
+        *al = SSL_AD_HANDSHAKE_FAILURE;
+        return SSL_TLSEXT_ERR_ALERT_FATAL;
+    }
+    /* Replace any pre-installed default material: key-type slots left over
+     * from the default site would otherwise remain selectable (e.g. the
+     * default ECDSA cert could still be chosen for an RSA SNI site). */
+    SSL_certs_clear(s);
+    if (SSL_use_certificate(s, mat->x509) != 1 ||
+        SSL_use_PrivateKey(s, mat->pkey) != 1) {
+        *al = SSL_AD_INTERNAL_ERROR;
+        return SSL_TLSEXT_ERR_ALERT_FATAL;
+    }
+    conn->site = idx;
+    return SSL_TLSEXT_ERR_OK;
+}
+
+/* OCSP stapling: hand the loaded DER response to this connection. The
+ * SSL_set_tlsext_status_ocsp_resp ctrl takes ownership of the buffer, so a
+ * fresh copy is made per connection. */
+static int ocsp_status_callback(SSL *s, void *arg) {
+    MfTlsContext *ctx = (MfTlsContext *)arg;
+    unsigned char *copy;
+    if (!ctx || !ctx->ocsp_der || !ctx->ocsp_len) return SSL_TLSEXT_ERR_NOACK;
+    copy = OPENSSL_malloc(ctx->ocsp_len);
+    if (!copy) return SSL_TLSEXT_ERR_NOACK;
+    memcpy(copy, ctx->ocsp_der, ctx->ocsp_len);
+    if (SSL_set_tlsext_status_ocsp_resp(s, (char *)copy,
+                                         (long)ctx->ocsp_len) != 1) {
+        OPENSSL_free(copy);
+        return SSL_TLSEXT_ERR_NOACK;
+    }
+    return SSL_TLSEXT_ERR_OK;
+}
+
+/* Encrypted PEM keys fail closed: the password callback never supplies one. */
+static int deny_password_cb(char *buf, int size, int rwflag, void *u) {
+    (void)buf; (void)rwflag; (void)u;
+    if (size > 0) buf[0] = 0;
+    return 0;
+}
+
+/* ---------- file loaders ----------
+ * All loaders accept PEM first and DER as a fallback, mirroring the mbedTLS
+ * file parsers (which auto-detect). Encrypted PEM fails closed because the
+ * password callback is deny_password_cb. */
+
+static X509 *load_cert_file(const char *path) {
+    X509 *x = NULL;
+    BIO *bio = BIO_new_file(path, "r");
+    if (!bio) return NULL;
+    x = PEM_read_bio_X509(bio, NULL, deny_password_cb, NULL);
+    if (!x) {
+        ERR_clear_error();
+        (void)BIO_reset(bio);
+        x = d2i_X509_bio(bio, NULL);
+    }
+    BIO_free(bio);
+    return x;
+}
+
+static EVP_PKEY *load_key_file(const char *path) {
+    EVP_PKEY *pkey = NULL;
+    BIO *bio = BIO_new_file(path, "r");
+    if (!bio) return NULL;
+    pkey = PEM_read_bio_PrivateKey(bio, NULL, deny_password_cb, NULL);
+    if (!pkey) {
+        ERR_clear_error();
+        (void)BIO_reset(bio);
+        pkey = d2i_PrivateKey_bio(bio, NULL);
+    }
+    BIO_free(bio);
+    return pkey;
+}
+
+static X509_CRL *load_crl_file(const char *path) {
+    X509_CRL *crl = NULL;
+    BIO *bio = BIO_new_file(path, "r");
+    if (!bio) return NULL;
+    crl = PEM_read_bio_X509_CRL(bio, NULL, deny_password_cb, NULL);
+    if (!crl) {
+        ERR_clear_error();
+        (void)BIO_reset(bio);
+        crl = d2i_X509_CRL_bio(bio, NULL);
+    }
+    BIO_free(bio);
+    return crl;
+}
+
+/* ---------- context ---------- */
+
+const MfTlsCapability *mf_tls_context_create(MfTlsContext **ctx_out,
+                                             const MfTlsCapability **capability_out) {
+    static MfTlsCapability cap;
+    MfTlsContext *ctx;
+    unsigned i;
+
+    memset(&cap, 0, sizeof(cap));
+    if (!ctx_out) return NULL;
+    *ctx_out = NULL;
+    ctx = calloc(1, sizeof(*ctx));
+    if (!ctx) return NULL;
+    ctx->default_site = -1;
+    ctx->min_major = 1;
+    ctx->min_minor = 2;
+    ctx->site_mat = calloc(MF_MAX_SITES, sizeof(*ctx->site_mat));
+    if (!ctx->site_mat) goto fail;
+    for (i = 0; i < MF_MAX_SITES; i++)
+        ctx->site_mat[i].min_minor = 2;
+
+    ctx->ssl_ctx = SSL_CTX_new(TLS_server_method());
+    if (!ctx->ssl_ctx) goto fail;
+    /* Server suite preference governs TLS 1.2 and 1.3 selection. The
+     * IGNORE_UNEXPECTED_EOF option matches the mbedTLS backend, which maps a
+     * bare transport EOF to end-of-stream instead of a hard error. */
+    SSL_CTX_set_options(ctx->ssl_ctx,
+                        SSL_OP_CIPHER_SERVER_PREFERENCE |
+                        SSL_OP_IGNORE_UNEXPECTED_EOF);
+    SSL_CTX_set_min_proto_version(ctx->ssl_ctx, TLS1_2_VERSION);
+    SSL_CTX_set_max_proto_version(ctx->ssl_ctx, TLS1_3_VERSION);
+    if (SSL_CTX_set_cipher_list(ctx->ssl_ctx, TLS12_CIPHER_LIST) != 1)
+        goto fail;
+    if (SSL_CTX_set_ciphersuites(ctx->ssl_ctx, TLS13_CIPHER_LIST) != 1)
+        goto fail;
+    if (SSL_CTX_set1_groups_list(ctx->ssl_ctx, TLS_GROUP_LIST) != 1)
+        goto fail;
+    /* Session-ID resumption in the worker that accepts the connection. */
+    SSL_CTX_set_session_cache_mode(ctx->ssl_ctx, SSL_SESS_CACHE_SERVER);
+    SSL_CTX_set_tlsext_servername_callback(ctx->ssl_ctx, sni_callback);
+    /* OCSP stapling: the status callback hands the loaded DER response to
+     * connections that request status_request. */
+    SSL_CTX_set_tlsext_status_cb(ctx->ssl_ctx, ocsp_status_callback);
+    SSL_CTX_set_tlsext_status_arg(ctx->ssl_ctx, ctx);
+    /* Stateless session tickets: one 80-byte key set generated before fork so
+     * every worker issues and accepts the same tickets. SSL_OP_NO_TICKET (set
+     * by mf_tls_context_set_tickets(0)) gates both TLS 1.2 tickets and the
+     * TLS 1.3 NewSessionTicket flow. */
+    if (RAND_bytes(ctx->ticket_keys, sizeof(ctx->ticket_keys)) != 1)
+        goto fail;
+    if (SSL_CTX_set_tlsext_ticket_keys(ctx->ssl_ctx, ctx->ticket_keys,
+                                        sizeof(ctx->ticket_keys)) != 1)
+        goto fail;
+    ctx->ticket_ready = 1;
+    ctx->tickets_enabled = 1;
+    /* ALPN default: HTTP/1.1. */
+    if (mf_tls_context_set_alpn(ctx, "http/1.1", NULL, 0) != 0) goto fail;
+
+    cap.backend = MF_TLS_BACKEND_OPENSSL;
+    cap.name = "OpenSSL";
+    cap.version = OpenSSL_version(OPENSSL_VERSION);
+    cap.max_major = 1;
+    cap.max_minor = 3;
+    cap.tickets = ctx->ticket_ready;
+    cap.ocsp_stapling = 1;
+    cap.crl = 1;
+    cap.mlkem = 0;          /* no post-quantum groups */
+    cap.alpn = 1;
+    cap.resumption = 1;     /* session-ID cache + tickets */
+    *ctx_out = ctx;
+    if (capability_out) *capability_out = &cap;
+    return &cap;
+
+fail:
+    mf_tls_context_destroy(ctx);
+    return NULL;
+}
+
+int mf_tls_context_add_cert(MfTlsContext *ctx, const MfTlsCertSource *source,
+                            char *error, size_t error_len) {
+    SiteTlsMaterial *mat;
+    X509 *x509;
+    EVP_PKEY *pkey;
+    unsigned k;
+
+    if (!ctx || !source) {
+        if (error && error_len) snprintf(error, error_len, "null context or source");
+        return -1;
+    }
+    if (source->site_index >= MF_MAX_SITES) {
+        if (error && error_len) snprintf(error, error_len, "site index out of range");
+        return -1;
+    }
+    if (!source->cert_path[0] || !source->key_path[0]) {
+        if (error && error_len) snprintf(error, error_len, "missing cert or key path");
+        return -1;
+    }
+    mat = &ctx->site_mat[source->site_index];
+    if (mat->loaded) {
+        if (error && error_len) snprintf(error, error_len, "duplicate certificate for site %u",
+                                         source->site_index);
+        return -1;
+    }
+    x509 = load_cert_file(source->cert_path);
+    if (!x509) {
+        if (error && error_len)
+            snprintf(error, error_len, "failed to parse certificate %s",
+                     source->cert_path);
+        return -1;
+    }
+    pkey = load_key_file(source->key_path);
+    if (!pkey) {
+        if (error && error_len)
+            snprintf(error, error_len, "failed to parse private key %s",
+                     source->key_path);
+        X509_free(x509);
+        return -1;
+    }
+    if (X509_check_private_key(x509, pkey) != 1) {
+        if (error && error_len)
+            snprintf(error, error_len, "certificate and private key do not match for site %u",
+                     source->site_index);
+        X509_free(x509);
+        EVP_PKEY_free(pkey);
+        return -1;
+    }
+    mat->x509 = x509;
+    mat->pkey = pkey;
+    mat->name_count = 0;
+    for (k = 0; k < source->name_count && k < MF_MAX_NAMES; k++) {
+        mat->names[k] = source->names[k];
+        /* Defensive normalization: config already sets is_wildcard. */
+        if (mat->names[k].name[0] == '*' && mat->names[k].name[1] == '.')
+            mat->names[k].is_wildcard = 1;
+        mat->name_count++;
+    }
+    mat->is_default = source->is_default ? 1 : 0;
+    for (k = 0; k < mat->name_count; k++)
+        if (mat->names[k].is_default) mat->is_default = 1;
+    mat->min_minor = (source->min_minor == 3) ? 3 : 2;
+    mat->loaded = 1;
+    ctx->any_cert = 1;
+    return 0;
+}
+
+int mf_tls_context_add_crl(MfTlsContext *ctx, const char *path,
+                           char *error, size_t error_len) {
+    X509_CRL *crl;
+    if (!ctx || !path || !path[0]) {
+        if (error && error_len) snprintf(error, error_len, "null context or CRL path");
+        return -1;
+    }
+    crl = load_crl_file(path);
+    if (!crl) {
+        if (error && error_len)
+            snprintf(error, error_len, "failed to parse CRL %s", path);
+        return -1;
+    }
+    /* The CTX store takes its own reference (X509_STORE_add_crl up-refs);
+     * keep ours for the destroy path. Client-certificate verification is not
+     * enforced yet; the CRL is parsed fail-closed and staged. */
+    if (X509_STORE_add_crl(SSL_CTX_get_cert_store(ctx->ssl_ctx), crl) != 1) {
+        X509_CRL_free(crl);
+        if (error && error_len)
+            snprintf(error, error_len, "failed to stage CRL %s", path);
+        return -1;
+    }
+    ctx->crl = crl;
+    ctx->crl_loaded = 1;
+    return 0;
+}
+
+int mf_tls_context_add_ocsp(MfTlsContext *ctx, const char *path,
+                            char *error, size_t error_len) {
+    FILE *f;
+    unsigned char *buf;
+    long n;
+    if (!ctx || !path || !path[0]) {
+        if (error && error_len) snprintf(error, error_len, "null context or OCSP path");
+        return -1;
+    }
+    f = fopen(path, "rb");
+    if (!f) {
+        if (error && error_len)
+            snprintf(error, error_len, "failed to open OCSP response %s", path);
+        return -1;
+    }
+    if (fseek(f, 0, SEEK_END) != 0 || (n = ftell(f)) < 0 || fseek(f, 0, SEEK_SET) != 0) {
+        fclose(f);
+        if (error && error_len) snprintf(error, error_len, "failed to size OCSP response %s", path);
+        return -1;
+    }
+    if (n == 0 || n > (1L << 20)) {
+        fclose(f);
+        if (error && error_len) snprintf(error, error_len, "invalid OCSP response size %s", path);
+        return -1;
+    }
+    buf = malloc((size_t)n);
+    if (!buf || fread(buf, 1, (size_t)n, f) != (size_t)n) {
+        free(buf);
+        fclose(f);
+        if (error && error_len) snprintf(error, error_len, "failed to read OCSP response %s", path);
+        return -1;
+    }
+    fclose(f);
+    free(ctx->ocsp_der);
+    ctx->ocsp_der = buf;
+    ctx->ocsp_len = (size_t)n;
+    return 0;
+}
+
+int mf_tls_context_set_min_version(MfTlsContext *ctx, unsigned major,
+                                   unsigned minor) {
+    if (!ctx) return -1;
+    if (major != 1 || (minor != 2 && minor != 3)) return -1;
+    ctx->min_major = major;
+    ctx->min_minor = minor;
+    SSL_CTX_set_min_proto_version(ctx->ssl_ctx,
+        minor == 3 ? TLS1_3_VERSION : TLS1_2_VERSION);
+    return 0;
+}
+
+/* Server-preference ALPN selection: walk our wire-format preference list
+ * ([len][bytes] series, no total prefix) and pick the first protocol the
+ * client also offered. Mirrors the mbedTLS backend's conf_alpn_protocols
+ * ordering. NOACK when nothing matches behaves like "no ALPN selected". */
+static int alpn_select_cb(SSL *s, const unsigned char **out,
+                         unsigned char *outlen, const unsigned char *in,
+                         unsigned int inlen, void *arg) {
+    MfTlsContext *ctx = (MfTlsContext *)arg;
+    const unsigned char *wire = ctx->alpn_wire;
+    size_t wlen = ctx->alpn_wire_len;
+    size_t i = 0;
+    (void)s;
+    if (!ctx || !wire || !wlen) return SSL_TLSEXT_ERR_NOACK;
+    while (i < wlen) {
+        unsigned plen = wire[i];
+        const unsigned char *proto = wire + i + 1;
+        size_t j = 0;
+        int found = 0;
+        while (j < inlen) {
+            unsigned clen = in[j];
+            if (j + 1 + clen > inlen) break;
+            if (clen == plen && !memcmp(in + j + 1, proto, plen)) {
+                found = 1;
+                break;
+            }
+            j += clen + 1;
+        }
+        if (found) {
+            *out = proto;
+            *outlen = (unsigned char)plen;
+            return SSL_TLSEXT_ERR_OK;
+        }
+        i += plen + 1;
+    }
+    /* RFC 7301 section 3.2 / mbedTLS parity: no overlap between the client's
+     * ALPN offer and our list is a fatal no_application_protocol alert, not a
+     * silent empty ALPN result. */
+    return SSL_TLSEXT_ERR_ALERT_FATAL;
+}
+
+int mf_tls_context_set_alpn(MfTlsContext *ctx, const char *protocols,
+                            char *error, size_t error_len) {
+    size_t len, i, count = 1, pos = 0;
+    unsigned char *wire;
+    if (!ctx || !protocols || !protocols[0]) {
+        if (error && error_len) snprintf(error, error_len, "empty ALPN protocol list");
+        return -1;
+    }
+    len = strlen(protocols);
+    if (len > 4096) {
+        if (error && error_len) snprintf(error, error_len, "ALPN protocol list too long");
+        return -1;
+    }
+    for (i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)protocols[i];
+        if (c == ',') count++;
+        if (c < 0x21 || c > 0x7e) {
+            if (error && error_len)
+                snprintf(error, error_len, "invalid character in ALPN protocol list");
+            return -1;
+        }
+    }
+    for (i = 0; i <= len; i++) {
+        if (i == len || protocols[i] == ',') {
+            size_t tlen = i - pos;
+            if (tlen == 0 || tlen > 255) {
+                if (error && error_len)
+                    snprintf(error, error_len, "invalid ALPN protocol length");
+                return -1;
+            }
+            pos = i + 1;
+        }
+    }
+    /* Duplicate check against the original comma-separated list. */
+    {
+        const char *toks[256];
+        size_t tok_lens[256];
+        unsigned nt = 0;
+        const char *p = protocols;
+        const char *end = protocols + len;
+        while (p < end && nt < 256) {
+            const char *comma = memchr(p, ',', (size_t)(end - p));
+            size_t tl = comma ? (size_t)(comma - p) : (size_t)(end - p);
+            size_t x;
+            if (tl == 0 || tl > 255) {
+                if (error && error_len)
+                    snprintf(error, error_len, "invalid ALPN protocol length");
+                return -1;
+            }
+            for (x = 0; x < nt; x++) {
+                if (tok_lens[x] == tl && !memcmp(toks[x], p, tl)) {
+                    if (error && error_len)
+                        snprintf(error, error_len,
+                                 "duplicate ALPN protocol \"%.*s\"", (int)tl, p);
+                    return -1;
+                }
+            }
+            toks[nt] = p;
+            tok_lens[nt] = tl;
+            nt++;
+            p = comma ? comma + 1 : end;
+        }
+        if (nt != count) {
+            if (error && error_len) snprintf(error, error_len, "too many ALPN protocols");
+            return -1;
+        }
+    }
+    /* Build the OpenSSL wire format: [len][bytes] per protocol, in order. */
+    wire = malloc(len + count);
+    if (!wire) {
+        if (error && error_len) snprintf(error, error_len, "out of memory");
+        return -1;
+    }
+    {
+        size_t w = 0;
+        const char *p = protocols;
+        const char *end = protocols + len;
+        while (p < end) {
+            const char *comma = memchr(p, ',', (size_t)(end - p));
+            size_t tl = comma ? (size_t)(comma - p) : (size_t)(end - p);
+            wire[w++] = (unsigned char)tl;
+            memcpy(wire + w, p, tl);
+            w += tl;
+            p = comma ? comma + 1 : end;
+        }
+        if (w != len + count) {
+            free(wire);
+            if (error && error_len) snprintf(error, error_len, "ALPN wire build failed");
+            return -1;
+        }
+    }
+    free(ctx->alpn_wire);
+    ctx->alpn_wire = wire;
+    ctx->alpn_wire_len = len + count;
+    SSL_CTX_set_alpn_select_cb(ctx->ssl_ctx, alpn_select_cb, ctx);
+    return 0;
+}
+
+int mf_tls_context_set_tickets(MfTlsContext *ctx, int enabled) {
+    if (!ctx) return -1;
+    if (enabled) {
+        if (!ctx->ticket_ready) return -1;
+        /* Context defaults: stateful/stateless tickets enabled (TLS 1.2
+         * tickets + 2 TLS 1.3 NewSessionTicket messages) and a server-side
+         * session cache for session-ID resumption. */
+        ctx->tickets_enabled = 1;
+    } else {
+        /* SSL_OP_NO_TICKET alone does not stop TLS 1.3 NewSessionTicket
+         * messages (it only makes them stateful); num_tickets governs those.
+         * The session cache would also still allow session-ID resumption, so
+         * disable all three to match the mbedTLS backend's tickets-off
+         * behavior (no resumption of any kind). */
+        SSL_CTX_set_options(ctx->ssl_ctx, SSL_OP_NO_TICKET);
+        SSL_CTX_set_num_tickets(ctx->ssl_ctx, 0);
+        SSL_CTX_set_session_cache_mode(ctx->ssl_ctx, SSL_SESS_CACHE_OFF);
+        ctx->tickets_enabled = 0;
+    }
+    return 0;
+}
+
+int mf_tls_context_finalize(MfTlsContext *ctx, char *error, size_t error_len) {
+    int def = -1, first = -1;
+    unsigned i;
+    if (!ctx) {
+        if (error && error_len) snprintf(error, error_len, "null TLS context");
+        return -1;
+    }
+    if (!ctx->any_cert) {
+        if (error && error_len) snprintf(error, error_len, "no TLS certificate configured");
+        return -1;
+    }
+    for (i = 0; i < MF_MAX_SITES; i++) {
+        if (!ctx->site_mat[i].loaded) continue;
+        if (first < 0) first = (int)i;
+        if (ctx->site_mat[i].is_default && def < 0) def = (int)i;
+    }
+    if (def < 0) def = first;
+    if (def < 0) {
+        if (error && error_len) snprintf(error, error_len, "no usable TLS certificate");
+        return -1;
+    }
+    /* Install the default site's material on the CTX as the baseline cert
+     * (connections without SNI get it even before the servername callback
+     * runs; the callback then overrides per-SSL when SNI selects a site). */
+    if (SSL_CTX_use_certificate(ctx->ssl_ctx, ctx->site_mat[def].x509) != 1 ||
+        SSL_CTX_use_PrivateKey(ctx->ssl_ctx, ctx->site_mat[def].pkey) != 1) {
+        if (error && error_len)
+            snprintf(error, error_len, "failed to install default certificate");
+        return -1;
+    }
+    ctx->default_site = def;
+    return 0;
+}
+
+int mf_tls_context_reseed(MfTlsContext *ctx) {
+    /* OpenSSL 3.0's default DRBG tracks fork ids and auto-reseeds; poll the
+     * system RNG anyway so each worker starts from fresh entropy. */
+    (void)ctx;
+    return RAND_poll() == 1 ? 0 : -1;
+}
+
+void mf_tls_context_destroy(MfTlsContext *ctx) {
+    unsigned i;
+    if (!ctx) return;
+    if (ctx->site_mat) {
+        for (i = 0; i < MF_MAX_SITES; i++) {
+            if (ctx->site_mat[i].loaded) {
+                X509_free(ctx->site_mat[i].x509);
+                EVP_PKEY_free(ctx->site_mat[i].pkey);
+            }
+        }
+    }
+    free(ctx->site_mat);
+    free(ctx->alpn_wire);
+    free(ctx->ocsp_der);
+    if (ctx->crl) X509_CRL_free(ctx->crl);
+    if (ctx->ssl_ctx) SSL_CTX_free(ctx->ssl_ctx);
+    if (ctx->bio_meth) BIO_meth_free(ctx->bio_meth);
+    free(ctx);
+}
+
+/* ---------- per-connection ---------- */
+
+/* Queue input BIO: reads drain conn->in (raw ciphertext fed by mf_tls_feed)
+ * and report WANT_READ (BIO_set_retry_read + -1) when empty, or EOF (0)
+ * after mf_tls_feed_eof; writes go straight to the nonblocking fd and report
+ * WANT_WRITE (BIO_set_retry_write + -1) on EAGAIN. The record layer clears
+ * retry flags and buffers partially written records, so the socket-BIO
+ * contract holds unchanged. */
+
+static int bio_q_read(BIO *b, char *out, int outl) {
+    MfTlsConn *c = (MfTlsConn *)BIO_get_data(b);
+    size_t avail, n;
+    BIO_clear_retry_flags(b);
+    if (!c || c->dead || outl <= 0) return -1;
+    avail = c->in.len - c->in_off;
+    if (!avail) {
+        c->in.len = 0;
+        c->in_off = 0;
+        if (c->input_eof) {
+            c->want_read = 0;
+            return 0; /* transport EOF */
+        }
+        c->want_read = 1;
+        BIO_set_retry_read(b);
+        return -1;
+    }
+    n = avail < (size_t)outl ? avail : (size_t)outl;
+    memcpy(out, c->in.data + c->in_off, n);
+    c->in_off += n;
+    if (c->in_off == c->in.len) {
+        c->in.len = 0;
+        c->in_off = 0;
+    }
+    return (int)n;
+}
+
+static int bio_q_write(BIO *b, const char *in, int inl) {
+    MfTlsConn *c = (MfTlsConn *)BIO_get_data(b);
+    BIO_clear_retry_flags(b);
+    if (!c || c->dead) return -1;
+    if (inl <= 0) return 0;
+    for (;;) {
+        ssize_t n = write(c->fd, in, (size_t)inl);
+        if (n > 0) return (int)n;
+        if (n == 0) {
+            c->want_write = 1;
+            BIO_set_retry_write(b);
+            return -1;
+        }
+        if (errno == EINTR) continue;
+        if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            c->want_write = 1;
+            BIO_set_retry_write(b);
+            return -1;
+        }
+        return -1;
+    }
+}
+
+static int bio_q_create(BIO *b) {
+    BIO_set_init(b, 1);
+    return 1;
+}
+
+static int bio_q_destroy(BIO *b) {
+    (void)b;
+    return 1;
+}
+
+static long bio_q_ctrl(BIO *b, int cmd, long num, void *ptr) {
+    MfTlsConn *c = (MfTlsConn *)BIO_get_data(b);
+    (void)num; (void)ptr;
+    switch (cmd) {
+    case BIO_CTRL_FLUSH: return 1;
+    case BIO_CTRL_PENDING: return c ? (long)(c->in.len - c->in_off) : 0;
+    case BIO_CTRL_WPENDING: return 0;
+    case BIO_CTRL_EOF: return c ? c->input_eof : 0;
+    default: return 0;
+    }
+}
+
+static BIO_METHOD *queue_bio_method(void) {
+    BIO_METHOD *m = BIO_meth_new(0, "mf_tls_queue");
+    if (!m) return NULL;
+    if (BIO_meth_set_write(m, bio_q_write) != 1 ||
+        BIO_meth_set_read(m, bio_q_read) != 1 ||
+        BIO_meth_set_ctrl(m, bio_q_ctrl) != 1 ||
+        BIO_meth_set_create(m, bio_q_create) != 1 ||
+        BIO_meth_set_destroy(m, bio_q_destroy) != 1) {
+        BIO_meth_free(m);
+        return NULL;
+    }
+    return m;
+}
+
+MfTlsConn *mf_tls_conn_create(MfTlsContext *ctx, int fd, uint64_t site_mask,
+                              int default_site) {
+    MfTlsConn *c;
+    int initial_site;
+    BIO *rbio, *wbio;
+    if (!ctx || !ctx->ssl_ctx || fd < 0) return NULL;
+    if (!ctx->bio_meth) {
+        ctx->bio_meth = queue_bio_method();
+        if (!ctx->bio_meth) return NULL;
+    }
+    c = calloc(1, sizeof(*c));
+    if (!c) return NULL;
+    c->ctx = ctx;
+    c->fd = fd;
+    c->site_mask = site_mask ? site_mask : ~(uint64_t)0;
+    c->default_site = default_site;
+    initial_site = select_site(ctx, NULL, c->site_mask, default_site);
+    if (initial_site < 0) {
+        free(c);
+        return NULL;
+    }
+    c->site = initial_site;
+    c->ssl = SSL_new(ctx->ssl_ctx);
+    if (!c->ssl) {
+        free(c);
+        return NULL;
+    }
+    SSL_set_app_data(c->ssl, c);
+    /* Pre-install the listener's default site material; the servername
+     * callback replaces it when SNI selects another site. */
+    if (SSL_use_certificate(c->ssl, ctx->site_mat[initial_site].x509) != 1 ||
+        SSL_use_PrivateKey(c->ssl, ctx->site_mat[initial_site].pkey) != 1) {
+        ERR_clear_error();
+        SSL_free(c->ssl);
+        free(c);
+        return NULL;
+    }
+    rbio = BIO_new(ctx->bio_meth);
+    wbio = BIO_new(ctx->bio_meth);
+    if (!rbio || !wbio) {
+        BIO_free(rbio);
+        BIO_free(wbio);
+        SSL_free(c->ssl);
+        free(c);
+        return NULL;
+    }
+    BIO_set_data(rbio, c);
+    BIO_set_data(wbio, c);
+    /* SSL_set_bio takes ownership of both BIOs. */
+    SSL_set_bio(c->ssl, rbio, wbio);
+    SSL_set_accept_state(c->ssl);
+    return c;
+}
+
+int mf_tls_feed(MfTlsConn *conn, const void *data, size_t len) {
+    size_t pending;
+    if (!conn || conn->dead || (!data && len)) return -1;
+    if (!len) return 0;
+    if (conn->input_eof) return -1;
+    pending = conn->in.len - conn->in_off;
+    if (len > MF_TLS_INPUT_MAX - pending) return -1;
+    if (conn->in_off && conn->in_off == conn->in.len) {
+        conn->in.len = 0;
+        conn->in_off = 0;
+    }
+    if (buffer_append(&conn->in, data, len) != 0) return -1;
+    return 0;
+}
+
+int mf_tls_feed_eof(MfTlsConn *conn) {
+    if (!conn || conn->dead) return -1;
+    conn->input_eof = 1;
+    return 0;
+}
+
+int mf_tls_handshake(MfTlsConn *conn) {
+    int r, e;
+    unsigned req_minor = 2;
+    if (!conn || conn->dead) return MF_TLS_ERROR;
+    if (conn->handshake_done) return MF_TLS_OK;
+    conn->want_read = conn->want_write = 0;
+    r = SSL_do_handshake(conn->ssl);
+    if (r != 1) {
+        e = SSL_get_error(conn->ssl, r);
+        if (e == SSL_ERROR_WANT_READ) {
+            conn->want_read = 1;
+            return MF_TLS_WANT_READ;
+        }
+        if (e == SSL_ERROR_WANT_WRITE) {
+            conn->want_write = 1;
+            return MF_TLS_WANT_WRITE;
+        }
+        conn->dead = 1;
+        ERR_clear_error();
+        return MF_TLS_ERROR;
+    }
+    /* Per-site minimum (the context-wide floor handled the common case;
+     * shared-IP SNI sites may ask for 1.3 while another site allows 1.2).
+     * OpenSSL has no public per-connection alert API, so the connection is
+     * marked dead and the server closes the TCP stream. */
+    if (conn->site >= 0 && conn->site < (int)MF_MAX_SITES &&
+        conn->ctx->site_mat[conn->site].loaded)
+        req_minor = conn->ctx->site_mat[conn->site].min_minor;
+    if (req_minor > 2 && SSL_version(conn->ssl) < TLS1_3_VERSION) {
+        conn->dead = 1;
+        return MF_TLS_ERROR;
+    }
+    /* Capture the negotiated ALPN (NUL-terminated copy; the SSL-owned buffer
+     * is not NUL-terminated). */
+    {
+        const unsigned char *alpn = NULL;
+        unsigned alen = 0;
+        SSL_get0_alpn_selected(conn->ssl, &alpn, &alen);
+        if (alpn && alen > 0 && alen < sizeof(conn->alpn)) {
+            memcpy(conn->alpn, alpn, alen);
+            conn->alpn[alen] = 0;
+        } else {
+            conn->alpn[0] = 0;
+        }
+    }
+    conn->want_read = conn->want_write = 0;
+    conn->handshake_done = 1;
+    return MF_TLS_OK;
+}
+
+int mf_tls_read(MfTlsConn *conn, Buffer *out) {
+    unsigned char buf[16384];
+    int r, e;
+    if (!conn || conn->dead || !conn->handshake_done || !out)
+        return MF_TLS_ERROR;
+    conn->want_read = conn->want_write = 0;
+    r = SSL_read(conn->ssl, buf, (int)sizeof(buf));
+    if (r > 0) {
+        if (buffer_append(out, buf, (size_t)r) != 0) {
+            conn->dead = 1;
+            return MF_TLS_ERROR;
+        }
+        return r;
+    }
+    e = SSL_get_error(conn->ssl, r);
+    if (e == SSL_ERROR_ZERO_RETURN)
+        return MF_TLS_IO_EOF;
+    if (e == SSL_ERROR_WANT_READ) {
+        conn->want_read = 1;
+        return 0;
+    }
+    if (e == SSL_ERROR_WANT_WRITE) {
+        conn->want_write = 1;
+        return 0;
+    }
+    /* Transport EOF without close_notify (mbedTLS maps bare EOF to EOF). */
+    if (e == SSL_ERROR_SYSCALL && r == 0)
+        return MF_TLS_IO_EOF;
+    conn->dead = 1;
+    ERR_clear_error();
+    return MF_TLS_ERROR;
+}
+
+int mf_tls_write(MfTlsConn *conn, const void *data, size_t len) {
+    int r, e;
+    if (!conn || conn->dead || !conn->handshake_done || (!data && len))
+        return MF_TLS_ERROR;
+    if (!len) return 0;
+    conn->want_read = conn->want_write = 0;
+    r = SSL_write(conn->ssl, data, (int)len);
+    if (r > 0) return r;
+    e = SSL_get_error(conn->ssl, r);
+    if (e == SSL_ERROR_WANT_WRITE) {
+        conn->want_write = 1;
+        return 0;
+    }
+    if (e == SSL_ERROR_WANT_READ) {
+        conn->want_read = 1;
+        return 0;
+    }
+    conn->dead = 1;
+    ERR_clear_error();
+    return MF_TLS_ERROR;
+}
+
+const char *mf_tls_version(MfTlsConn *conn) {
+    if (!conn || !conn->handshake_done) return NULL;
+    return SSL_get_version(conn->ssl);
+}
+
+const char *mf_tls_ciphersuite(MfTlsConn *conn) {
+    if (!conn || !conn->handshake_done) return NULL;
+    return SSL_get_cipher_name(conn->ssl);
+}
+
+const char *mf_tls_alpn(MfTlsConn *conn) {
+    if (!conn || !conn->handshake_done) return NULL;
+    return conn->alpn[0] ? conn->alpn : NULL;
+}
+
+int mf_tls_conn_site(const MfTlsConn *conn) {
+    return conn ? conn->site : -1;
+}
+
+int mf_tls_want_read(MfTlsConn *conn) {
+    return (conn && conn->want_read) ? 1 : 0;
+}
+
+int mf_tls_want_write(MfTlsConn *conn) {
+    return (conn && conn->want_write) ? 1 : 0;
+}
+
+void mf_tls_close_notify(MfTlsConn *conn) {
+    if (!conn || conn->dead || !conn->handshake_done || !conn->ssl) return;
+    /* Best-effort, ignores EAGAIN: the fd is nonblocking and the caller is
+     * closing the connection immediately afterwards. */
+    (void)SSL_shutdown(conn->ssl);
+    ERR_clear_error();
+}
+
+void mf_tls_conn_destroy(MfTlsConn *conn) {
+    if (!conn) return;
+    if (conn->ssl) SSL_free(conn->ssl); /* also frees the attached BIOs */
+    buffer_free(&conn->in);
+    free(conn);
+}
