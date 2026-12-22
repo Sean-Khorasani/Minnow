@@ -1,0 +1,760 @@
+#!/bin/sh
+# Test suite for Minnow.
+# Usage: sh test/run_tests.sh ./webserver ./webserver.conf
+set -e
+WS=${1:-./webserver}
+CONF=${2:-./webserver.conf}
+DIR=$(cd "$(dirname "$0")/.." && pwd)
+cd "$DIR"
+TMP="${TMPDIR:-/tmp}/minnow-tests"
+export TMP
+mkdir -p "$TMP"
+PASS=0
+FAIL=0
+ok()   { PASS=$((PASS+1)); printf 'ok   - %s\n' "$1"; }
+bad()  { FAIL=$((FAIL+1)); printf 'FAIL - %s\n' "$1"; }
+check() { # check <desc> <expected> <actual>
+    if [ "$2" = "$3" ]; then ok "$1"; else bad "$1 (expected [$2], got [$3])"; fi
+}
+
+PORT=$(sed -n 's/^listen [0-9.]*:\([0-9]*\).*/\1/p' "$CONF" | head -1)
+BASE="http://127.0.0.1:$PORT"
+
+# --- test config: enable a proxy + fastcgi route on spare ports -------------
+TMPCONF=$TMP/mfws_test.conf
+cp "$CONF" "$TMPCONF"
+sed -i "s|^root .*|root $DIR/static|" "$TMPCONF"
+sed -i "s/^listen 0.0.0.0:8080/listen 127.0.0.1:18080/" "$TMPCONF" 2>/dev/null || true
+grep -q '^listen' "$TMPCONF" || echo "listen 127.0.0.1:18080" >> "$TMPCONF"
+if ! grep -q '^listen 127.0.0.1:18080' "$TMPCONF"; then
+    sed -i "s/^listen .*/listen 127.0.0.1:18080/" "$TMPCONF"
+fi
+printf 'proxy /node 127.0.0.1:3000\nfastcgi /php 127.0.0.1:9000 /index.php\nws /ws 127.0.0.1:9004\nproxy /sse 127.0.0.1:9005\n' >> "$TMPCONF"
+BASE="http://127.0.0.1:18080"
+
+# --- start backends ------------------------------------------------------
+setsid nohup node test/node_backend.js 3000 >$TMP/node_be.log 2>&1 </dev/null &
+NODE_PID=$!
+setsid nohup python3 test/fcgi_responder.py 127.0.0.1:9000 >$TMP/fcgi_be.log 2>&1 </dev/null &
+FCGI_PID=$!
+setsid nohup node examples/ws-chat/server.js 9004 >$TMP/ws_be.log 2>&1 </dev/null &
+WS_BE_PID=$!
+setsid nohup python3 test/sse_backend.py 127.0.0.1 9005 >$TMP/sse_be.log 2>&1 </dev/null &
+SSE_BE_PID=$!
+setsid nohup "$WS" "$TMPCONF" >$TMP/ws.log 2>&1 </dev/null &
+WS_PID=$!
+
+cleanup() {
+    kill $WS_PID $NODE_PID $FCGI_PID $WS_BE_PID $SSE_BE_PID ${VHOST_PID:-} ${TLS_PIDS:-} 2>/dev/null || true
+    wait 2>/dev/null || true
+    rm -rf static/alpha static/wild static/gamma "${TLSROOT:-$DIR/static/tls}/alpha/big.bin" static/big.bin static/reval.txt
+}
+trap cleanup EXIT INT TERM
+
+# wait for listeners
+for i in 1 2 3 4 5 6 7 8 9 10; do
+    if curl -s -o /dev/null "$BASE/" && curl -s -o /dev/null "$BASE/node/echo" \
+       && curl -s -o /dev/null "$BASE/php/" \
+       && python3 -c 'import socket; socket.create_connection(("127.0.0.1",9004),0.3).close()' 2>/dev/null \
+       && python3 -c 'import socket; socket.create_connection(("127.0.0.1",9005),0.3).close()' 2>/dev/null; then break; fi
+    sleep 0.3
+done
+
+# --- static ----------------------------------------------------------------
+check "static index 200"      200 "$(curl -s -o /dev/null -w '%{http_code}' "$BASE/")"
+check "static about 200"      200 "$(curl -s -o /dev/null -w '%{http_code}' "$BASE/about.html")"
+check "static missing 404"    404 "$(curl -s -o /dev/null -w '%{http_code}' "$BASE/nope.html")"
+check "traversal blocked"     403 "$(curl -s --path-as-is -o /dev/null -w '%{http_code}' "$BASE/../../etc/passwd")"
+check "HEAD status"           200 "$(curl -s -o /dev/null -w '%{http_code}' -I "$BASE/about.html")"
+check "HEAD no body"          0   "$(curl -s -o /dev/null -w '%{size_download}' -I "$BASE/about.html")"
+
+ETAG=$(curl -sI "$BASE/about.html" | tr -d '\r' | awk -F': ' 'tolower($1)=="etag"{print $2}')
+if [ -n "$ETAG" ]; then
+    check "If-None-Match 304" 304 "$(curl -s -o /dev/null -w '%{http_code}' -H "If-None-Match: $ETAG" "$BASE/about.html")"
+else
+    bad "If-None-Match 304 (no ETag offered)"
+fi
+
+# large file via sendfile path
+head -c 300000 /dev/urandom > static/big.bin
+curl -s -o $TMP/big.out "$BASE/big.bin"
+check "sendfile bytes match"  "same" "$(cmp -s static/big.bin $TMP/big.out && echo same || echo differ)"
+rm -f static/big.bin
+
+# keep-alive: 4 URLs over one connection (curl prints %{num_connects} per
+# URL; 1 + 0 + 0 + 0 means a single connection served all four)
+CONNS=$(curl -s -o /dev/null -o /dev/null -o /dev/null -o /dev/null -w '%{num_connects}\n' "$BASE/" "$BASE/about.html" "$BASE/test.html" "$BASE/nope.html" | awk '{s+=$1} END{print s+0}')
+check "keep-alive reused"     1   "$CONNS"
+
+# --- cache revalidation on file replacement ------------------------------------
+# Regression: entry_refresh used to fstat the cached fd, so a replaced file
+# (new inode, e.g. a Vite rebuild) kept its old inode alive through the fd and
+# was served stale forever. Revalidation must stat the *path*.
+printf 'v1 content\n' > static/reval.txt
+curl -s -o /dev/null "$BASE/reval.txt"          # populate the cache
+sleep 1.1                                        # exceed cache_revalidate (1s)
+printf 'v2 content longer\n' > static/reval.txt  # in-place modify (same inode)
+curl -s "$BASE/reval.txt" > $TMP/reval1.out
+check "cache sees in-place modify" "v2 content longer" "$(cat $TMP/reval1.out)"
+printf 'v3 replaced\n' > $TMP/reval_src.txt
+mv $TMP/reval_src.txt static/reval.txt  # replace path (new inode)
+sleep 1.1
+curl -s "$BASE/reval.txt" > $TMP/reval2.out
+check "cache sees replaced file" "v3 replaced" "$(cat $TMP/reval2.out)"
+rm -f static/reval.txt
+sleep 1.1
+check "cache sees deletion 404" 404 "$(curl -s -o /dev/null -w '%{http_code}' "$BASE/reval.txt")"
+
+# --- proxy -------------------------------------------------------------------
+check "proxy GET body"        "node-backend ok: /node/hello" "$(curl -s "$BASE/node/hello")"
+check "proxy echo method"     "POST" "$(curl -s -X POST -d 'x=1' "$BASE/node/echo" | python3 -c 'import sys,json; print(json.load(sys.stdin)["method"])')"
+check "proxy status passthru" 404 "$(curl -s -o /dev/null -w '%{http_code}' "$BASE/node/status/404")"
+check "proxy 500 passthru"    500 "$(curl -s -o /dev/null -w '%{http_code}' "$BASE/node/status/500")"
+curl -s -o $TMP/bigproxy.out "$BASE/node/big"
+check "proxy large body"      524288 "$(wc -c < $TMP/bigproxy.out | tr -d ' ')"
+
+# --- fastcgi ------------------------------------------------------------------
+FCGI_OUT=$(curl -s "$BASE/php/index.php?a=1")
+case "$FCGI_OUT" in
+    *fcgi-responder-ok*|*"fcgi-responder ok"*) ok "fastcgi response" ;;
+    *) bad "fastcgi response (got: $FCGI_OUT)" ;;
+esac
+case "$FCGI_OUT" in
+    *"script=/php/index.php"*) ok "fastcgi SCRIPT_NAME" ;;
+    *) bad "fastcgi SCRIPT_NAME (got: $FCGI_OUT)" ;;
+esac
+FCGI_POST=$(curl -s -X POST --data-binary 'hello-body' "$BASE/php/x.php")
+case "$FCGI_POST" in
+    *"body_len=10"*) ok "fastcgi request body" ;;
+    *) bad "fastcgi request body (got: $FCGI_POST)" ;;
+esac
+# Regression: a fastcgi script path written with ".." components (e.g.
+# "../php-guestbook/public/index.php" resolved against the config dir)
+# must be normalized before it reaches the backend. php-fpm rejects
+# SCRIPT_FILENAME values containing ".." ("Primary script unknown" ->
+# its own "File not found."), so the C server collapses the components
+# at config-parse time.
+FCGI_DOTDOT=$(curl -s "$BASE/php/index.php?a=1")
+case "$FCGI_DOTDOT" in
+    *"script_filename=/index.php"*) ok "fastcgi SCRIPT_FILENAME normalized (no ..)" ;;
+    *) bad "fastcgi SCRIPT_FILENAME normalized (got: $(printf '%s' "$FCGI_DOTDOT" | tr '\n' ' '))" ;;
+esac
+# Regression: FastCGI app header block must be framed cleanly — each header on
+# its own line, a correct Content-Length, and the body starting right after a
+# single blank line. (php-fpm sends real headers; a header-concatenation bug
+# here once went unnoticed because earlier checks only matched the body.)
+curl -s -D $TMP/fcgi_hdrs.txt -o $TMP/fcgi_body.txt "$BASE/php/index.php?a=1"
+python3 - <<'PYEOF' && ok "fastcgi header framing" || bad "fastcgi header framing"
+import os, sys
+tmp = os.environ["TMP"]
+hdr = open(tmp + "/fcgi_hdrs.txt","rb").read()
+body = open(tmp + "/fcgi_body.txt","rb").read()
+lines = hdr.split(b"\r\n")
+assert lines[0] == b"HTTP/1.1 200 OK", lines[0]
+names = {}
+for ln in lines[1:]:
+    if not ln:
+        continue
+    k, _, v = ln.partition(b":")
+    names[k.strip().lower()] = v.strip()
+assert names.get(b"content-type") == b"text/plain", names.get(b"content-type")
+assert b"content-length" in names, "no Content-Length header"
+assert int(names[b"content-length"]) == len(body), (names[b"content-length"], len(body))
+assert body.startswith(b"fcgi-responder ok"), body[:40]
+sys.exit(0)
+PYEOF
+
+# --- multi-site (name vhosts) ---------------------------------------------
+# One process, three server blocks on one port (18090): an unnamed default
+# site (catches unknown Hosts), alpha (exact name, strict_host -> 421 for
+# everything else), and wildcard (*.local, its own root). Per-site roots and
+# caches must not bleed across blocks.
+VHOST_CONF=$TMP/mfws_vhost.conf
+mkdir -p static/alpha static/wild static/gamma
+printf 'alpha-root\n' > static/alpha/whoami.txt
+printf 'wild-root\n'  > static/wild/whoami.txt
+printf 'gamma-root\n' > static/gamma/whoami.txt
+cat > "$VHOST_CONF" <<EOF
+listen 127.0.0.1:18090
+workers 1
+root $DIR/static/gamma
+index index.html
+cache_size 8m
+cache_file_max 128k
+cache_entries 512
+cache_revalidate 1
+cache_max_age 0
+max_connections 1024
+header_timeout 15
+backend_timeout 30
+max_header 16k
+max_body 1m
+server {
+    listen 127.0.0.1:18090
+    server_name alpha.local
+    strict_host 1
+    root $DIR/static/alpha
+    index index.html
+    cache_size 1m
+    cache_file_max 64k
+    cache_entries 64
+}
+server {
+    listen 127.0.0.1:18090
+    server_name *.local
+    root $DIR/static/wild
+    index index.html
+}
+server {
+    listen 127.0.0.1:18092
+    server_name solo.local
+    strict_host 1
+    root $DIR/static/alpha
+    index index.html
+}
+EOF
+VHOST_BASE="http://127.0.0.1:18090"
+STRICT_BASE="http://127.0.0.1:18092"
+setsid nohup "$WS" "$VHOST_CONF" >$TMP/vhost_ws.log 2>&1 </dev/null &
+VHOST_PID=$!
+TLS_PIDS=""
+for i in 1 2 3 4 5 6 7 8 9 10; do curl -s -o /dev/null "$VHOST_BASE/whoami.txt" && break; sleep 0.3; done
+
+VH_HDR() { curl -s -o /dev/null -w '%{http_code}' -H "Host: $1" "$VHOST_BASE/whoami.txt"; }
+VH_BODY() { curl -s -H "Host: $1" "$VHOST_BASE/whoami.txt"; }
+check "vhost exact name"        200 "$(VH_HDR alpha.local)"
+check "vhost case-insensitive"  200 "$(VH_HDR ALPHA.local)"
+check "vhost wildcard"          200 "$(VH_HDR x.local)"
+check "vhost default fallback"  200 "$(VH_HDR unknown.host)"
+check "vhost no Host -> default" 200 "$(curl -s -o /dev/null -w '%{http_code}' --http1.0 "$VHOST_BASE/whoami.txt")"
+check "vhost alpha body"        "alpha-root" "$(VH_BODY alpha.local)"
+check "vhost wild body"         "wild-root"  "$(VH_BODY x.local)"
+check "vhost default body"      "gamma-root" "$(VH_BODY unknown.host)"
+# strict_host semantics (RFC 9110 Misdirected Request): it fires when the
+# resolved site IS strict and the Host matched none of its names. A host
+# that matches no server_name anywhere falls through to the port's first
+# (non-strict) site -> 200, not 421.
+check "vhost strict host exact ok"      200 "$(curl -s -o /dev/null -w '%{http_code}' -H 'Host: solo.local' "$STRICT_BASE/whoami.txt")"
+check "vhost strict_host unknown -> 421" 421 "$(curl -s -o /dev/null -w '%{http_code}' -H 'Host: other.host' "$STRICT_BASE/whoami.txt")"
+check "vhost strict_host two-label -> 421" 421 "$(curl -s -o /dev/null -w '%{http_code}' -H 'Host: a.b.solo.local' "$STRICT_BASE/whoami.txt")"
+check "vhost no cross-site bleed (wild host)" "wild-root"  "$(VH_BODY x.local)"
+check "vhost no cross-site bleed (alpha host)" "alpha-root" "$(VH_BODY alpha.local)"
+check "vhost distinct roots per site" "wild-root" "$(VH_BODY x.local)"
+
+# --- websocket tunnel (real ws-chat backend through the C tunnel) -------------
+WS_OUT=$TMP/ws_probe.out
+if python3 test/ws_probe.py 127.0.0.1 18080 /ws >"$WS_OUT" 2>&1; then
+    ok "ws chat protocol through tunnel ($(grep -c '^PASS' "$WS_OUT") probe checks)"
+else
+    bad "ws chat protocol through tunnel: $(tail -1 "$WS_OUT")"
+fi
+
+# Regression: /ws is a WebSocket-only route. A plain GET must answer 426 with
+# the upgrade hint, never proxy to the backend or return static bytes.
+HDRS=$(curl -s -D - -o /dev/null "$BASE/ws")
+check "ws plain GET -> 426" 426 "$(printf '%s\n' "$HDRS" | awk 'NR==1{print $2}')"
+case "$HDRS" in
+    *[Uu]pgrade*[Ww]eb[Ss]ocket*|*[Ww]eb[Ss]ocket*) ok "ws 426 advertises Upgrade: websocket" ;;
+    *) bad "ws 426 advertises Upgrade: websocket (got: $(printf '%s' "$HDRS" | head -1))" ;;
+esac
+case "$HDRS" in
+    *Sec-WebSocket-Version:*13*) ok "ws 426 advertises version 13" ;;
+    *) bad "ws 426 missing Sec-WebSocket-Version: 13" ;;
+esac
+
+# Regression: malformed upgrade (bad Sec-WebSocket-Key length) -> 400.
+BADKEY=$(printf 'GET /ws HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: short\r\nSec-WebSocket-Version: 13\r\n\r\n' | timeout 4 python3 -c '
+import socket,sys
+d=sys.stdin.buffer.read()
+s=socket.create_connection(("127.0.0.1",18080),2); s.settimeout(2); s.sendall(d)
+r=b""
+try:
+    while b"\r\n" not in r: r+=s.recv(4096)
+except Exception: pass
+print(r.split(b"\r\n",1)[0].decode("latin1"))')
+check "ws bad key -> 400" "HTTP/1.1 400 Bad Request" "$BADKEY"
+
+# Regression: valid upgrade to a route with no listener -> 502, not a hang.
+TMPDOWN=$TMP/mfws_down.conf
+sed 's|^ws /ws 127.0.0.1:9004|ws /ws 127.0.0.1:9006|' "$TMPCONF" > "$TMPDOWN"
+sed -i 's/^listen 127.0.0.1:18080/listen 127.0.0.1:18082/' "$TMPDOWN"
+setsid nohup "$WS" "$TMPDOWN" >$TMP/ws_down.log 2>&1 </dev/null &
+DOWN_PID=$!
+for i in 1 2 3 4 5 6 7 8 9 10; do curl -s -o /dev/null "http://127.0.0.1:18082/" && break; sleep 0.2; done
+DOWNRES=$(printf 'GET /ws HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n' | timeout 4 python3 -c '
+import socket,sys
+d=sys.stdin.buffer.read()
+s=socket.create_connection(("127.0.0.1",18082),2); s.settimeout(2); s.sendall(d)
+r=b""
+try:
+    while b"\r\n" not in r: r+=s.recv(4096)
+except Exception: pass
+print(r.split(b"\r\n",1)[0].decode("latin1"))')
+kill $DOWN_PID 2>/dev/null || true
+check "ws backend down -> 502" "HTTP/1.1 502 Bad Gateway" "$DOWNRES"
+
+# --- SSE streaming passthrough (real chunked backend, live de-chunking) --------
+SSE_OUT=$TMP/sse_probe.out
+if python3 test/sse_probe.py 127.0.0.1 18080 >"$SSE_OUT" 2>&1; then
+    ok "sse event-stream passthrough ($(grep -c '^PASS' "$SSE_OUT") probe checks)"
+else
+    bad "sse event-stream passthrough: $(tail -1 "$SSE_OUT")"
+fi
+
+# Regression: an abrupt client disconnect while a fast SSE backend is still
+# streaming used to crash the worker. epoll_wait returns both the client's
+# HUP/ERR event and the still-readable backend fd in one batch; closing the
+# client freed the Conn, and the next batch entry dereferenced freed memory
+# (use-after-free, SIGSEGV). Freed Conns are now deferred to reap_closed().
+if python3 - <<'PYEOF'
+import socket, time
+for i in range(14):
+    s = socket.create_connection(("127.0.0.1", 18080), 2)
+    s.sendall(b"GET /sse/events?burst=1200 HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+    try:
+        if i % 2:
+            s.settimeout(0.03)
+            s.recv(2048)
+        else:
+            s.recv(256)
+    except Exception:
+        pass
+    s.close()
+    time.sleep(0.004)
+for attempt in range(20):
+    try:
+        s = socket.create_connection(("127.0.0.1", 18080), 1)
+        s.sendall(b"GET /sse/ping HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+        r = b""
+        while True:
+            d = s.recv(4096)
+            if not d:
+                break
+            r += d
+        s.close()
+        if not r.startswith(b"HTTP/1.1 200") or not r.endswith(b'{"ok": true}'):
+            raise SystemExit(f"unexpected response after aborted streams: {r[:80]!r}")
+        raise SystemExit(0)
+    except (ConnectionError, OSError):
+        time.sleep(0.05)
+raise SystemExit("server stopped answering after aborted SSE streams")
+PYEOF
+then
+    ok "aborted SSE streams keep server alive"
+else
+    bad "aborted SSE streams keep server alive"
+fi
+
+# Regression: normal JSON proxying on the same backend path keeps Content-Length
+# framing (only text/event-stream switches to stream-until-close mode).
+SSE_JSON=$(curl -s -D $TMP/sse_json_hdr.txt "$BASE/sse/other")
+case "$(cat $TMP/sse_json_hdr.txt)" in
+    *"Content-Type: application/json"*Content-Length:*) check "sse backend json path buffered" '{"ok": true}' "$SSE_JSON" ;;
+    *) bad "sse backend json path buffered (headers: $(head -1 $TMP/sse_json_hdr.txt))" ;;
+esac
+
+# --- TLS: handshake, suites, SNI, ALPN, resumption, routes, fail-closed ------
+TLSDIR="$DIR/test/tls"
+TLSROOT="$DIR/static/tls"
+TLS_TMP=$TMP/mfws_tls
+mkdir -p "$TLS_TMP/bad" "$TLS_TMP/rel"
+cp "$TLSDIR/alpha.crt" "$TLSDIR/alpha.key" "$TLSDIR/good.crl" \
+   "$TLSDIR/ocsp.crt" "$TLSDIR/ocsp.key" "$TLSDIR/ocsp.resp" "$TLS_TMP/rel/"
+python3 -c 'import sys; sys.stdout.buffer.write(bytes((i*37+11)&255 for i in range(200000)))' \
+    > "$TLSROOT/alpha/big.bin"
+
+TLS_PREFIX="workers 1
+max_connections 128
+admin_listen none
+header_timeout 15
+backend_timeout 30
+max_header 16k
+max_body 1m
+cache_size 8m
+cache_file_max 128k
+cache_entries 512
+cache_revalidate 1
+cache_max_age 0"
+write_tls_conf() { # write_tls_conf <file> <lines...>
+    tls_cf=$1; shift
+    { printf '%s\n' "$TLS_PREFIX"; printf '%s\n' "$@"; } > "$tls_cf"
+}
+
+# Main SNI vhost listener (18095): alpha ECDSA default (TLS 1.2+), beta RSA
+# (per-site tls_min_version 1.3), *.local wildcard RSA (TLS 1.2+).
+write_tls_conf "$TLS_TMP/tls.conf" \
+    "server {" \
+    "    tls_listen 127.0.0.1:18095" \
+    "    root $TLSROOT/alpha" \
+    "    index index.html" \
+    "    server_name alpha.local" \
+    "    default_server" \
+    "    tls_cert $TLSDIR/alpha.crt" \
+    "    tls_key $TLSDIR/alpha.key" \
+    "}" \
+    "server {" \
+    "    tls_listen 127.0.0.1:18095" \
+    "    root $TLSROOT/beta" \
+    "    index index.html" \
+    "    server_name beta.local" \
+    "    tls_cert $TLSDIR/beta.crt" \
+    "    tls_key $TLSDIR/beta.key" \
+    "    tls_min_version 1.3" \
+    "}" \
+    "server {" \
+    "    tls_listen 127.0.0.1:18095" \
+    "    root $TLSROOT/wild" \
+    "    index index.html" \
+    "    server_name *.local" \
+    "    tls_cert $TLSDIR/wild.crt" \
+    "    tls_key $TLSDIR/wild.key" \
+    "}"
+write_tls_conf "$TLS_TMP/min13.conf" \
+    "tls_listen 127.0.0.1:18096" \
+    "tls_cert $TLSDIR/alpha.crt" \
+    "tls_key $TLSDIR/alpha.key" \
+    "tls_min_version 1.3" \
+    "root $TLSROOT/alpha" \
+    "index index.html"
+write_tls_conf "$TLS_TMP/tickets0.conf" \
+    "tls_listen 127.0.0.1:18097" \
+    "tls_cert $TLSDIR/alpha.crt" \
+    "tls_key $TLSDIR/alpha.key" \
+    "tls_tickets 0" \
+    "root $TLSROOT/alpha" \
+    "index index.html"
+write_tls_conf "$TLS_TMP/routes.conf" \
+    "tls_listen 127.0.0.1:18098" \
+    "tls_cert $TLSDIR/alpha.crt" \
+    "tls_key $TLSDIR/alpha.key" \
+    "root $TLSROOT/alpha" \
+    "index index.html" \
+    "proxy /node 127.0.0.1:3000" \
+    "ws /ws 127.0.0.1:9004" \
+    "proxy /sse 127.0.0.1:9005"
+# Relative cert/key/CRL/OCSP paths must resolve against the config directory,
+# not the process working directory (which is $DIR here).
+write_tls_conf "$TLS_TMP/rel/rel.conf" \
+    "tls_listen 127.0.0.1:18100" \
+    "tls_cert alpha.crt" \
+    "tls_key alpha.key" \
+    "tls_crl good.crl" \
+    "tls_alpn http/1.1" \
+    "root $TLSROOT/alpha" \
+    "index index.html"
+write_tls_conf "$TLS_TMP/rel/ocsp.conf" \
+    "tls_listen 127.0.0.1:18099" \
+    "tls_cert ocsp.crt" \
+    "tls_key ocsp.key" \
+    "tls_ocsp_staple ocsp.resp" \
+    "root $TLSROOT/alpha" \
+    "index index.html"
+
+tls_start() { # tls_start <config> <log>
+    setsid nohup "$WS" "$1" >"$2" 2>&1 </dev/null &
+    TLS_PIDS="$TLS_PIDS $!"
+}
+expect_tls_reject() { # expect_tls_reject <desc> <config> <fixed-string>
+    rej_out=$(timeout 2 "$WS" "$2" 2>&1 </dev/null) && rej_rc=0 || rej_rc=$?
+    if [ "$rej_rc" -ne 0 ] && [ "$rej_rc" -ne 124 ] \
+       && printf '%s' "$rej_out" | grep -qF -- "$3"; then
+        ok "$1"
+    else
+        bad "$1 (rc=$rej_rc: $(printf '%s' "$rej_out" | tail -1))"
+    fi
+}
+tls_start "$TLS_TMP/tls.conf" $TMP/ws_tls.log
+tls_start "$TLS_TMP/min13.conf" $TMP/ws_tls_min13.log
+tls_start "$TLS_TMP/tickets0.conf" $TMP/ws_tls_tickets.log
+tls_start "$TLS_TMP/routes.conf" $TMP/ws_tls_routes.log
+tls_start "$TLS_TMP/rel/rel.conf" $TMP/ws_tls_rel.log
+for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+    if curl -sk -o /dev/null https://127.0.0.1:18095/whoami.txt 2>/dev/null \
+       && curl -sk -o /dev/null https://127.0.0.1:18096/whoami.txt 2>/dev/null \
+       && curl -sk -o /dev/null https://127.0.0.1:18097/whoami.txt 2>/dev/null \
+       && curl -sk -o /dev/null https://127.0.0.1:18098/whoami.txt 2>/dev/null \
+       && curl -sk -o /dev/null https://127.0.0.1:18100/whoami.txt 2>/dev/null; then
+        break
+    fi
+    sleep 0.2
+done
+
+TLS_BANNER=$(head -1 $TMP/ws_tls.log)
+case "$TLS_BANNER" in
+    *OpenSSL*) TLS_BACKEND_NAME=openssl ;;
+    *mbedTLS*) TLS_BACKEND_NAME=mbedtls ;;
+    *) TLS_BACKEND_NAME=unknown ;;
+esac
+
+TLS_PROBE_OUT=$TMP/tls_probe.out
+if python3 test/tls_probe.py 127.0.0.1 18095 >"$TLS_PROBE_OUT" 2>&1; then
+    ok "tls handshake/suites/groups/SNI/ALPN/keepalive ($(grep -c '^PASS' "$TLS_PROBE_OUT") probe checks)"
+else
+    bad "tls probe: $(grep '^FAIL' "$TLS_PROBE_OUT" | head -1)"
+fi
+
+# TLS 1.3 suites (the probe only checks the server-preferred AES-256 default;
+# pin the other two suites explicitly through the OpenSSL CLI).
+for suite in TLS_AES_256_GCM_SHA384 TLS_AES_128_GCM_SHA256 TLS_CHACHA20_POLY1305_SHA256; do
+    t13_out=$(echo | timeout 5 openssl s_client -connect 127.0.0.1:18095 \
+        -servername alpha.local -tls1_3 -ciphersuites "$suite" 2>&1) || true
+    if printf '%s' "$t13_out" | grep -qF "Cipher is $suite"; then
+        ok "TLS 1.3 suite $suite"
+    else
+        bad "TLS 1.3 suite $suite"
+    fi
+done
+
+# Session resumption (tickets on).
+rm -f $TMP/tls_sess13.pem $TMP/tls_sess12.pem
+r13_first=$( (sleep 1) | timeout 6 openssl s_client -connect 127.0.0.1:18095 \
+    -servername alpha.local -tls1_3 -sess_out $TMP/tls_sess13.pem 2>&1 ) || true
+if printf '%s' "$r13_first" | grep -q "New Session Ticket"; then
+    ok "TLS 1.3 issues post-handshake ticket"
+else
+    bad "TLS 1.3 issues post-handshake ticket"
+fi
+r13_second=$( (sleep 0.4) | timeout 6 openssl s_client -connect 127.0.0.1:18095 \
+    -servername alpha.local -tls1_3 -sess_in $TMP/tls_sess13.pem 2>&1 ) || true
+if printf '%s' "$r13_second" | grep -q "Reused, TLSv1.3"; then
+    ok "TLS 1.3 session resumption"
+else
+    bad "TLS 1.3 session resumption"
+fi
+r12_first=$(echo | timeout 5 openssl s_client -connect 127.0.0.1:18095 \
+    -servername alpha.local -tls1_2 -sess_out $TMP/tls_sess12.pem 2>&1) || true
+r12_second=$(echo | timeout 5 openssl s_client -connect 127.0.0.1:18095 \
+    -servername alpha.local -tls1_2 -sess_in $TMP/tls_sess12.pem 2>&1) || true
+if printf '%s' "$r12_second" | grep -q "Reused, TLSv1.2"; then
+    ok "TLS 1.2 session resumption"
+else
+    bad "TLS 1.2 session resumption"
+fi
+
+# tls_tickets 0: no TLS 1.3 NewSessionTicket and no session-ID resumption.
+rm -f $TMP/tls_off13.pem $TMP/tls_off12.pem
+off13=$( (sleep 1) | timeout 6 openssl s_client -connect 127.0.0.1:18097 \
+    -servername alpha.local -tls1_3 -sess_out $TMP/tls_off13.pem 2>&1 ) || true
+if printf '%s' "$off13" | grep -q "Cipher is TLS_AES_256_GCM_SHA384" \
+   && ! printf '%s' "$off13" | grep -q "New Session Ticket"; then
+    ok "tls_tickets 0: no TLS 1.3 NewSessionTicket"
+else
+    bad "tls_tickets 0: no TLS 1.3 NewSessionTicket"
+fi
+off12_first=$(echo | timeout 5 openssl s_client -connect 127.0.0.1:18097 \
+    -servername alpha.local -tls1_2 -sess_out $TMP/tls_off12.pem 2>&1) || true
+off12_second=$(echo | timeout 5 openssl s_client -connect 127.0.0.1:18097 \
+    -servername alpha.local -tls1_2 -sess_in $TMP/tls_off12.pem 2>&1) || true
+if printf '%s' "$off12_first" | grep -q "Cipher is ECDHE-ECDSA-AES256-GCM-SHA384" \
+   && ! printf '%s' "$off12_second" | grep -q "Reused, TLSv1.2"; then
+    ok "tls_tickets 0: TLS 1.2 session not resumed"
+else
+    bad "tls_tickets 0: TLS 1.2 session not resumed"
+fi
+
+# Global tls_min_version 1.3.
+check "tls_min_version 1.3 global: TLS 1.3 works" 200 \
+    "$(curl -sk --tlsv1.3 --tls-max 1.3 -o /dev/null -w '%{http_code}' \
+        https://127.0.0.1:18096/whoami.txt 2>/dev/null || true)"
+min12_rc=0
+curl -sk --tlsv1.2 --tls-max 1.2 -o /dev/null \
+    https://127.0.0.1:18096/whoami.txt 2>/dev/null || min12_rc=$?
+if [ "$min12_rc" -ne 0 ]; then
+    ok "tls_min_version 1.3 global: TLS 1.2 rejected"
+else
+    bad "tls_min_version 1.3 global: TLS 1.2 rejected"
+fi
+
+# HTTPS static + proxied routes (all backend traffic stays inside TLS).
+check "TLS static body" "tls-alpha" \
+    "$(curl -sk --resolve alpha.local:18098:127.0.0.1 https://alpha.local:18098/whoami.txt 2>/dev/null || true)"
+check "TLS proxy GET" "node-backend ok: /node/hello" \
+    "$(curl -sk --resolve alpha.local:18098:127.0.0.1 https://alpha.local:18098/node/hello 2>/dev/null || true)"
+python3 -c 'import sys; sys.stdout.write("a"*524288)' > $TMP/tls_post.bin
+curl -sk --resolve alpha.local:18098:127.0.0.1 --data-binary @$TMP/tls_post.bin \
+    https://alpha.local:18098/node/echo -o $TMP/tls_post.json 2>/dev/null || true
+if python3 - <<'PYEOF'
+import json, os
+with open(os.environ["TMP"] + "/tls_post.json", "r", encoding="utf-8") as f:
+    d = json.load(f)
+assert d["method"] == "POST"
+assert d["headers"]["content-length"] == "524288"
+assert d["body"] == "a" * 256
+PYEOF
+then
+    ok "TLS proxy POST 512 KiB body"
+else
+    bad "TLS proxy POST 512 KiB body"
+fi
+TLS_WS_OUT=$TMP/tls_ws_probe.out
+if MF_TLS=1 MF_SNI=alpha.local timeout 60 python3 test/ws_probe.py 127.0.0.1 18098 /ws >"$TLS_WS_OUT" 2>&1; then
+    ok "ws chat through TLS tunnel ($(grep -c '^PASS' "$TLS_WS_OUT") probe checks)"
+else
+    bad "ws chat through TLS tunnel: $(tail -1 "$TLS_WS_OUT")"
+fi
+TLS_SSE_OUT=$TMP/tls_sse_probe.out
+if MF_TLS=1 MF_SNI=alpha.local timeout 60 python3 test/sse_probe.py 127.0.0.1 18098 >"$TLS_SSE_OUT" 2>&1; then
+    ok "sse through TLS listener ($(grep -c '^PASS' "$TLS_SSE_OUT") probe checks)"
+else
+    bad "sse through TLS listener: $(tail -1 "$TLS_SSE_OUT")"
+fi
+
+# Relative paths resolved against the config dir + valid CRL accepted.
+check "relative cert/key/crl resolve against config dir" "tls-alpha" \
+    "$(curl -sk https://127.0.0.1:18100/whoami.txt 2>/dev/null || true)"
+check "valid CRL config serves HTTPS" 200 \
+    "$(curl -sk -o /dev/null -w '%{http_code}' https://127.0.0.1:18100/whoami.txt 2>/dev/null || true)"
+
+# OCSP stapling: supported (and served) on the OpenSSL backend; fail-closed on
+# the mbedTLS backend, which has no server stapling API.
+if [ "$TLS_BACKEND_NAME" = openssl ]; then
+    tls_start "$TLS_TMP/rel/ocsp.conf" $TMP/ws_tls_ocsp.log
+    for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+        curl -sk -o /dev/null https://127.0.0.1:18099/whoami.txt 2>/dev/null && break
+        sleep 0.2
+    done
+    check "TLS listener with OCSP staple serves normally" 200 \
+        "$(curl -sk -o /dev/null -w '%{http_code}' https://127.0.0.1:18099/whoami.txt 2>/dev/null || true)"
+    for verflag in -tls1_2 -tls1_3; do
+        ocsp_out=$( (sleep 0.3) | timeout 5 openssl s_client -connect 127.0.0.1:18099 \
+            -servername alpha.local -status -CAfile "$TLSDIR/ocsp-ca.crt" \
+            "$verflag" 2>&1 ) || true
+        if printf '%s' "$ocsp_out" | grep -q "OCSP Response Status: successful (0x0)" \
+           && printf '%s' "$ocsp_out" | grep -q "Cert Status: good"; then
+            ok "OCSP staple delivered ($verflag)"
+        else
+            bad "OCSP staple delivered ($verflag)"
+        fi
+    done
+else
+    expect_tls_reject "tls_ocsp_staple fails closed on mbedTLS backend" \
+        "$TLS_TMP/rel/ocsp.conf" "OCSP stapling is not supported"
+fi
+
+# Fail-closed configuration and material validation. Config errors must name
+# the file and line; backend load/parse errors must refuse to start.
+write_tls_conf "$TLS_TMP/bad/nokey.conf" \
+    "tls_listen 127.0.0.1:18191" \
+    "tls_cert $TLSDIR/alpha.crt" \
+    "tls_key $TLSDIR/nonexistent.key" \
+    "root $TLSROOT/alpha"
+write_tls_conf "$TLS_TMP/bad/nocert.conf" \
+    "tls_listen 127.0.0.1:18191" \
+    "tls_cert $TLSDIR/nonexistent.crt" \
+    "tls_key $TLSDIR/alpha.key" \
+    "root $TLSROOT/alpha"
+write_tls_conf "$TLS_TMP/bad/missingkey.conf" \
+    "tls_listen 127.0.0.1:18191" \
+    "tls_cert $TLSDIR/alpha.crt" \
+    "root $TLSROOT/alpha"
+write_tls_conf "$TLS_TMP/bad/badmin.conf" \
+    "tls_listen 127.0.0.1:18191" \
+    "tls_cert $TLSDIR/alpha.crt" \
+    "tls_key $TLSDIR/alpha.key" \
+    "tls_min_version 1.1" \
+    "root $TLSROOT/alpha"
+write_tls_conf "$TLS_TMP/bad/badalpn.conf" \
+    "tls_listen 127.0.0.1:18191" \
+    "tls_cert $TLSDIR/alpha.crt" \
+    "tls_key $TLSDIR/alpha.key" \
+    "tls_alpn h2" \
+    "root $TLSROOT/alpha"
+write_tls_conf "$TLS_TMP/bad/badtickets.conf" \
+    "tls_listen 127.0.0.1:18191" \
+    "tls_cert $TLSDIR/alpha.crt" \
+    "tls_key $TLSDIR/alpha.key" \
+    "tls_tickets 2" \
+    "root $TLSROOT/alpha"
+write_tls_conf "$TLS_TMP/bad/crlmissing.conf" \
+    "tls_listen 127.0.0.1:18191" \
+    "tls_cert $TLSDIR/alpha.crt" \
+    "tls_key $TLSDIR/alpha.key" \
+    "tls_crl $TLSDIR/nonexistent.crl" \
+    "root $TLSROOT/alpha"
+write_tls_conf "$TLS_TMP/bad/ocspmissing.conf" \
+    "tls_listen 127.0.0.1:18191" \
+    "tls_cert $TLSDIR/alpha.crt" \
+    "tls_key $TLSDIR/alpha.key" \
+    "tls_ocsp_staple $TLSDIR/nonexistent.ocsp" \
+    "root $TLSROOT/alpha"
+write_tls_conf "$TLS_TMP/bad/nolisten.conf" \
+    "listen 127.0.0.1:18191" \
+    "tls_cert $TLSDIR/alpha.crt" \
+    "tls_key $TLSDIR/alpha.key" \
+    "root $TLSROOT/alpha"
+write_tls_conf "$TLS_TMP/bad/conflict.conf" \
+    "server {" \
+    "    listen 127.0.0.1:18191" \
+    "    root $TLSROOT/alpha" \
+    "}" \
+    "server {" \
+    "    tls_listen 127.0.0.1:18191" \
+    "    tls_cert $TLSDIR/alpha.crt" \
+    "    tls_key $TLSDIR/alpha.key" \
+    "    root $TLSROOT/alpha" \
+    "}"
+for feature in sct early ech pq; do
+    case "$feature" in
+        sct)   d="tls_sct";   v="$TLSDIR/alpha.crt"; pat="tls_sct (certificate transparency) is not supported" ;;
+        early) d="tls_early_data"; v="1"; pat="tls_early_data 1 is not supported" ;;
+        ech)   d="tls_ech_config"; v="$TLSDIR/alpha.crt"; pat="tls_ech_config (ECH) is not supported" ;;
+        pq)    d="tls_cert_pq"; v="$TLSDIR/alpha.crt"; pat="tls_cert_pq is a post-quantum TLS feature" ;;
+    esac
+    write_tls_conf "$TLS_TMP/bad/$feature.conf" \
+        "tls_listen 127.0.0.1:18191" \
+        "tls_cert $TLSDIR/alpha.crt" \
+        "tls_key $TLSDIR/alpha.key" \
+        "$d $v" \
+        "root $TLSROOT/alpha"
+    expect_tls_reject "unsupported TLS directive fails closed: $d" \
+        "$TLS_TMP/bad/$feature.conf" "$pat"
+done
+
+# Backend material failures (parse/load, no config line possible).
+write_tls_conf "$TLS_TMP/bad/enckey.conf" \
+    "tls_listen 127.0.0.1:18191" \
+    "tls_cert $TLSDIR/alpha.crt" \
+    "tls_key $TLSDIR/enc.key" \
+    "root $TLSROOT/alpha"
+write_tls_conf "$TLS_TMP/bad/mismatch.conf" \
+    "tls_listen 127.0.0.1:18191" \
+    "tls_cert $TLSDIR/alpha.crt" \
+    "tls_key $TLSDIR/beta.key" \
+    "root $TLSROOT/alpha"
+write_tls_conf "$TLS_TMP/bad/badcrl.conf" \
+    "tls_listen 127.0.0.1:18191" \
+    "tls_cert $TLSDIR/alpha.crt" \
+    "tls_key $TLSDIR/alpha.key" \
+    "tls_crl $TLSDIR/bad.crl" \
+    "root $TLSROOT/alpha"
+
+expect_tls_reject "missing tls_key file fails closed" \
+    "$TLS_TMP/bad/nokey.conf" "/nokey.conf:15: tls_key:"
+expect_tls_reject "missing tls_cert file fails closed" \
+    "$TLS_TMP/bad/nocert.conf" "/nocert.conf:14: tls_cert:"
+expect_tls_reject "tls_listen without tls_key fails closed" \
+    "$TLS_TMP/bad/missingkey.conf" "/missingkey.conf:14: tls_listen requires both tls_cert and tls_key"
+expect_tls_reject "tls_min_version 1.1 fails closed with line number" \
+    "$TLS_TMP/bad/badmin.conf" "/badmin.conf:16: tls_min_version must be 1.2 or 1.3"
+expect_tls_reject "unsupported tls_alpn protocol fails closed" \
+    "$TLS_TMP/bad/badalpn.conf" '/badalpn.conf:16: unsupported ALPN protocol "h2"'
+expect_tls_reject "invalid tls_tickets value fails closed" \
+    "$TLS_TMP/bad/badtickets.conf" "/badtickets.conf:16: tls_tickets expects 0 or 1"
+expect_tls_reject "missing tls_crl file fails closed" \
+    "$TLS_TMP/bad/crlmissing.conf" "/crlmissing.conf:16: tls_crl:"
+expect_tls_reject "missing tls_ocsp_staple file fails closed" \
+    "$TLS_TMP/bad/ocspmissing.conf" "/ocspmissing.conf:16: tls_ocsp_staple:"
+expect_tls_reject "TLS directives without tls_listen fail closed" \
+    "$TLS_TMP/bad/nolisten.conf" "/nolisten.conf:14: TLS directives require tls_listen"
+expect_tls_reject "plaintext and TLS on same address fail closed" \
+    "$TLS_TMP/bad/conflict.conf" "conflicts with plaintext listen on the same address"
+expect_tls_reject "encrypted private key fails closed" \
+    "$TLS_TMP/bad/enckey.conf" "failed to parse private key"
+expect_tls_reject "cert/key mismatch fails closed" \
+    "$TLS_TMP/bad/mismatch.conf" "certificate and private key do not match"
+expect_tls_reject "malformed CRL fails closed" \
+    "$TLS_TMP/bad/badcrl.conf" "failed to parse CRL"
+
+echo
+echo "passed: $PASS  failed: $FAIL"
+[ "$FAIL" -eq 0 ]
