@@ -1,0 +1,595 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#07080f">
+  <title>Shader Tunnel · WebGL showcase</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%230b0d18'/%3E%3Ccircle cx='32' cy='32' r='18' fill='none' stroke='%2322d3ee' stroke-width='5'/%3E%3Ccircle cx='32' cy='32' r='6' fill='%23a78bfa'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="assets/gallery.css">
+  <style>
+    .wrap { width: min(1140px, 100%); margin: 0 auto; padding: 30px 20px 22px; position: relative; z-index: 1; }
+    .page-head { display: flex; align-items: flex-end; justify-content: space-between; gap: 26px; margin-bottom: 20px; flex-wrap: wrap; }
+    .eyebrow { font-size: 10.5px; font-weight: 700; letter-spacing: 0.18em; text-transform: uppercase; color: #67e8f9; margin-bottom: 9px; }
+    .page-head h1 { margin: 0 0 8px; font-size: clamp(30px, 4.6vw, 50px); font-weight: 820; letter-spacing: -0.04em; line-height: 1.04; }
+    .page-head h1 span { background: linear-gradient(110deg, #67e8f9, #a5b4fc 55%, #f0abfc); -webkit-background-clip: text; background-clip: text; color: transparent; }
+    .page-head p { margin: 0; color: var(--muted); font-size: 14px; max-width: 560px; }
+    .head-chips { display: flex; gap: 7px; flex-wrap: wrap; }
+
+    .stage {
+      position: relative; overflow: hidden; border-radius: 24px; background: #04060d;
+      border: 1px solid var(--line-strong);
+      box-shadow: 0 44px 110px -44px rgba(0, 0, 0, 1), 0 0 90px -50px rgba(34, 211, 238, 0.6);
+    }
+    .canvas-box { position: relative; width: 100%; aspect-ratio: 16 / 9; max-height: 72vh; background: #04060d; }
+    #gl { display: block; width: 100%; height: 100%; cursor: crosshair; touch-action: none; }
+    .hud-top { position: absolute; top: 14px; left: 14px; right: 14px; display: flex; justify-content: space-between; gap: 8px; pointer-events: none; z-index: 2; flex-wrap: wrap; }
+    .hud-pills { display: flex; gap: 6px; flex-wrap: wrap; }
+    .hud-pill {
+      font-family: var(--mono); font-size: 10px; letter-spacing: 0.02em;
+      padding: 5px 9px; border-radius: 99px; color: #dbeafe;
+      background: rgba(6, 8, 18, 0.62); border: 1px solid rgba(255, 255, 255, 0.14);
+      backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px);
+      white-space: nowrap; display: inline-flex; align-items: center; gap: 5px;
+    }
+    .hud-pill b { color: #67e8f9; font-weight: 600; }
+    .hud-pill .rec { width: 5px; height: 5px; border-radius: 50%; background: #34d399; box-shadow: 0 0 8px #34d399; animation: recpulse 1.6s infinite; }
+    @keyframes recpulse { 50% { opacity: 0.35; } }
+
+    .fallback {
+      position: absolute; inset: 0; z-index: 5; display: grid; place-items: center; text-align: center; padding: 26px;
+      background: radial-gradient(70% 80% at 50% 40%, #1b1d46, #060812 78%);
+    }
+    .fallback.hidden { display: none; }
+    .fallback h2 { margin: 0 0 8px; font-size: 24px; letter-spacing: -0.02em; }
+    .fallback p { margin: 0; color: var(--muted); max-width: 420px; font-size: 13.5px; }
+
+    .controls {
+      display: flex; align-items: center; justify-content: space-between; gap: 14px; flex-wrap: wrap;
+      padding: 12px 16px; border-top: 1px solid var(--line);
+      background: rgba(10, 12, 24, 0.82); backdrop-filter: blur(16px);
+    }
+    .control-group { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+    .slider-label { display: flex; align-items: center; gap: 9px; font-size: 11.5px; color: var(--muted); font-weight: 600; }
+    .slider-label output { font-family: var(--mono); font-size: 11px; color: #a5f3fc; min-width: 38px; }
+    input[type="range"] {
+      -webkit-appearance: none; appearance: none; width: 124px; height: 4px; border-radius: 99px;
+      background: linear-gradient(90deg, #22d3ee, #8b5cf6); outline: none; cursor: pointer;
+    }
+    input[type="range"]::-webkit-slider-thumb {
+      -webkit-appearance: none; width: 15px; height: 15px; border-radius: 50%;
+      background: #f8fafc; border: 2px solid #22d3ee; box-shadow: 0 0 14px rgba(34, 211, 238, 0.85); cursor: grab;
+    }
+    input[type="range"]::-moz-range-thumb {
+      width: 13px; height: 13px; border-radius: 50%; background: #f8fafc; border: 2px solid #22d3ee; box-shadow: 0 0 14px rgba(34, 211, 238, 0.85);
+    }
+    .btn.toggled { border-color: rgba(34, 211, 238, 0.55); background: rgba(34, 211, 238, 0.14); color: #cffafe; }
+    .hint-line { font-size: 11px; color: var(--faint); }
+    .hint-line b { font-family: var(--mono); font-weight: 500; color: var(--muted); }
+
+    .below { display: grid; grid-template-columns: 1.25fr 1fr; gap: 14px; margin-top: 16px; }
+    .info-card { padding: 18px 19px; border-radius: 18px; }
+    .info-card h3 { margin: 0 0 10px; font-size: 12px; font-weight: 700; letter-spacing: 0.13em; text-transform: uppercase; color: #a5b4fc; }
+    .steps { display: grid; gap: 10px; }
+    .step { display: flex; gap: 10px; align-items: flex-start; font-size: 12.5px; color: var(--muted); line-height: 1.55; }
+    .step i {
+      flex: none; width: 21px; height: 21px; border-radius: 7px; display: grid; place-items: center;
+      font-family: var(--mono); font-size: 10px; font-style: normal; color: #080a16; font-weight: 700;
+      background: linear-gradient(135deg, #67e8f9, #a78bfa);
+    }
+    .step b { color: var(--text); font-weight: 620; }
+    .fact-list { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+    .fact-item { padding: 9px 11px; border-radius: 11px; border: 1px solid var(--line); background: rgba(255, 255, 255, 0.03); }
+    .fact-item span { display: block; font-size: 9.5px; font-weight: 700; letter-spacing: 0.12em; text-transform: uppercase; color: var(--faint); margin-bottom: 2px; }
+    .fact-item b { font-family: var(--mono); font-size: 11px; font-weight: 500; color: #dbeafe; }
+    .gl-keys { margin-top: 11px; display: flex; flex-wrap: wrap; gap: 6px; font-size: 11px; color: var(--faint); align-items: center; }
+
+    @media (max-width: 860px) {
+      .below { grid-template-columns: 1fr; }
+    }
+    @media (max-width: 600px) {
+      .wrap { padding: 20px 12px 16px; }
+      .canvas-box { aspect-ratio: 4 / 3; }
+      .controls { padding: 10px 11px; gap: 9px; }
+      input[type="range"] { width: 96px; }
+      .hud-pill.extra { display: none; }
+      .hint-line { display: none; }
+    }
+  </style>
+</head>
+<body>
+  <div class="page-bg" aria-hidden="true"><div class="orb orb-a"></div><div class="orb orb-b"></div></div>
+
+  <nav class="top-nav">
+    <div class="nav-left">
+      <a class="back-link" href="./">← Gallery</a>
+      <div class="nav-crumb"><b>Shader Tunnel</b><span>webgl.html</span></div>
+    </div>
+    <div class="nav-right">
+      <span class="nav-tag">WebGL 1.0 · no libraries · 1 draw call</span>
+    </div>
+  </nav>
+
+  <main class="wrap">
+    <header class="page-head">
+      <div>
+        <div class="eyebrow">GPU fragment shader · procedural geometry</div>
+        <h1>Infinite <span>Shader Tunnel</span></h1>
+        <p>No 3D engine, no meshes, no textures — just one fullscreen triangle and a GLSL fragment shader generating an endless neon corridor on your GPU. Move the pointer to look around.</p>
+      </div>
+      <div class="head-chips">
+        <span class="tag cyan">GLSL ES 1.00</span>
+        <span class="tag violet">1 draw call</span>
+        <span class="tag pink">3 palettes</span>
+      </div>
+    </header>
+
+    <section class="stage" aria-label="WebGL shader tunnel">
+      <div class="canvas-box">
+        <canvas id="gl"></canvas>
+        <div class="hud-top">
+          <div class="hud-pills">
+            <span class="hud-pill"><span class="rec"></span> <span id="liveText">LIVE</span></span>
+            <span class="hud-pill">FPS <b id="fps">—</b></span>
+            <span class="hud-pill extra">RES <b id="resOut">—</b></span>
+            <span class="hud-pill extra">SCALE <b id="scaleOut">1.00×</b></span>
+          </div>
+          <div class="hud-pills">
+            <span class="hud-pill">mouse <b id="mouseOut">0.00, 0.00</b></span>
+          </div>
+        </div>
+        <div class="fallback hidden" id="fallback">
+          <div>
+            <h2>WebGL is unavailable</h2>
+            <p id="fallbackMsg">Your browser or GPU did not provide a WebGL context. The rest of the gallery works without it — try the Canvas arcade or Web Audio studio instead.</p>
+          </div>
+        </div>
+      </div>
+      <div class="controls">
+        <div class="control-group">
+          <label class="slider-label" for="speed">Speed
+            <input id="speed" type="range" min="0.2" max="3" step="0.05" value="1.15">
+            <output id="speedOut">1.15×</output>
+          </label>
+          <button class="btn toggled" id="driftBtn" type="button" title="Autopilot camera">✦ Drift on</button>
+          <button class="btn" id="paletteBtn" type="button" title="Cycle colour palette">◈ Neon palette</button>
+          <button class="btn ghost" id="pauseBtn" type="button" title="Pause (Space)">❚❚ Pause</button>
+        </div>
+        <span class="hint-line"><b>mouse</b> steers · <b>scroll</b> changes speed · <b>Space</b> pauses</span>
+      </div>
+    </section>
+
+    <section class="below">
+      <article class="info-card glass">
+        <h3>How a single shader paints a tunnel</h3>
+        <div class="steps">
+          <div class="step"><i>1</i><div><b>One triangle covers the viewport.</b> The vertex shader passes through clip-space positions — no vertex buffers are even needed beyond the attribute.</div></div>
+          <div class="step"><i>2</i><div><b>Polar coordinates become depth.</b> Each fragment converts its screen position to angle and radius, then takes <code>1/r</code> as a perspective-like distance along an infinite tube.</div></div>
+          <div class="step"><i>3</i><div><b>Cells, ribs and glow.</b> Repeating angular struts and depth rings are drawn with <code>fract</code>/<code>smoothstep</code>; a cosine palette colours each wall cell by depth and swirls as time advances.</div></div>
+          <div class="step"><i>4</i><div><b>Only uniforms change per frame.</b> The CPU updates <code>uTime</code>, <code>uMouse</code>, <code>uSpeed</code> and <code>uPalette</code> — that is the entire per-frame cost.</div></div>
+        </div>
+      </article>
+      <article class="info-card glass">
+        <h3>Renderer facts</h3>
+        <div class="fact-list">
+          <div class="fact-item"><span>Context</span><b id="factCtx">webgl</b></div>
+          <div class="fact-item"><span>Draw call</span><b>gl.drawArrays · TRIANGLES</b></div>
+          <div class="fact-item"><span>Vertex data</span><b>3 verts · fullscreen</b></div>
+          <div class="fact-item"><span>Backend</span><b id="factGpu">detecting…</b></div>
+        </div>
+        <div class="gl-keys">
+          <span>Shortcuts:</span>
+          <kbd>Space</kbd> pause
+          <kbd>C</kbd> palette
+          <kbd>D</kbd> drift
+          <kbd>R</kbd> reset view
+        </div>
+      </article>
+    </section>
+  </main>
+
+  <script>
+  "use strict";
+  (() => {
+    const canvas = document.getElementById("gl");
+    const $ = (id) => document.getElementById(id);
+    const ui = {
+      fps: $("fps"), res: $("resOut"), scale: $("scaleOut"), mouse: $("mouseOut"),
+      liveText: $("liveText"), fallback: $("fallback"), fallbackMsg: $("fallbackMsg"),
+      speed: $("speed"), speedOut: $("speedOut"), driftBtn: $("driftBtn"),
+      paletteBtn: $("paletteBtn"), pauseBtn: $("pauseBtn"), factCtx: $("factCtx"), factGpu: $("factGpu"),
+    };
+
+    const VERT = `
+      attribute vec2 aPos;
+      void main() { gl_Position = vec4(aPos, 0.0, 1.0); }
+    `;
+
+    const FRAG = `
+      precision highp float;
+      uniform vec2 uRes;
+      uniform float uTime;
+      uniform vec2 uMouse;
+      uniform float uSpeed;
+      uniform float uPalette;
+
+      vec3 palette(float t) {
+        vec3 A, B, C, D;
+        if (uPalette < 0.5) {
+          // Neon: cyan / violet / magenta / teal
+          A = vec3(0.18, 0.26, 0.42);
+          B = vec3(0.38, 0.38, 0.46);
+          C = vec3(1.00, 1.00, 0.90);
+          D = vec3(0.82, 0.56, 0.22);
+        } else if (uPalette < 1.5) {
+          // Ember: amber / coral / crimson
+          A = vec3(0.42, 0.20, 0.12);
+          B = vec3(0.45, 0.34, 0.22);
+          C = vec3(1.00, 0.85, 0.75);
+          D = vec3(0.00, 0.12, 0.26);
+        } else {
+          // Aurora: green / teal / ice blue
+          A = vec3(0.14, 0.32, 0.34);
+          B = vec3(0.26, 0.36, 0.34);
+          C = vec3(0.85, 0.90, 0.95);
+          D = vec3(0.30, 0.55, 0.72);
+        }
+        return A + B * cos(6.28318530718 * (C * t + D));
+      }
+
+      float hash12(vec2 p) {
+        vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+        p3 += dot(p3, p3.yzx + 33.33);
+        return fract((p3.x + p3.y) * p3.z);
+      }
+
+      void main() {
+        float minRes = min(uRes.x, uRes.y);
+        vec2 uv = (gl_FragCoord.xy * 2.0 - uRes) / minRes;
+
+        // Smooth camera sway + roll driven by the pointer.
+        float roll = sin(uTime * 0.17) * 0.07 + uMouse.x * 0.16;
+        float cr = cos(roll), sr = sin(roll);
+        vec2 p = mat2(cr, -sr, sr, cr) * uv;
+        p += uMouse * 0.22;
+        p += 0.035 * vec2(sin(uTime * 0.31), cos(uTime * 0.24));
+
+        float r = max(length(p), 0.0001);
+        float a = atan(p.y, p.x);
+
+        // Organic wall warp: bends the tube so it feels hand-built, not sterile.
+        float bend = sin(a * 3.0 + uTime * 0.43) * 0.028
+                   + sin(a * 5.0 - uTime * 0.29) * 0.013
+                   + sin(a * 2.0 + uTime * 0.61) * 0.014;
+        float rr = max(r + bend, 0.012);
+
+        float z = (1.0 / rr) * 0.62 + uTime * uSpeed * 2.35;
+        float ang = a / 3.14159265359;
+
+        // Perspective grid coordinates: spiral struts + travelling rings.
+        float u = ang * 6.0 + z * 0.22;
+        float v = z * 0.66;
+        float tx = abs(fract(u) - 0.5) * 2.0;
+        float ty = abs(fract(v) - 0.5) * 2.0;
+
+        // Bright grid lines with soft bloom around them.
+        float lineX = smoothstep(0.91, 0.995, tx);
+        float lineY = smoothstep(0.92, 0.995, ty);
+        float glowX = smoothstep(0.55, 1.0, tx);
+        float glowY = smoothstep(0.55, 1.0, ty);
+        float lines = lineX + lineY;
+        float glow = (glowX + glowY) * 0.32;
+
+        // Wall cells: alternate shade in a checker, tint by depth + angle.
+        vec2 cell = floor(vec2(u, v));
+        float checker = mod(cell.x + cell.y, 2.0);
+        float depthTint = z * 0.11 + ang * 0.18;
+        vec3 wallCol = palette(depthTint + checker * 0.55);
+        vec3 lineCol = mix(palette(depthTint + 0.5), vec3(1.0), 0.38);
+
+        // Wall shading: subtle horizontal banding + cell inner gradient.
+        float cellShade = 0.55 + 0.45 * (1.0 - length(vec2(tx, ty)) * 0.75);
+        vec3 col = wallCol * (0.16 + 0.34 * checker) * cellShade;
+        col += wallCol * glow * 0.55;
+        col += lineCol * lines * 1.25;
+        col += vec3(0.75, 0.9, 1.0) * smoothstep(0.985, 1.0, max(tx, ty)) * 0.85;
+
+        // Fog towards the vanishing point, keeping a hot central core.
+        float fog = smoothstep(0.0, 0.30, r);
+        col *= 0.22 + 0.78 * fog;
+        float core = 0.016 / (dot(p, p) + 0.0045);
+        core = min(core, 2.4);
+        vec3 coreCol = mix(palette(z * 0.05 + 0.4), vec3(1.0), 0.62);
+        col += coreCol * core;
+
+        // Speed streaks: subtle radial pulse near the walls.
+        col += lineCol * 0.10 * smoothstep(0.82, 1.02, r + 0.06 * sin(a * 12.0 + z * 3.0));
+
+        // Vignette, gentle filmic tone and dithering.
+        col *= 1.0 - 0.38 * smoothstep(0.55, 1.45, length(uv));
+        col = col / (1.0 + col * 0.24);
+        col = pow(max(col, 0.0), vec3(0.92));
+        col += (hash12(gl_FragCoord.xy + fract(uTime) * 91.7) - 0.5) * 0.022;
+
+        gl_FragColor = vec4(col, 1.0);
+      }
+    `;
+
+    const PALETTES = ["Neon", "Ember", "Aurora"];
+    const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
+    const canvasBox = canvas.parentElement;
+
+    let gl = null, program = null, buffer = null, attribPos = -1;
+    let uni = {};
+    let raf = 0;
+    let running = false;
+    let contextLost = false;
+
+    const state = {
+      time: 0, speed: 1.15, paletteIdx: 0, paused: false, drift: true,
+      userX: 0, userY: 0, curX: 0, curY: 0,
+      quality: 1, dpr: 1,
+      frames: 0, fpsWindowStart: 0, lowStreak: 0, highStreak: 0,
+    };
+
+    function showFallback(message) {
+      ui.fallbackMsg.textContent = message;
+      ui.fallback.classList.remove("hidden");
+      ui.liveText.textContent = "OFFLINE";
+    }
+    function hideFallback() { ui.fallback.classList.add("hidden"); }
+
+    function compile(type, source) {
+      const sh = gl.createShader(type);
+      gl.shaderSource(sh, source);
+      gl.compileShader(sh);
+      if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) {
+        const log = gl.getShaderInfoLog(sh) || "unknown shader error";
+        gl.deleteShader(sh);
+        throw new Error(log);
+      }
+      return sh;
+    }
+
+    function initGL() {
+      try {
+        gl = canvas.getContext("webgl", {
+          antialias: false, alpha: false, depth: false, stencil: false,
+          powerPreference: "high-performance", preserveDrawingBuffer: false,
+        }) || canvas.getContext("experimental-webgl");
+      } catch { gl = null; }
+      if (!gl) {
+        showFallback("Your browser or GPU did not provide a WebGL context. The rest of the gallery works without it — try the Neon Breakout canvas game or the Web Pulse synth instead.");
+        ui.fps.textContent = "n/a";
+        return false;
+      }
+
+      try {
+        const vs = compile(gl.VERTEX_SHADER, VERT);
+        const fs = compile(gl.FRAGMENT_SHADER, FRAG);
+        program = gl.createProgram();
+        gl.attachShader(program, vs);
+        gl.attachShader(program, fs);
+        gl.linkProgram(program);
+        if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
+          throw new Error(gl.getProgramInfoLog(program) || "program link failed");
+        }
+        gl.deleteShader(vs);
+        gl.deleteShader(fs);
+        gl.useProgram(program);
+
+        buffer = gl.createBuffer();
+        gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+        gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
+        attribPos = gl.getAttribLocation(program, "aPos");
+        gl.enableVertexAttribArray(attribPos);
+        gl.vertexAttribPointer(attribPos, 2, gl.FLOAT, false, 0, 0);
+
+        uni = {
+          res: gl.getUniformLocation(program, "uRes"),
+          time: gl.getUniformLocation(program, "uTime"),
+          mouse: gl.getUniformLocation(program, "uMouse"),
+          speed: gl.getUniformLocation(program, "uSpeed"),
+          palette: gl.getUniformLocation(program, "uPalette"),
+        };
+        gl.disable(gl.DEPTH_TEST);
+        gl.disable(gl.BLEND);
+        gl.disable(gl.CULL_FACE);
+      } catch (err) {
+        console.error("Shader error:", err);
+        showFallback("The WebGL shader failed to compile on this driver: " + (err.message || err));
+        ui.fps.textContent = "n/a";
+        return false;
+      }
+
+      // GPU label (privacy-safe: only renderer string, no extension probing beyond it)
+      try {
+        const dbg = gl.getExtension("WEBGL_debug_renderer_info");
+        const gpu = dbg ? gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER);
+        ui.factGpu.textContent = String(gpu).replace(/\s*\(.*?\)\s*/g, " ").trim().slice(0, 42) || "WebGL";
+      } catch { ui.factGpu.textContent = "WebGL"; }
+      ui.factCtx.textContent = gl.getParameter(gl.VERSION) || "webgl";
+
+      hideFallback();
+      ui.liveText.textContent = state.paused ? "PAUSED" : "LIVE";
+      resize();
+      return true;
+    }
+
+    function resize() {
+      if (!gl) return;
+      const rect = canvasBox.getBoundingClientRect();
+      if (rect.width < 2 || rect.height < 2) return;
+      state.dpr = Math.min(window.devicePixelRatio || 1, 1.75);
+      // Cap resolution so the fragment load stays predictable on huge/retina screens.
+      const maxW = 1680;
+      let w = Math.round(rect.width * state.dpr * state.quality);
+      let h = Math.round(rect.height * state.dpr * state.quality);
+      if (w > maxW * state.quality) {
+        const k = (maxW * state.quality) / w;
+        w = Math.round(w * k); h = Math.round(h * k);
+      }
+      w = Math.max(64, w); h = Math.max(64, h);
+      if (canvas.width !== w || canvas.height !== h) {
+        canvas.width = w;
+        canvas.height = h;
+      }
+      gl.viewport(0, 0, canvas.width, canvas.height);
+      if (uni.res) gl.uniform2f(uni.res, canvas.width, canvas.height);
+      ui.res.textContent = `${canvas.width}×${canvas.height}`;
+      ui.scale.textContent = `${state.quality.toFixed(2)}×`;
+    }
+
+    let resizeQueued = false;
+    function queueResize() {
+      if (resizeQueued) return;
+      resizeQueued = true;
+      requestAnimationFrame(() => { resizeQueued = false; resize(); });
+    }
+    if (typeof ResizeObserver === "function") new ResizeObserver(queueResize).observe(canvasBox);
+    window.addEventListener("resize", queueResize);
+
+    function setSpeed(value) {
+      state.speed = clamp(Number(value) || 1.15, 0.2, 3);
+      ui.speed.value = state.speed.toFixed(2);
+      ui.speedOut.textContent = `${state.speed.toFixed(2)}×`;
+    }
+    function cyclePalette() {
+      state.paletteIdx = (state.paletteIdx + 1) % PALETTES.length;
+      ui.paletteBtn.textContent = `◈ ${PALETTES[state.paletteIdx]} palette`;
+      ui.paletteBtn.classList.add("toggled");
+      setTimeout(() => ui.paletteBtn.classList.remove("toggled"), 260);
+    }
+    function setPaused(paused) {
+      if (!gl) return;
+      state.paused = paused;
+      ui.pauseBtn.textContent = paused ? "▶ Resume" : "❚❚ Pause";
+      ui.pauseBtn.classList.toggle("toggled", paused);
+      ui.liveText.textContent = paused ? "PAUSED" : "LIVE";
+    }
+    function toggleDrift() {
+      state.drift = !state.drift;
+      ui.driftBtn.textContent = state.drift ? "✦ Drift on" : "✦ Drift off";
+      ui.driftBtn.classList.toggle("toggled", state.drift);
+    }
+
+    ui.speed.addEventListener("input", (e) => setSpeed(e.target.value));
+    ui.paletteBtn.addEventListener("click", cyclePalette);
+    ui.pauseBtn.addEventListener("click", () => setPaused(!state.paused));
+    ui.driftBtn.addEventListener("click", toggleDrift);
+
+    function pointerFromEvent(e) {
+      const rect = canvas.getBoundingClientRect();
+      state.userX = clamp(((e.clientX - rect.left) / rect.width) * 2 - 1, -1, 1);
+      state.userY = clamp(-(((e.clientY - rect.top) / rect.height) * 2 - 1), -1, 1);
+    }
+    canvas.addEventListener("pointermove", pointerFromEvent);
+    canvas.addEventListener("pointerdown", (e) => {
+      pointerFromEvent(e);
+      if (e.pointerType !== "mouse") e.preventDefault();
+    });
+    canvas.addEventListener("wheel", (e) => {
+      e.preventDefault();
+      setSpeed(state.speed + (e.deltaY > 0 ? -0.08 : 0.08));
+    }, { passive: false });
+
+    window.addEventListener("keydown", (e) => {
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      const tag = (e.target && e.target.tagName) || "";
+      const k = e.key;
+      if (k === " " && tag !== "BUTTON") { e.preventDefault(); setPaused(!state.paused); return; }
+      if (tag === "INPUT" || tag === "TEXTAREA") return;
+      if (k === "c" || k === "C") cyclePalette();
+      else if (k === "d" || k === "D") toggleDrift();
+      else if (k === "r" || k === "R") {
+        state.userX = state.userY = state.curX = state.curY = 0;
+        setSpeed(1.15);
+      }
+    });
+
+    canvas.addEventListener("webglcontextlost", (e) => {
+      e.preventDefault();
+      contextLost = true;
+      cancelAnimationFrame(raf);
+      running = false;
+      showFallback("The GPU context was lost (driver reset or too many contexts). Waiting for the browser to restore it…");
+    });
+    canvas.addEventListener("webglcontextrestored", () => {
+      contextLost = false;
+      state.quality = Math.max(0.6, state.quality - 0.2);
+      if (initGL()) startLoop();
+    });
+
+    let lastTs = 0;
+    function frame(ts) {
+      if (contextLost) return;
+      raf = requestAnimationFrame(frame);
+      if (!lastTs) lastTs = ts;
+      let dt = (ts - lastTs) / 1000;
+      lastTs = ts;
+      if (dt > 0.1) dt = 0.1; // tab-switch or hiccup guard
+      if (dt <= 0) dt = 0.001;
+
+      if (!state.paused && state.time !== undefined) state.time += dt;
+
+      // FPS meter + adaptive resolution
+      state.frames++;
+      if (!state.fpsWindowStart) state.fpsWindowStart = ts;
+      const elapsed = ts - state.fpsWindowStart;
+      if (elapsed >= 500) {
+        const fps = (state.frames * 1000) / elapsed;
+        ui.fps.textContent = String(Math.round(fps));
+        state.frames = 0;
+        state.fpsWindowStart = ts;
+        if (fps < 40) { state.lowStreak++; state.highStreak = 0; }
+        else if (fps > 57) { state.highStreak++; state.lowStreak = 0; }
+        else { state.lowStreak = state.highStreak = 0; }
+        if (state.lowStreak >= 3 && state.quality > 0.6) {
+          state.quality = Math.max(0.6, state.quality - 0.15);
+          state.lowStreak = 0;
+          resize();
+        } else if (state.highStreak >= 8 && state.quality < 1) {
+          state.quality = Math.min(1, state.quality + 0.1);
+          state.highStreak = 0;
+          resize();
+        }
+      }
+
+      // Smoothed look target: autopilot drift (if on) + user pointer offset.
+      const t = state.time;
+      const autoX = Math.sin(t * 0.31) * 0.52 + Math.sin(t * 0.13 + 1.2) * 0.18;
+      const autoY = Math.cos(t * 0.23) * 0.38 + Math.sin(t * 0.41) * 0.1;
+      const targetX = clamp((state.drift ? autoX : 0) + state.userX * (state.drift ? 0.42 : 1), -1, 1);
+      const targetY = clamp((state.drift ? autoY : 0) + state.userY * (state.drift ? 0.42 : 1), -1, 1);
+      const k = 1 - Math.exp(-dt * 5.5);
+      state.curX += (targetX - state.curX) * k;
+      state.curY += (targetY - state.curY) * k;
+      ui.mouse.textContent = `${state.curX.toFixed(2)}, ${state.curY.toFixed(2)}`;
+
+      gl.uniform1f(uni.time, t);
+      gl.uniform2f(uni.mouse, state.curX, state.curY);
+      gl.uniform1f(uni.speed, state.speed);
+      gl.uniform1f(uni.palette, state.paletteIdx);
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+    }
+
+    function startLoop() {
+      if (running || contextLost) return;
+      running = true;
+      lastTs = 0;
+      raf = requestAnimationFrame(frame);
+    }
+
+    if (initGL()) {
+      setSpeed(state.speed);
+      startLoop();
+    } else {
+      ui.pauseBtn.disabled = true;
+      ui.paletteBtn.disabled = true;
+      ui.driftBtn.disabled = true;
+    }
+  })();
+  </script>
+</body>
+</html>
+

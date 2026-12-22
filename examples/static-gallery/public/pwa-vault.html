@@ -1,0 +1,582 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#07080f">
+  <meta name="description" content="Encrypted offline-first notes vault: Service Worker + IndexedDB + Web Crypto + Web Components, zero frameworks.">
+  <title>Vault · PWA showcase</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%230b0d18'/%3E%3Crect x='16' y='26' width='32' height='24' rx='6' fill='none' stroke='%23fbbf24' stroke-width='5'/%3E%3Cpath d='M24 26v-6a8 8 0 0 1 16 0v6' fill='none' stroke='%23fbbf24' stroke-width='5'/%3E%3C/svg%3E">
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="apple-touch-icon" href="assets/pwa-icon-192.png">
+  <link rel="stylesheet" href="assets/gallery.css">
+  <style>
+    .wrap { width: min(1080px, 100%); margin: 0 auto; padding: 30px 20px 22px; position: relative; z-index: 1; }
+    .page-head { display: flex; align-items: flex-end; justify-content: space-between; gap: 26px; margin-bottom: 20px; flex-wrap: wrap; }
+    .eyebrow { font-size: 10.5px; font-weight: 700; letter-spacing: 0.18em; text-transform: uppercase; color: #fcd34d; margin-bottom: 9px; }
+    .page-head h1 { margin: 0 0 8px; font-size: clamp(30px, 4.6vw, 50px); font-weight: 820; letter-spacing: -0.04em; line-height: 1.04; }
+    .page-head h1 span { background: linear-gradient(110deg, #fcd34d, #f472b6 55%, #a78bfa); -webkit-background-clip: text; background-clip: text; color: transparent; }
+    .page-head p { margin: 0; color: var(--muted); font-size: 14px; max-width: 620px; }
+    .head-chips { display: flex; gap: 7px; flex-wrap: wrap; }
+
+    .stage {
+      position: relative; border-radius: 24px; overflow: hidden;
+      border: 1px solid var(--line-strong);
+      background: linear-gradient(180deg, rgba(22, 24, 42, 0.8), rgba(10, 11, 22, 0.86));
+      box-shadow: 0 44px 110px -44px rgba(0, 0, 0, 1), 0 0 90px -50px rgba(251, 191, 36, 0.4);
+      min-height: 420px;
+    }
+    .stage-inner { padding: 22px; display: grid; gap: 16px; }
+
+    /* lock screen (inside <vault-lock>'s shadow root, styled there) */
+    .grid-notes { display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 14px; }
+    .empty-note {
+      grid-column: 1 / -1; padding: 34px 20px; text-align: center; color: var(--faint);
+      border: 1px dashed var(--line-strong); border-radius: 18px; font-size: 13px;
+    }
+
+    .below { display: grid; grid-template-columns: 1.2fr 1fr; gap: 14px; margin-top: 16px; }
+    .info-card { padding: 18px 19px; border-radius: 18px; }
+    .info-card h3 { margin: 0 0 10px; font-size: 12px; font-weight: 700; letter-spacing: 0.13em; text-transform: uppercase; color: #fcd34d; }
+    .steps { display: grid; gap: 10px; }
+    .step { display: flex; gap: 10px; align-items: flex-start; font-size: 12.5px; color: var(--muted); line-height: 1.55; }
+    .step i {
+      flex: none; width: 21px; height: 21px; border-radius: 7px; display: grid; place-items: center;
+      font-family: var(--mono); font-size: 10px; font-style: normal; color: #080a16; font-weight: 700;
+      background: linear-gradient(135deg, #fcd34d, #f472b6);
+    }
+    .step b { color: var(--text); font-weight: 620; }
+    .step code { font-family: var(--mono); font-size: 11px; color: #fde68a; background: rgba(251, 191, 36, 0.08); padding: 1px 5px; border-radius: 5px; }
+    .fact-list { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+    .fact-item { padding: 9px 11px; border-radius: 11px; border: 1px solid var(--line); background: rgba(255, 255, 255, 0.03); }
+    .fact-item span { display: block; font-size: 9.5px; font-weight: 700; letter-spacing: 0.12em; text-transform: uppercase; color: var(--faint); margin-bottom: 2px; }
+    .fact-item b { font-family: var(--mono); font-size: 11px; font-weight: 500; color: #fef3c7; }
+
+    @media (max-width: 860px) { .below { grid-template-columns: 1fr; } }
+    @media (max-width: 600px) {
+      .wrap { padding: 20px 12px 16px; }
+      .stage-inner { padding: 14px; }
+    }
+  </style>
+</head>
+<body>
+  <div class="page-bg" aria-hidden="true"><div class="orb orb-a"></div><div class="orb orb-b"></div></div>
+
+  <nav class="top-nav">
+    <div class="nav-left">
+      <a class="back-link" href="./">← Gallery</a>
+      <div class="nav-crumb"><b>Vault</b><span>pwa-vault.html</span></div>
+    </div>
+    <div class="nav-right">
+      <span class="nav-tag">PWA · offline-first · AES-GCM at rest</span>
+      <span class="tag amber">zero frameworks</span>
+    </div>
+  </nav>
+
+  <main class="wrap">
+    <header class="page-head">
+      <div>
+        <div class="eyebrow">Progressive Web App · the page framework is four custom elements</div>
+        <h1>Vault —<br><span>encrypted notes that work offline</span></h1>
+        <p>A master password unlocks an AES-GCM key derived with PBKDF2; every note is encrypted in the browser and stored in IndexedDB. A service worker keeps the shell alive offline. The UI is built from four shadow-DOM custom elements — no framework, no build step.</p>
+      </div>
+      <div class="head-chips">
+        <span class="tag amber">Service Worker</span>
+        <span class="tag violet">IndexedDB</span>
+        <span class="tag cyan">Web Crypto</span>
+        <span class="tag pink">Web Components</span>
+      </div>
+    </header>
+
+    <section class="stage">
+      <div class="stage-inner">
+        <vault-status id="status"></vault-status>
+
+        <vault-lock id="lock"></vault-lock>
+
+        <div id="vaultView" hidden>
+          <div class="controls-row" style="display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-bottom:14px">
+            <input id="search" type="search" placeholder="Filter decrypted notes…" style="flex:1;min-width:180px;background:rgba(14,16,30,0.9);border:1px solid var(--line-strong);color:var(--text);border-radius:99px;padding:9px 14px;font-size:13px;outline:none">
+            <button class="btn primary" id="newBtn" type="button">+ New note</button>
+            <button class="btn ghost" id="lockBtn" type="button">Lock vault</button>
+          </div>
+          <vault-editor id="editor" hidden></vault-editor>
+          <div class="grid-notes" id="grid"></div>
+        </div>
+      </div>
+    </section>
+
+    <section class="below">
+      <div class="info-card">
+        <h3>How the vault holds together</h3>
+        <div class="steps">
+          <div class="step"><i>1</i><span><b>Web Crypto</b> — your master password is stretched with <code>PBKDF2-SHA-256</code> (250k iterations, random per-vault salt) into a non-extractable <code>AES-GCM-256</code> key. Notes are encrypted per-note with a fresh 12-byte IV; a wrong password fails GCM authentication, which is how unlock is verified.</span></div>
+          <div class="step"><i>2</i><span><b>IndexedDB</b> — two object stores: <code>meta</code> (salt, verifier blob) and <code>notes</code> (id, created-at, IV, ciphertext). Nothing plaintext ever touches disk; the key lives only in memory until you lock.</span></div>
+          <div class="step"><i>3</i><span><b>Service Worker</b> — <code>sw.js</code> at the site root precaches the app shell and serves it network-first, so a reload with the network unplugged still boots the vault and decrypts from IndexedDB.</span></div>
+          <div class="step"><i>4</i><span><b>Web Components</b> — <code>&lt;vault-lock&gt;</code>, <code>&lt;note-card&gt;</code>, <code>&lt;vault-editor&gt;</code> and <code>&lt;vault-status&gt;</code> are the page framework: each owns a shadow root, exposes attributes/properties and talks to the glue code through custom events.</span></div>
+        </div>
+      </div>
+      <div class="info-card">
+        <h3>Vault telemetry</h3>
+        <div class="fact-list">
+          <div class="fact-item"><span>service worker</span><b id="factSw">–</b></div>
+          <div class="fact-item"><span>crypto</span><b id="factCrypto">–</b></div>
+          <div class="fact-item"><span>notes in IndexedDB</span><b id="factNotes">–</b></div>
+          <div class="fact-item"><span>session state</span><b id="factState">locked</b></div>
+          <div class="fact-item"><span>storage estimate</span><b id="factUsage">–</b></div>
+          <div class="fact-item"><span>online</span><b id="factOnline">–</b></div>
+        </div>
+      </div>
+    </section>
+
+    <p class="footline" style="margin-top:26px">Try it offline: open once, then toggle airplane mode and reload — the shell comes from the service worker cache and your notes stay decrypted-ready in IndexedDB.</p>
+  <script type="module">
+  /* ===================================================================
+   * The page framework: four shadow-DOM custom elements.
+   * Each one owns its markup + styles; the glue code at the bottom wires
+   * them together over custom events. No framework, no build step.
+   * =================================================================== */
+
+  const SHARED = `
+    :host { display: block; color: var(--text, #f2f3fb); font-family: var(--font, system-ui); }
+    :host([hidden]) { display: none; } /* author rule beats the UA [hidden] default */
+    * { box-sizing: border-box; }
+    input, textarea, select, button { font: inherit; color: inherit; }
+    .panel { border: 1px solid rgba(255,255,255,0.12); background: rgba(12, 14, 26, 0.72); border-radius: 18px; padding: 18px; }
+    .row { display: flex; gap: 9px; flex-wrap: wrap; align-items: center; }
+    .field { width: 100%; background: rgba(6, 8, 16, 0.8); border: 1px solid rgba(255,255,255,0.14); color: inherit; border-radius: 12px; padding: 10px 13px; font-size: 13.5px; outline: none; }
+    .field:focus { border-color: rgba(251, 191, 36, 0.55); box-shadow: 0 0 0 3px rgba(251, 191, 36, 0.12); }
+    .btn { cursor: pointer; border-radius: 99px; padding: 9px 16px; font-size: 12.5px; font-weight: 650; border: 1px solid rgba(255,255,255,0.16); background: rgba(255,255,255,0.05); color: inherit; transition: transform .15s ease, background .15s ease; }
+    .btn:hover { background: rgba(255,255,255,0.1); transform: translateY(-1px); }
+    .btn.gold { border-color: transparent; background: linear-gradient(135deg, #fbbf24, #f472b6); color: #14060b; }
+    .btn.danger:hover { background: rgba(244, 63, 94, 0.18); border-color: rgba(244, 63, 94, 0.5); }
+    .msg { font-size: 12px; color: #fda4af; min-height: 16px; }
+    .muted { color: #9a9cb8; font-size: 12px; }
+  `;
+
+  class VaultStatus extends HTMLElement {
+    connectedCallback() {
+      const r = this.attachShadow({ mode: 'open' });
+      r.innerHTML = `<style>${SHARED}
+        .pills { display: flex; gap: 7px; flex-wrap: wrap; }
+        .pill { display: inline-flex; align-items: center; gap: 7px; font-family: var(--mono, monospace); font-size: 10.5px; padding: 5px 11px; border-radius: 99px; border: 1px solid rgba(255,255,255,0.14); background: rgba(6,8,16,0.6); }
+        .dot { width: 6px; height: 6px; border-radius: 50%; background: #6b7280; }
+        .pill.good .dot { background: #34d399; box-shadow: 0 0 8px #34d399; }
+        .pill.warn .dot { background: #fbbf24; box-shadow: 0 0 8px #fbbf24; }
+        .pill.bad .dot { background: #f43f5e; }
+        .pill b { font-weight: 500; color: #e5e7eb; }
+      </style><div class="pills"></div>`;
+      this._box = r.querySelector('.pills');
+      this._pills = {};
+      for (const [key, label] of [['sw', 'service worker'], ['db', 'indexeddb'], ['crypto', 'aes-gcm'], ['notes', 'notes']]) {
+        const el = document.createElement('span');
+        el.className = 'pill';
+        el.innerHTML = `<span class="dot"></span>${label} <b>–</b>`;
+        this._box.appendChild(el);
+        this._pills[key] = el;
+      }
+    }
+    set(key, text, tone = 'good') {
+      const el = this._pills && this._pills[key];
+      if (!el) return;
+      el.className = `pill ${tone}`;
+      el.querySelector('b').textContent = text;
+    }
+  }
+  customElements.define('vault-status', VaultStatus);
+
+  class VaultLock extends HTMLElement {
+    connectedCallback() {
+      const r = this.attachShadow({ mode: 'open' });
+      r.innerHTML = `<style>${SHARED}
+        .lock { max-width: 420px; margin: 26px auto 18px; text-align: center; }
+        .lock h2 { margin: 0 0 6px; font-size: 21px; letter-spacing: -0.02em; }
+        .lock p { margin: 0 0 16px; }
+        .lock .stack { display: grid; gap: 10px; }
+        .glyph { font-size: 30px; margin-bottom: 8px; filter: drop-shadow(0 0 18px rgba(251,191,36,.45)); }
+      </style>
+      <div class="panel lock">
+        <div class="glyph">🔐</div>
+        <h2 data-t="title">Unlock vault</h2>
+        <p class="muted" data-t="hint"></p>
+        <form class="stack" data-form>
+          <input class="field" data-pw type="password" placeholder="Master password" autocomplete="current-password" required>
+          <input class="field" data-pw2 type="password" placeholder="Confirm master password" autocomplete="new-password" hidden required>
+          <div class="msg" data-msg></div>
+          <button class="btn gold" data-submit type="submit">Unlock</button>
+        </form>
+      </div>`;
+      this._form = r.querySelector('[data-form]');
+      this._pw = r.querySelector('[data-pw]');
+      this._pw2 = r.querySelector('[data-pw2]');
+      this._msg = r.querySelector('[data-msg]');
+      this._title = r.querySelector('[data-t="title"]');
+      this._hint = r.querySelector('[data-t="hint"]');
+      this._submit = r.querySelector('[data-submit]');
+      this._form.addEventListener('submit', (e) => {
+        e.preventDefault();
+        if (this._pw2.hidden && this._pw.value.length < 4) {
+          this.setError('Pick at least 4 characters — it is the only key to this vault.');
+          return;
+        }
+        if (!this._pw2.hidden && this._pw.value !== this._pw2.value) {
+          this.setError('The two passwords do not match.');
+          return;
+        }
+        this.dispatchEvent(new CustomEvent('vault:unlock', {
+          bubbles: true, composed: true,
+          detail: { password: this._pw.value, mode: this._pw2.hidden ? 'unlock' : 'create' },
+        }));
+      });
+      this.setMode('unlock');
+    }
+    setMode(mode) {
+      const create = mode === 'create';
+      this._pw2.hidden = !create;
+      this._pw2.required = create; // hidden + required would block form submission
+      this._pw.autocomplete = create ? 'new-password' : 'current-password';
+      this._title.textContent = create ? 'Create master password' : 'Unlock vault';
+      this._hint.textContent = create
+        ? 'First run: this password derives the AES key via PBKDF2 and is never stored. Forget it and the vault is gone for good.'
+        : 'The key is derived from this password on every unlock — nothing secret is written to disk.';
+      this._submit.textContent = create ? 'Create vault' : 'Unlock';
+      this._msg.textContent = '';
+      this._pw.value = '';
+      if (this._pw2) this._pw2.value = '';
+      setTimeout(() => this._pw.focus(), 30);
+    }
+    setError(msg) { this._msg.textContent = msg; }
+    reset() { this.setMode('unlock'); }
+  }
+  customElements.define('vault-lock', VaultLock);
+  class NoteCard extends HTMLElement {
+    static get observedAttributes() { return ['title', 'tag']; }
+    set note(n) {
+      this._note = n;
+      this.render();
+    }
+    get note() { return this._note; }
+    connectedCallback() { this.render(); }
+    attributeChangedCallback() { if (this._note) this.render(); }
+    render() {
+      const n = this._note;
+      if (!n) return;
+      const r = this.shadowRoot || this.attachShadow({ mode: 'open' });
+      r.innerHTML = `<style>${SHARED}
+        .card { display: flex; flex-direction: column; gap: 9px; height: 100%; }
+        .head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+        h3 { margin: 0; font-size: 14.5px; font-weight: 700; letter-spacing: -0.01em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+        .chip { font-family: var(--mono, monospace); font-size: 9.5px; letter-spacing: 0.08em; text-transform: uppercase; padding: 3px 8px; border-radius: 99px; border: 1px solid rgba(251,191,36,0.35); color: #fcd34d; background: rgba(251,191,36,0.08); flex: none; }
+        p { margin: 0; flex: 1; color: #9a9cb8; font-size: 12.5px; line-height: 1.6; white-space: pre-wrap; display: -webkit-box; -webkit-line-clamp: 5; -webkit-box-orient: vertical; overflow: hidden; }
+        .foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; border-top: 1px solid rgba(255,255,255,0.09); padding-top: 10px; font-family: var(--mono, monospace); font-size: 10px; color: #676a87; }
+        .foot .row { gap: 6px; }
+        .icon-btn { cursor: pointer; border: 1px solid rgba(255,255,255,0.14); background: transparent; color: #9a9cb8; border-radius: 99px; padding: 4px 10px; font-size: 10.5px; }
+        .icon-btn:hover { color: #f2f3fb; border-color: rgba(255,255,255,0.3); }
+        .icon-btn.danger:hover { color: #fda4af; border-color: rgba(244,63,94,0.5); }
+      </style>
+      <div class="panel card">
+        <div class="head"><h3></h3><span class="chip"></span></div>
+        <p></p>
+        <div class="foot"><span data-date></span><span class="row">
+          <button class="icon-btn" data-edit type="button">edit</button>
+          <button class="icon-btn danger" data-del type="button">delete</button>
+        </span></div>
+      </div>`;
+      r.querySelector('h3').textContent = n.title || '(untitled)';
+      r.querySelector('.chip').textContent = n.tag || 'note';
+      r.querySelector('p').textContent = n.body || '';
+      r.querySelector('[data-date]').textContent = new Date(n.createdAt).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+      r.querySelector('[data-edit]').addEventListener('click', () => this.dispatchEvent(new CustomEvent('card:edit', { bubbles: true, composed: true, detail: { id: n.id } })));
+      r.querySelector('[data-del]').addEventListener('click', () => this.dispatchEvent(new CustomEvent('card:delete', { bubbles: true, composed: true, detail: { id: n.id } })));
+    }
+  }
+  customElements.define('note-card', NoteCard);
+
+  class VaultEditor extends HTMLElement {
+    set note(n) { this._note = n; this.render(); }
+    connectedCallback() { this.render(); }
+    render() {
+      const n = this._note;
+      const r = this.shadowRoot || this.attachShadow({ mode: 'open' });
+      r.innerHTML = `<style>${SHARED}
+        .ed { display: grid; gap: 10px; border-color: rgba(251,191,36,0.3); }
+        .ed .row .field { flex: 1; }
+        textarea.field { min-height: 130px; resize: vertical; line-height: 1.6; }
+        .title-row { display: flex; gap: 9px; }
+      </style>
+      <form class="panel ed">
+        <div class="title-row">
+          <input class="field" data-title placeholder="Title" maxlength="120">
+          <input class="field" data-tag placeholder="tag (note / idea / todo…)" maxlength="24" style="max-width:190px">
+        </div>
+        <textarea class="field" data-body placeholder="Write something — it is encrypted before it touches IndexedDB."></textarea>
+        <div class="msg" data-msg></div>
+        <div class="row" style="justify-content:flex-end">
+          <button class="btn" data-cancel type="button">Cancel</button>
+          <button class="btn gold" data-save type="submit">${n ? 'Save changes' : 'Encrypt & store'}</button>
+        </div>
+      </form>`;
+      const form = r.querySelector('form');
+      form.addEventListener('submit', (e) => {
+        e.preventDefault();
+        const title = r.querySelector('[data-title]').value.trim();
+        const body = r.querySelector('[data-body]').value.trim();
+        const tag = r.querySelector('[data-tag]').value.trim() || 'note';
+        if (!title && !body) { r.querySelector('[data-msg]').textContent = 'Nothing to store — write something first.'; return; }
+        this.dispatchEvent(new CustomEvent('editor:save', {
+          bubbles: true, composed: true,
+          detail: { id: n ? n.id : null, title, body, tag },
+        }));
+      });
+      r.querySelector('[data-cancel]').addEventListener('click', () => this.dispatchEvent(new CustomEvent('editor:cancel', { bubbles: true, composed: true })));
+      setTimeout(() => r.querySelector('[data-title]').focus(), 30);
+    }
+  }
+  customElements.define('vault-editor', VaultEditor);
+  /* ===================================================================
+   * Glue: IndexedDB persistence, Web Crypto key schedule, app wiring.
+   * =================================================================== */
+
+  const te = new TextEncoder();
+  const td = new TextDecoder();
+  const DB_NAME = 'pwa-vault-demo';
+  let db = null;
+
+  function idb() {
+    if (db) return Promise.resolve(db);
+    return new Promise((res, rej) => {
+      const req = indexedDB.open(DB_NAME, 1);
+      req.onupgradeneeded = () => {
+        const d = req.result;
+        if (!d.objectStoreNames.contains('meta')) d.createObjectStore('meta');
+        if (!d.objectStoreNames.contains('notes')) d.createObjectStore('notes', { keyPath: 'id' });
+      };
+      req.onsuccess = () => { db = req.result; res(db); };
+      req.onerror = () => rej(req.error);
+      req.onblocked = () => rej(new Error('IndexedDB open blocked'));
+    });
+  }
+
+  function idbRun(storeName, mode, fn) {
+    return idb().then((d) => new Promise((res, rej) => {
+      const tx = d.transaction(storeName, mode);
+      const req = fn(tx.objectStore(storeName));
+      let result;
+      if (req) req.onsuccess = () => { result = req.result; };
+      tx.oncomplete = () => res(result);
+      tx.onerror = () => rej(tx.error);
+      tx.onabort = () => rej(tx.error);
+    }));
+  }
+  const idbGet = (store, key) => idbRun(store, 'readonly', (s) => s.get(key));
+  const idbPut = (store, val, key) => idbRun(store, 'readwrite', (s) => key === undefined ? s.put(val) : s.put(val, key));
+  const idbDel = (store, key) => idbRun(store, 'readwrite', (s) => s.delete(key));
+  const idbAll = (store) => idbRun(store, 'readonly', (s) => s.getAll());
+  const idbCount = (store) => idbRun(store, 'readonly', (s) => s.count());
+
+  /* ---------------- Web Crypto: PBKDF2 -> AES-GCM, per-note IV ---------------- */
+  async function deriveKey(password, salt) {
+    const base = await crypto.subtle.importKey('raw', te.encode(password), 'PBKDF2', false, ['deriveKey']);
+    return crypto.subtle.deriveKey(
+      { name: 'PBKDF2', salt, iterations: 250000, hash: 'SHA-256' },
+      base,
+      { name: 'AES-GCM', length: 256 },
+      false, // non-extractable: the key cannot be read back out, ever
+      ['encrypt', 'decrypt'],
+    );
+  }
+  async function encryptJSON(key, obj) {
+    const iv = crypto.getRandomValues(new Uint8Array(12));
+    const ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, te.encode(JSON.stringify(obj)));
+    return { iv: new Uint8Array(iv).buffer, ct };
+  }
+  async function decryptJSON(key, ivBuf, ctBuf) {
+    const pt = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: new Uint8Array(ivBuf) }, key, ctBuf);
+    return JSON.parse(td.decode(pt));
+  }
+
+  /* ---------------- app state ---------------- */
+  const $ = (id) => document.getElementById(id);
+  const lock = $('lock');
+  const editor = $('editor');
+  const status = $('status');
+  const grid = $('grid');
+  const vaultView = $('vaultView');
+  let key = null;          // AES-GCM key, memory only
+  let notes = [];          // decrypted notes, newest first
+  let filter = '';
+
+  const SEED = [
+    { title: 'Why no framework', tag: 'idea', body: 'Four custom elements and ~200 lines of glue replace a bundler. Shadow DOM keeps the styles honest; custom events keep the wiring honest.' },
+    { title: 'Offline drill', tag: 'todo', body: 'Open the gallery once, unplug the network, reload. The service worker serves the shell; IndexedDB still holds the ciphertext; PBKDF2 re-derives the key.' },
+    { title: 'What the server did', tag: 'note', body: 'Minnow sent this page with sendfile() and a max-age=300 cache header — no node, no nginx, just epoll on port 8085.' },
+  ];
+
+  async function reloadNotes() {
+    const rows = await idbAll('notes');
+    const out = [];
+    for (const row of rows) {
+      try {
+        const plain = await decryptJSON(key, row.iv, row.ct);
+        out.push({ id: row.id, createdAt: row.createdAt, ...plain });
+      } catch { /* row not decryptable with this key — skip */ }
+    }
+    out.sort((a, b) => b.createdAt - a.createdAt);
+    notes = out;
+  }
+
+  function renderGrid() {
+    grid.innerHTML = '';
+    const q = filter.trim().toLowerCase();
+    const shown = q ? notes.filter((n) => `${n.title} ${n.body} ${n.tag}`.toLowerCase().includes(q)) : notes;
+    if (!shown.length) {
+      const empty = document.createElement('div');
+      empty.className = 'empty-note';
+      empty.textContent = q ? 'No note matches that filter.' : 'The vault is empty — create the first note above the fold.';
+      grid.appendChild(empty);
+    }
+    for (const n of shown) {
+      const card = document.createElement('note-card');
+      card.note = n;
+      grid.appendChild(card);
+    }
+    $('factNotes').textContent = `${notes.length} encrypted row${notes.length === 1 ? '' : 's'}`;
+    status.set('notes', String(notes.length), notes.length ? 'good' : 'warn');
+  }
+
+  function openVault(mode) {
+    lock.hidden = true;
+    vaultView.hidden = false;
+    editor.hidden = true;
+    editor.note = null;
+    status.set('crypto', 'unlocked', 'good');
+    $('factState').textContent = 'unlocked · key in memory only';
+    $('factCrypto').textContent = 'AES-GCM-256 · PBKDF2 250k';
+    reloadNotes().then(renderGrid).then(updateUsage);
+  }
+
+  function closeVault() {
+    key = null;
+    notes = [];
+    vaultView.hidden = true;
+    editor.hidden = true;
+    lock.hidden = false;
+    lock.reset();
+    status.set('crypto', 'locked', 'warn');
+    $('factState').textContent = 'locked';
+    $('factCrypto').textContent = 'awaiting master password';
+    renderGrid();
+  }
+
+  lock.addEventListener('vault:unlock', async (e) => {
+    const { password, mode } = e.detail;
+    try {
+      let saltBuf = await idbGet('meta', 'salt');
+      if (mode === 'create' || !saltBuf) {
+        // First run: mint a salt + verifier, seed a few notes.
+        const salt = crypto.getRandomValues(new Uint8Array(16));
+        key = await deriveKey(password, salt);
+        const verifier = await encryptJSON(key, { probe: 'vault-ok' });
+        await idbPut('meta', salt.buffer, 'salt');
+        await idbPut('meta', verifier.iv, 'verifierIv');
+        await idbPut('meta', verifier.ct, 'verifier');
+        for (const s of SEED) {
+          const enc = await encryptJSON(key, s);
+          await idbPut('notes', { id: crypto.randomUUID(), createdAt: Date.now() + Math.floor(Math.random() * 1000), ...enc });
+        }
+        openVault(mode);
+        return;
+      }
+      // Unlock: derive and prove the password by authenticating the verifier.
+      const candidate = await deriveKey(password, new Uint8Array(saltBuf));
+      const verifierCt = await idbGet('meta', 'verifier');
+      await decryptJSON(candidate, await idbGet('meta', 'verifierIv'), verifierCt);
+      key = candidate;
+      openVault(mode);
+    } catch (err) {
+      lock.setError(
+        err && err.name === 'OperationError'
+          ? 'Wrong master password — AES-GCM authentication failed.'
+          : `Vault error: ${err && err.message ? err.message : err}`,
+      );
+    }
+  });
+
+  grid.addEventListener('card:edit', (e) => {
+    const n = notes.find((x) => x.id === e.detail.id);
+    editor.note = n ? { ...n } : null;
+    editor.hidden = false;
+    editor.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+  });
+  grid.addEventListener('card:delete', async (e) => {
+    await idbDel('notes', e.detail.id);
+    await reloadNotes();
+    renderGrid();
+    updateUsage();
+  });
+  editor.addEventListener('editor:save', async (e) => {
+    const { id, title, body, tag } = e.detail;
+    const enc = await encryptJSON(key, { title, body, tag });
+    let createdAt = Date.now();
+    if (id) {
+      const old = await idbGet('notes', id);
+      if (old) createdAt = old.createdAt;
+    }
+    await idbPut('notes', { id: id || crypto.randomUUID(), createdAt, ...enc });
+    editor.hidden = true;
+    editor.note = null;
+    await reloadNotes();
+    renderGrid();
+    updateUsage();
+  });
+  editor.addEventListener('editor:cancel', () => { editor.hidden = true; editor.note = null; });
+  $('search').addEventListener('input', (e) => { filter = e.target.value; renderGrid(); });
+  $('newBtn').addEventListener('click', () => { editor.note = null; editor.hidden = false; editor.scrollIntoView({ block: 'nearest', behavior: 'smooth' }); });
+  $('lockBtn').addEventListener('click', closeVault);
+
+  async function updateUsage() {
+    try {
+      const est = await navigator.storage.estimate();
+      $('factUsage').textContent = `${(est.usage / 1024).toFixed(1)} KiB used`;
+    } catch { $('factUsage').textContent = 'n/a'; }
+  }
+
+  /* ---------------- boot ---------------- */
+  (async function boot() {
+    status.set('db', 'opening…', 'warn');
+    status.set('sw', navigator.serviceWorker ? 'registering…' : 'unsupported', 'warn');
+    status.set('crypto', 'locked', 'warn');
+    $('factOnline').textContent = navigator.onLine ? 'online' : 'offline';
+    addEventListener('online', () => { $('factOnline').textContent = 'online'; });
+    addEventListener('offline', () => { $('factOnline').textContent = 'offline'; });
+
+    try {
+      await idb();
+      const hasSalt = (await idbGet('meta', 'salt')) !== undefined;
+      status.set('db', hasSalt ? 'open · vault present' : 'open · first run', 'good');
+      lock.setMode(hasSalt ? 'unlock' : 'create');
+    } catch (err) {
+      status.set('db', 'blocked', 'bad');
+      lock.setError(`IndexedDB unavailable: ${err && err.message ? err.message : err}`);
+    }
+
+    if (navigator.serviceWorker) {
+      try {
+        const reg = await navigator.serviceWorker.register('sw.js');
+        status.set('sw', reg.active ? 'active' : 'installing…', reg.active ? 'good' : 'warn');
+        $('factSw').textContent = `${reg.scope.replace(location.origin, '') || '/'}`;
+        reg.addEventListener('updatefound', () => status.set('sw', 'updating…', 'warn'));
+        navigator.serviceWorker.ready.then((r) => {
+          status.set('sw', r.active ? 'active · controlling' : 'ready', 'good');
+        });
+      } catch (err) {
+        status.set('sw', 'failed', 'bad');
+        $('factSw').textContent = String(err && err.message ? err.message : err);
+      }
+    } else {
+      status.set('sw', 'unsupported', 'bad');
+    }
+  })();
+  </script>
+</body>
+</html>

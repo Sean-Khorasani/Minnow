@@ -1,0 +1,390 @@
+<!DOCTYPE HTML PUBLIC "-//W3C//DTD HTML 3.2 Final//EN">
+<html>
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>~*~ Shahin's Awesome Homepage ~*~ (Under Construction!!)</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' fill='%23000080'/%3E%3Ctext x='32' y='46' font-size='42' text-anchor='middle' fill='%23ffff00'%3E%E2%98%85%3C/text%3E%3C/svg%3E">
+  <style>
+    /* This page is PROUDLY from 1996. Please do not modernize. */
+    body {
+      margin: 0;
+      padding: 12px 8px 30px;
+      background-color: #c0c0c0;
+      background-image:
+        radial-gradient(#d4d4d4 1px, transparent 1px),
+        radial-gradient(#a9a9a9 1px, transparent 1px);
+      background-size: 8px 8px;
+      background-position: 0 0, 4px 4px;
+      color: #000;
+      font-family: "Times New Roman", Times, Georgia, serif;
+      font-size: 16px;
+      line-height: 1.35;
+    }
+    a:link { color: #0000ee; text-decoration: underline; }
+    a:visited { color: #551a8b; }
+    a:active { color: #ee0000; }
+    a:hover { color: #ff00ff; }
+    img, .badge, canvas { image-rendering: pixelated; }
+    h1, h2, h3 { font-family: "Times New Roman", Times, Georgia, serif; }
+    h1 { font-size: 30px; margin: 8px 0 4px; }
+    h2 { font-size: 22px; margin: 14px 0 6px; }
+    h3 { font-size: 17px; margin: 12px 0 4px; }
+    p { margin: 8px 0; }
+    .old-page { width: 780px; max-width: 100%; margin: 0 auto; }
+    .old-table { border: 3px outset #ffffff; background: #c0c0c0; }
+    .old-table td { vertical-align: top; }
+    .banner {
+      background-color: #000066;
+      background-image:
+        radial-gradient(#ffffff 1px, transparent 1px),
+        radial-gradient(#ffff99 1px, transparent 1px),
+        radial-gradient(#99ccff 1px, transparent 1px);
+      background-size: 70px 70px, 110px 110px, 150px 150px;
+      background-position: 10px 8px, 45px 30px, 90px 12px;
+      color: #ffff00;
+      text-align: center;
+      padding: 8px 6px 10px;
+      border: 2px inset #999999;
+    }
+    .banner h1 {
+      color: #ffff00;
+      text-shadow: 2px 2px 0 #000;
+      letter-spacing: 1px;
+      margin: 4px 0 2px;
+    }
+    .banner .tagline { color: #ffffff; font-style: italic; font-size: 14px; margin: 0; }
+    .rainbow { height: 5px; border: 0; margin: 8px 0; background: linear-gradient(90deg, #ff0000, #ff8000, #ffff00, #00c000, #0000ff, #4b0082, #ee82ee); }
+    .blink { animation: old-blink 1s steps(1, end) infinite; }
+    @keyframes old-blink { 50% { visibility: hidden; } }
+    .hot { color: #ff0000; font-weight: bold; }
+    .new-star {
+      display: inline-block; width: 58px; height: 58px; line-height: 58px; text-align: center;
+      color: #ffff00; font-family: Impact, "Arial Black", sans-serif; font-size: 13px; font-weight: bold;
+      background: #ff0000; border: 2px solid #ffff00; border-radius: 50%;
+      transform: rotate(-12deg); text-shadow: 1px 1px 0 #000;
+      box-shadow: 2px 2px 0 #000;
+      animation: spin-star 2.4s linear infinite;
+    }
+    @keyframes spin-star { 0%, 100% { transform: rotate(-12deg) scale(1); } 50% { transform: rotate(10deg) scale(1.08); } }
+
+    .sidebar { width: 172px; background: #e0e0e0; border: 2px inset #ffffff; padding: 6px 8px 10px; font-size: 14px; }
+    .sidebar h3 { background: #000080; color: #ffff00; margin: 0 -8px 8px; padding: 3px 6px; font-size: 14px; text-align: center; border-bottom: 2px groove #ffffff; }
+    .sidebar ul { margin: 0 0 10px; padding-left: 18px; list-style-type: square; }
+    .sidebar li { margin-bottom: 4px; }
+    .sidebar hr { border: 0; border-top: 2px groove #ffffff; margin: 8px 0; }
+
+    .badges { display: flex; flex-wrap: wrap; gap: 3px; margin-top: 8px; }
+    .b88 {
+      width: 88px; height: 31px; box-sizing: border-box; overflow: hidden;
+      font-family: "Courier New", Courier, monospace; font-size: 8px; font-weight: bold; line-height: 1.05;
+      display: flex; align-items: center; justify-content: center; text-align: center;
+      border: 1px solid #000; text-decoration: none; padding: 1px;
+    }
+    .b-netscape { background: #000; color: #00ff00; border-color: #888; font-size: 9px; }
+    .b-notepad { background: #ffffff; color: #000080; }
+    .b-y2k { background: #000080; color: #ffff00; }
+    .b-800 { background: #008080; color: #ffffff; }
+    .b-frames { background: #800000; color: #ffff99; }
+    .b-geo { background: #ffcc00; color: #000; }
+
+    .construction {
+      margin: 10px 0; padding: 7px 10px; border: 3px ridge #ffff00; text-align: center;
+      font-family: "Arial Black", Impact, sans-serif; font-size: 13px; letter-spacing: 1px; color: #000;
+      background: repeating-linear-gradient(45deg, #ffcc00 0 14px, #000000 14px 28px);
+      text-shadow: 0 0 0 #000;
+    }
+    .construction span { background: #ffff00; padding: 3px 10px; border: 2px solid #000; display: inline-block; }
+    .content { background: #ffffcc; border: 2px inset #ffffff; padding: 10px 16px 16px; }
+    .content-inner { background: #ffffff; border: 1px solid #999999; padding: 10px 14px 14px; }
+    .dropcap::first-letter { float: left; font-size: 46px; line-height: 0.85; padding: 4px 6px 0 0; color: #cc0000; font-weight: bold; font-family: Georgia, serif; }
+    .box-1996 { border: 2px groove #ffffff; background: #ffffcc; padding: 8px 10px; margin: 10px 0; }
+    .box-1996 h3 { margin-top: 0; color: #800080; text-decoration: underline; }
+    .cool-links { margin: 4px 0 0; padding-left: 22px; }
+    .cool-links li { margin-bottom: 5px; }
+    .new-tag { color: #ff0000; font-weight: bold; font-family: "Arial Black", sans-serif; font-size: 10px; animation: old-blink 0.8s steps(1, end) infinite; }
+    marquee { background: #000080; color: #00ffff; border: 2px inset #666666; padding: 3px 0; font-family: "Courier New", monospace; font-weight: bold; font-size: 14px; margin: 8px 0; }
+
+    table.gb { width: 100%; border-collapse: collapse; background: #ffffff; font-size: 13px; }
+    table.gb th, table.gb td { border: 1px solid #808080; padding: 4px 6px; text-align: left; vertical-align: top; }
+    table.gb th { background: #000080; color: #ffffff; font-size: 12px; }
+    table.gb tr:nth-child(even) td { background: #f0f0ff; }
+    .form-table td { padding: 3px 6px 3px 0; font-size: 14px; }
+    .form-table input[type="text"], .form-table textarea {
+      font-family: "Courier New", monospace; font-size: 13px; border: 2px inset #808080; background: #ffffff;
+    }
+    .btn95 {
+      font-family: "Times New Roman", serif; font-size: 14px; padding: 2px 12px;
+      background: #c0c0c0; color: #000; border: 2px outset #ffffff; cursor: pointer;
+    }
+    .btn95:active { border-style: inset; }
+    .counter { display: inline-flex; gap: 2px; vertical-align: middle; padding: 3px; background: #222; border: 2px inset #888; }
+    .counter b {
+      display: inline-block; min-width: 15px; text-align: center; padding: 2px 1px;
+      background: #000; color: #33ff33; font-family: "Courier New", monospace; font-size: 15px; line-height: 1;
+      border: 1px solid #555; text-shadow: 0 0 4px #33ff33;
+    }
+    .footer { text-align: center; font-size: 13px; margin-top: 10px; color: #000; }
+    .footer small { font-size: 11px; }
+    .webring { margin: 10px auto 0; width: 100%; background: #000066; color: #ffffff; border: 2px ridge #ffff00; text-align: center; padding: 5px 4px; font-size: 12px; }
+    .webring a { color: #ffff00; font-weight: bold; text-decoration: underline; }
+    .webring a:visited { color: #ffccff; }
+    .blink-tag { color: #ff0000; font-weight: bold; }
+    .tiny { font-size: 11px; color: #444; }
+    .align-right { text-align: right; }
+    .align-center { text-align: center; }
+    .fake-gif {
+      display: inline-block; width: 36px; height: 36px; vertical-align: middle; margin-right: 6px;
+      background:
+        linear-gradient(45deg, #ff0000 25%, transparent 25%, transparent 75%, #ff0000 75%),
+        linear-gradient(45deg, #ff0000 25%, #ffff00 25%, #ffff00 75%, #ff0000 75%);
+      background-size: 12px 12px; background-position: 0 0, 6px 6px; border: 1px solid #000;
+      animation: old-spin 1.2s steps(8, end) infinite;
+    }
+    @keyframes old-spin { to { transform: rotate(360deg); } }
+    @media (max-width: 820px) {
+      .old-page { width: 100%; }
+      .content { padding: 6px; }
+    }
+  </style>
+</head>
+<body>
+  <div class="old-page">
+    <div class="align-center">
+      <marquee behavior="alternate" scrollamount="4" width="96%">★*★ Welcome to my corner of the World Wide Web!!! ★*★ Don't forget to sign my guestbook!!! ★*★</marquee>
+    </div>
+
+    <table class="old-table" width="100%" cellpadding="0" cellspacing="0" border="0">
+      <tr>
+        <td>
+          <div class="banner">
+            <div class="align-right" style="padding-right:10px"><span class="new-star">NEW!</span></div>
+            <h1>~*~ Shahin's Awesome Homepage ~*~</h1>
+            <p class="tagline">"The Coolest Page on the Information Superhighway" &nbsp;·&nbsp; Est. 1996</p>
+            <p style="margin:6px 0 0;font-size:12px;color:#99ffff">Honk if you love 28.8k modems! &nbsp; <span class="blink" style="color:#ff00ff">*** UNDER CONSTRUCTION ***</span></p>
+          </div>
+        </td>
+      </tr>
+      <tr>
+        <td>
+          <table width="100%" cellpadding="6" cellspacing="0" border="0">
+            <tr>
+              <!-- ============ SIDEBAR ============ -->
+              <td width="178" class="sidebar">
+                <h3>Navigation</h3>
+                <ul>
+                  <li><a href="#top">Home</a></li>
+                  <li><a href="#about">About Me</a></li>
+                  <li><a href="#links">Cool Links</a></li>
+                  <li><a href="#guestbook">Guestbook</a> <span class="hot">NEW!</span></li>
+                  <li><a href="index.html">Back to Gallery</a></li>
+                  <li><a href="canvas-game.html">Play My Game!</a></li>
+                </ul>
+                <hr>
+                <p style="text-align:center;margin:0 0 4px"><span class="fake-gif"></span> <b>Under<br>Construction</b></p>
+                <p class="tiny align-center" style="margin:4px 0">Last updated:<br><b>December 20, 1996</b></p>
+                <hr>
+                <p style="margin:0 0 4px;text-align:center"><b>Vote for my page!</b></p>
+                <p class="align-center" style="margin:0">
+                  <a href="#top" class="btn95" style="text-decoration:none;font-size:11px;padding:2px 6px">10!</a>
+                  <a href="#top" class="btn95" style="text-decoration:none;font-size:11px;padding:2px 6px">9</a>
+                  <a href="#top" class="btn95" style="text-decoration:none;font-size:11px;padding:2px 6px">8</a>
+                </p>
+                <hr>
+                <div class="badges" aria-label="1996 web badges">
+                  <span class="b88 b-netscape">NETSCAPE<br>NOW! 3.0</span>
+                  <span class="b88 b-notepad">Made with<br>NOTEPAD</span>
+                  <span class="b88 b-800">Best viewed at<br>800 x 600</span>
+                  <span class="b88 b-frames">NO<br>FRAMES!</span>
+                  <span class="b88 b-y2k">Y2K<br>READY</span>
+                  <span class="b88 b-geo">GEO CITIES<br>MEMBER</span>
+                </div>
+                <hr>
+                <p class="align-center" style="margin:0"><a href="mailto:webmaster@example.invalid">E-Mail Me!</a><br><span class="tiny">(remove SPAM from address)</span></p>
+              </td>
+
+              <!-- ============ MAIN CONTENT ============ -->
+              <td class="content">
+                <div class="content-inner" id="top">
+                  <h2 class="align-center" style="color:#cc0000;margin-top:4px">Welcome to my Homepage!!!</h2>
+                  <div class="construction"><span>*** UNDER CONSTRUCTION ***</span></div>
+
+                  <p class="dropcap" id="about">
+                    <span class="blink-tag">HOWDY!</span> My name is <b>Shahin</b> and this is my very own homepage on the World Wide Web!
+                    I made it all by myself in <b>Notepad</b> using raw <b>HTML 3.2</b> and I think it looks totally rad.
+                    I am interested in computers, the Internet, cool web pages, and my <b>486 DX2</b> with 8 MB of RAM.
+                    Take a look around and don't forget to <a href="#guestbook"><b>sign my guestbook</b></a> before you leave!
+                  </p>
+
+                  <table width="100%" cellpadding="5" cellspacing="0" border="0" style="background:#ffffcc;border:2px groove #ffffff;margin:10px 0">
+                    <tr>
+                      <td width="55%" style="font-size:14px">
+                        <h3 style="margin-top:0;color:#800080;text-decoration:underline">What's New on My Page</h3>
+                        <ul class="cool-links">
+                          <li><span class="new-tag">NEW!</span> Added a <a href="#guestbook">Guestbook</a> — please sign it!!</li>
+                          <li><span class="new-tag">NEW!</span> My <a href="canvas-game.html">Neon Breakout game</a> is now on the page!</li>
+                          <li>Updated my <b>Cool Links</b> page (10/14/96)</li>
+                          <li>Added a <b>hit counter</b> at the bottom! (09/02/96)</li>
+                          <li>Page created! (08/17/96) — Hi Mom!!</li>
+                        </ul>
+                      </td>
+                      <td class="align-center" style="font-size:13px">
+                        <div style="border:2px inset #ccc;background:#fff;padding:6px 4px">
+                          <b style="color:#000080">★ My Computer ★</b><br>
+                          <span style="font-family:'Courier New',monospace;font-size:11px;display:block;line-height:1.25;text-align:left;background:#000;color:#00ff00;padding:5px;margin-top:4px">
+                            C:\&gt;dir<br>
+                            AUTOEXEC.BAT<br>
+                            COMMAND.COM<br>
+                            GAMES.EXE<br>
+                            COOLPAGE.HTM<br>
+                            &nbsp;&nbsp;4 file(s)
+                          </span>
+                          <span class="tiny">486 DX2 · 8 MB RAM · 540 MB HD</span>
+                        </div>
+                      </td>
+                    </tr>
+                  </table>
+
+                  <h2 id="links" style="color:#000080">My Cool Links</h2>
+                  <ul class="cool-links">
+                    <li><a href="#top">Yahoo! — My Favorite Search Engine</a> <span class="tiny">(the best way to surf the web!)</span></li>
+                    <li><a href="canvas-game.html">Neon Breakout — My Arcade Game</a> <span class="hot">COOL!</span></li>
+                    <li><a href="svg-smil.html">Colourful Space Art</a> <span class="hot">RAD!</span></li>
+                    <li><a href="webgl.html">3D Computer Graphics</a> <span class="tiny">(requires a fast Pentium!)</span></li>
+                    <li><a href="webaudio.html">My Synthesizer Page</a> <span class="hot">TOTALLY AWESOME!</span></li>
+                    <li><a href="#top">My Friend's Homepage</a> <span class="tiny">(coming soon...)</span></li>
+                  </ul>
+
+                  <hr class="rainbow">
+
+                  <h2 id="guestbook" style="color:#cc0000">Sign My Guestbook!</h2>
+                  <p style="font-size:14px">Thanks for stopping by! Leave a message so I know you were here. <span class="blink-tag">Please sign my guestbook!</span></p>
+
+                  <table class="gb" id="guestTable" cellspacing="0" cellpadding="0">
+                    <thead>
+                      <tr><th width="26%">Name</th><th width="52%">Comments</th><th width="22%">Date</th></tr>
+                    </thead>
+                    <tbody id="guestBody">
+                      <tr><td><b>CoolDude95</b><br><span class="tiny">http://www.geocities.com</span></td><td>Awesome homepage!!! Keep up the good work. I added you to my links page!!</td><td>12/14/96</td></tr>
+                      <tr><td><b>WebSurfer</b></td><td>Your page took 45 seconds to load on my 28.8 but it was worth it! Nice background.</td><td>12/09/96</td></tr>
+                      <tr><td><b>Shahin</b> <span class="tiny">(webmaster)</span></td><td>Welcome to my guestbook! Be the first of my friends to sign it!</td><td>08/17/96</td></tr>
+                    </tbody>
+                  </table>
+
+                  <form id="guestForm" style="margin-top:10px" onsubmit="return signGuestbook(event)">
+                    <table class="form-table" border="0" cellpadding="0" cellspacing="0">
+                      <tr>
+                        <td><b>Your Name:</b></td>
+                        <td><input type="text" id="gbName" size="26" maxlength="40" required> <span class="hot">*</span></td>
+                      </tr>
+                      <tr>
+                        <td><b>Your Homepage:</b></td>
+                        <td><input type="text" id="gbUrl" size="34" maxlength="60" value=""> <span class="tiny">(optional)</span></td>
+                      </tr>
+                      <tr>
+                        <td valign="top"><b>Comments:</b></td>
+                        <td><textarea id="gbMsg" rows="3" cols="42" maxlength="200" required></textarea></td>
+                      </tr>
+                      <tr>
+                        <td></td>
+                        <td>
+                          <input class="btn95" type="submit" value="Submit!">
+                          <input class="btn95" type="reset" value="Clear">
+                        </td>
+                      </tr>
+                    </table>
+                  </form>
+                  <p id="gbDone" class="hot" style="display:none">★ Thanks for signing my guestbook!!! You are totally cool. ★</p>
+
+                  <hr class="rainbow">
+
+                  <div class="box-1996">
+                    <h3>This page has been visited:</h3>
+                    <div class="align-center">
+                      <span class="counter" id="hitCounter" aria-label="Visitor counter">
+                        <b>0</b><b>0</b><b>0</b><b>0</b><b>0</b><b>0</b>
+                      </span>
+                      <span style="font-size:13px">&nbsp; times since 08/17/96!</span>
+                    </div>
+                    <p class="align-center tiny" style="margin:8px 0 0">FastCounter by LinkExchange · Best experienced with <b>Netscape Navigator 3.0</b> at <b>800×600</b> and <b>16-bit color</b></p>
+                  </div>
+                </div>
+              </td>
+            </tr>
+          </table>
+
+          <div class="webring">
+            &lt;&lt; prev &nbsp;|&nbsp; <a href="#top">★ The Cool Homepages WebRing ★</a> &nbsp;|&nbsp; <a href="#top">random</a> &nbsp;|&nbsp; <a href="#top">next &gt;&gt;</a>
+            <div style="font-size:10px;margin-top:2px;color:#99ccff">This site is owned by Shahin. Want to join the ring? <a href="#top">Click here!</a></div>
+          </div>
+
+          <div class="footer">
+            <hr class="rainbow">
+            <p style="margin:6px 0"><b>~*~ Thank you for visiting my Homepage! ~*~</b><br>
+            <a href="#top">Back to Top</a> · <a href="index.html">Showcase Gallery</a> · <a href="#guestbook">Sign Guestbook</a></p>
+            <p><small>Copyright &copy; 1996 Shahin. All Rights Reserved. This page is <span class="blink">ALWAYS</span> under construction!<br>
+            You are visitor number <b id="footVisitors">000137</b> — tell your friends about this page!<br>
+            This page is NOT affiliated with Netscape Communications Corporation. Netscape Now! is a trademark of Netscape.</small></p>
+            <p><small>Made on a 486 with Notepad · 0 JavaScript frameworks · 1 &lt;marquee&gt; · 100% authentic HTML 3.2 spirit</small></p>
+          </div>
+        </td>
+      </tr>
+    </table>
+  </div>
+
+  <script>
+  /* 1996-style "CGI" guestbook + counter, lovingly simulated in 40 lines of vanilla JS. */
+  (function () {
+    "use strict";
+    var DISPLAY_BASE = 1337;
+    var countEl = document.getElementById("hitCounter");
+    var foot = document.getElementById("footVisitors");
+    var visits = DISPLAY_BASE;
+    try {
+      var saved = parseInt(localStorage.getItem("mf1996.visits") || "0", 10);
+      visits = DISPLAY_BASE + (isFinite(saved) ? saved : 0) + 1;
+      localStorage.setItem("mf1996.visits", String(visits - DISPLAY_BASE));
+    } catch (e) { visits++; }
+    function zeroPad(n, len) { var s = String(n); while (s.length < len) s = "0" + s; return s.slice(-len); }
+    if (countEl) {
+      var digits = zeroPad(visits, 6).split("");
+      for (var i = 0; i < countEl.children.length; i++) countEl.children[i].textContent = digits[i];
+    }
+    if (foot) foot.textContent = String(visits);
+
+    window.signGuestbook = function (ev) {
+      ev.preventDefault();
+      var name = (document.getElementById("gbName").value || "").trim();
+      var url = (document.getElementById("gbUrl").value || "").trim();
+      var msg = (document.getElementById("gbMsg").value || "").trim();
+      if (!name || !msg) return false;
+      var body = document.getElementById("guestBody");
+      var row = document.createElement("tr");
+      var c1 = document.createElement("td");
+      var b = document.createElement("b");
+      b.textContent = name;
+      c1.appendChild(b);
+      if (url) {
+        c1.appendChild(document.createElement("br"));
+        var span = document.createElement("span");
+        span.className = "tiny";
+        span.textContent = url.slice(0, 60);
+        c1.appendChild(span);
+      }
+      var c2 = document.createElement("td");
+      c2.textContent = msg; // textContent: no guestbook XSS from 1996!
+      var c3 = document.createElement("td");
+      var d = new Date();
+      c3.textContent = (d.getMonth() + 1) + "/" + d.getDate() + "/" + String(d.getFullYear()).slice(-2);
+      row.appendChild(c1); row.appendChild(c2); row.appendChild(c3);
+      body.insertBefore(row, body.firstChild);
+      document.getElementById("guestForm").reset();
+      var done = document.getElementById("gbDone");
+      done.style.display = "block";
+      done.className = "hot blink";
+      return false;
+    };
+  })();
+  </script>
+</body>
+</html>

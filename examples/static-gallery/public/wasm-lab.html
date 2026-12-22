@@ -1,0 +1,472 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#07080f">
+  <title>Wasm Lab · WebAssembly showcase</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%230b0d18'/%3E%3Cpath d='M20 20v24M20 20l12 12 12-12v24' fill='none' stroke='%2334d399' stroke-width='5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="assets/gallery.css">
+  <style>
+    .wrap { width: min(1140px, 100%); margin: 0 auto; padding: 30px 20px 22px; position: relative; z-index: 1; }
+    .page-head { display: flex; align-items: flex-end; justify-content: space-between; gap: 26px; margin-bottom: 20px; flex-wrap: wrap; }
+    .eyebrow { font-size: 10.5px; font-weight: 700; letter-spacing: 0.18em; text-transform: uppercase; color: #6ee7b7; margin-bottom: 9px; }
+    .page-head h1 { margin: 0 0 8px; font-size: clamp(30px, 4.6vw, 50px); font-weight: 820; letter-spacing: -0.04em; line-height: 1.04; }
+    .page-head h1 span { background: linear-gradient(110deg, #6ee7b7, #a5b4fc 55%, #67e8f9); -webkit-background-clip: text; background-clip: text; color: transparent; }
+    .page-head p { margin: 0; color: var(--muted); font-size: 14px; max-width: 560px; }
+    .head-chips { display: flex; gap: 7px; flex-wrap: wrap; }
+
+    .stage {
+      position: relative; overflow: hidden; border-radius: 24px; background: #04060d;
+      border: 1px solid var(--line-strong);
+      box-shadow: 0 44px 110px -44px rgba(0, 0, 0, 1), 0 0 90px -50px rgba(52, 211, 153, 0.55);
+    }
+    .canvas-box { position: relative; width: 100%; aspect-ratio: 16 / 9; max-height: 72vh; background: #04060d; }
+    #view { display: block; width: 100%; height: 100%; cursor: grab; touch-action: none; }
+    #view.panning { cursor: grabbing; }
+    .hud-top { position: absolute; top: 14px; left: 14px; right: 14px; display: flex; justify-content: space-between; gap: 8px; pointer-events: none; z-index: 2; flex-wrap: wrap; }
+    .hud-pills { display: flex; gap: 6px; flex-wrap: wrap; }
+    .hud-pill {
+      font-family: var(--mono); font-size: 10px; letter-spacing: 0.02em;
+      padding: 5px 9px; border-radius: 99px; color: #dbeafe;
+      background: rgba(6, 8, 18, 0.62); border: 1px solid rgba(255, 255, 255, 0.14);
+      backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px);
+      white-space: nowrap; display: inline-flex; align-items: center; gap: 5px;
+    }
+    .hud-pill b { color: #6ee7b7; font-weight: 600; }
+    .hud-pill .rec { width: 5px; height: 5px; border-radius: 50%; background: #34d399; box-shadow: 0 0 8px #34d399; animation: recpulse 1.6s infinite; }
+    @keyframes recpulse { 50% { opacity: 0.35; } }
+
+    .fallback {
+      position: absolute; inset: 0; z-index: 5; display: grid; place-items: center; text-align: center; padding: 26px;
+      background: radial-gradient(70% 80% at 50% 40%, #10312b, #060812 78%);
+    }
+    .fallback.hidden { display: none; }
+    .fallback h2 { margin: 0 0 8px; font-size: 24px; letter-spacing: -0.02em; }
+    .fallback p { margin: 0; color: var(--muted); max-width: 420px; font-size: 13.5px; }
+
+    .controls {
+      display: flex; align-items: center; justify-content: space-between; gap: 14px; flex-wrap: wrap;
+      padding: 12px 16px; border-top: 1px solid var(--line);
+      background: rgba(10, 12, 24, 0.82); backdrop-filter: blur(16px);
+    }
+    .control-group { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+    .slider-label { display: flex; align-items: center; gap: 9px; font-size: 11.5px; color: var(--muted); font-weight: 600; }
+    .slider-label output { font-family: var(--mono); font-size: 11px; color: #a7f3d0; min-width: 44px; }
+    input[type="range"] {
+      -webkit-appearance: none; appearance: none; width: 124px; height: 4px; border-radius: 99px;
+      background: linear-gradient(90deg, #34d399, #8b5cf6); outline: none; cursor: pointer;
+    }
+    input[type="range"]::-webkit-slider-thumb {
+      -webkit-appearance: none; width: 15px; height: 15px; border-radius: 50%;
+      background: #f8fafc; border: 2px solid #34d399; box-shadow: 0 0 14px rgba(52, 211, 153, 0.85); cursor: grab;
+    }
+    input[type="range"]::-moz-range-thumb {
+      width: 13px; height: 13px; border-radius: 50%; background: #f8fafc; border: 2px solid #34d399; box-shadow: 0 0 14px rgba(52, 211, 153, 0.85);
+    }
+    select {
+      background: rgba(14, 16, 30, 0.9); border: 1px solid var(--line-strong); color: var(--text);
+      border-radius: 99px; padding: 7px 12px; font-size: 12px; outline: none; cursor: pointer;
+    }
+    .hint-line { font-size: 11px; color: var(--faint); }
+    .hint-line b { font-family: var(--mono); font-weight: 500; color: var(--muted); }
+
+    .below { display: grid; grid-template-columns: 1.25fr 1fr; gap: 14px; margin-top: 16px; }
+    .info-card { padding: 18px 19px; border-radius: 18px; }
+    .info-card h3 { margin: 0 0 10px; font-size: 12px; font-weight: 700; letter-spacing: 0.13em; text-transform: uppercase; color: #a7f3d0; }
+    .steps { display: grid; gap: 10px; }
+    .step { display: flex; gap: 10px; align-items: flex-start; font-size: 12.5px; color: var(--muted); line-height: 1.55; }
+    .step i {
+      flex: none; width: 21px; height: 21px; border-radius: 7px; display: grid; place-items: center;
+      font-family: var(--mono); font-size: 10px; font-style: normal; color: #080a16; font-weight: 700;
+      background: linear-gradient(135deg, #6ee7b7, #a78bfa);
+    }
+    .step b { color: var(--text); font-weight: 620; }
+    .step code { font-family: var(--mono); font-size: 11px; color: #a7f3d0; background: rgba(52, 211, 153, 0.08); padding: 1px 5px; border-radius: 5px; }
+    .fact-list { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+    .fact-item { padding: 9px 11px; border-radius: 11px; border: 1px solid var(--line); background: rgba(255, 255, 255, 0.03); }
+    .fact-item span { display: block; font-size: 9.5px; font-weight: 700; letter-spacing: 0.12em; text-transform: uppercase; color: var(--faint); margin-bottom: 2px; }
+    .fact-item b { font-family: var(--mono); font-size: 11px; font-weight: 500; color: #d1fae5; }
+    #histogram { display: block; width: 100%; height: 84px; margin-top: 12px; border-radius: 10px; background: rgba(4, 6, 13, 0.6); border: 1px solid var(--line); }
+    .hist-caption { margin-top: 7px; font-size: 10.5px; color: var(--faint); font-family: var(--mono); }
+  </style>
+</head>
+<body>
+  <div class="page-bg" aria-hidden="true"><div class="orb orb-a"></div><div class="orb orb-b"></div></div>
+
+  <nav class="top-nav">
+    <div class="nav-left">
+      <a class="back-link" href="./">← Gallery</a>
+      <div class="nav-crumb"><b>Wasm Lab</b><span>wasm-lab.html</span></div>
+    </div>
+    <div class="nav-right">
+      <span class="nav-tag">WebAssembly · C → wasm32 · zero imports</span>
+      <span class="tag cyan">worker thread</span>
+    </div>
+  </nav>
+
+  <main class="wrap">
+    <header class="page-head">
+      <div>
+        <div class="eyebrow"><i style="display:inline-block;width:5px;height:5px;border-radius:50%;background:#34d399;box-shadow:0 0 10px #34d399;margin-right:7px"></i>Freestanding C, compiled to WebAssembly</div>
+        <h1>Wasm Lab —<br><span>Mandelbrot in under a kilobyte</span></h1>
+        <p>A ~0.8 KB native kernel compiled from plain C with <code style="font-family:var(--mono)">clang --target=wasm32</code> + <code style="font-family:var(--mono)">wasm-ld</code>. The escape-count loop runs in WebAssembly on a worker thread; the main thread only blits finished bytes to a canvas.</p>
+      </div>
+      <div class="head-chips">
+        <span class="tag cyan">no imports</span>
+        <span class="tag violet">no libc</span>
+        <span class="tag pink">instantiateStreaming</span>
+      </div>
+    </header>
+
+    <section class="stage">
+      <div class="canvas-box">
+        <canvas id="view" width="960" height="540" aria-label="Mandelbrot set rendered by WebAssembly"></canvas>
+        <div class="hud-top">
+          <div class="hud-pills">
+            <span class="hud-pill"><span class="rec"></span><b id="pillStatus">loading wasm…</b></span>
+            <span class="hud-pill">frame <b id="pillFrame">–</b></span>
+            <span class="hud-pill">buffer <b id="pillRes">–</b></span>
+          </div>
+          <div class="hud-pills">
+            <span class="hud-pill extra">zoom <b id="pillZoom">–</b></span>
+            <span class="hud-pill extra">center <b id="pillCenter">–</b></span>
+          </div>
+        </div>
+        <div class="fallback hidden" id="fallback">
+          <div>
+            <h2>WebAssembly unavailable</h2>
+            <p id="fallbackMsg">This browser (or this page’s context) does not expose <code>WebAssembly</code>, so the kernel cannot run.</p>
+          </div>
+        </div>
+      </div>
+      <div class="controls">
+        <div class="control-group">
+          <label class="slider-label">max&nbsp;iter <input id="iterSlider" type="range" min="64" max="4096" step="16" value="320"> <output id="iterOut">320</output></label>
+        </div>
+        <div class="control-group">
+          <label class="slider-label">palette
+            <select id="paletteSel">
+              <option value="inferno" selected>Inferno</option>
+              <option value="viridis">Viridis</option>
+              <option value="ice">Ice</option>
+              <option value="mono">Mono</option>
+            </select>
+          </label>
+          <button class="btn ghost" id="presetOverview" type="button">Overview</button>
+          <button class="btn ghost" id="presetSeahorse" type="button">Seahorse valley</button>
+          <button class="btn ghost" id="presetElephant" type="button">Elephant valley</button>
+          <button class="btn ghost" id="presetSpiral" type="button">Spiral</button>
+        </div>
+        <div class="control-group">
+          <button class="btn ghost" id="zoomOut" type="button" title="Zoom out">−</button>
+          <button class="btn ghost" id="zoomIn" type="button" title="Zoom in">+</button>
+          <span class="hint-line">drag to pan · wheel to zoom · double-click to dive</span>
+        </div>
+      </div>
+    </section>
+    <section class="below">
+      <div class="info-card">
+        <h3>The pipeline</h3>
+        <div class="steps">
+          <div class="step"><i>1</i><span><b>wasm/mandel.c</b> — freestanding C: no libc, no <code>main</code>, no imports. A static BSS framebuffer holds one shade byte per pixel (up to 1024×1024); linear memory grows to fit.</span></div>
+          <div class="step"><i>2</i><span><b>wasm/build.sh</b> — <code>clang --target=wasm32 -O2 -ffreestanding -nostdlib</code> then <code>wasm-ld --no-entry --strip-all --export-memory</code>. The result is a hand-checked <b>827-byte</b> module.</span></div>
+          <div class="step"><i>3</i><span><b>assets/wasm-lab.worker.js</b> — fetches <code>assets/mandel.wasm</code> (the C server labels it <code>application/wasm</code>, so <code>instantiateStreaming</code> compiles while it downloads) and runs <code>setup()</code> + <code>render_row()</code> per scanline off the main thread.</span></div>
+          <div class="step"><i>4</i><span><b>back on the main thread</b> — the finished framebuffer is transferred as one ArrayBuffer, mapped through a palette LUT into an <code>ImageData</code> and blitted. Zero per-pixel JS math.</span></div>
+        </div>
+      </div>
+      <div class="info-card">
+        <h3>Live telemetry</h3>
+        <div class="fact-list">
+          <div class="fact-item"><span>module</span><b id="statModule">–</b></div>
+          <div class="fact-item"><span>compile + fetch</span><b id="statCompile">–</b></div>
+          <div class="fact-item"><span>last frame</span><b id="statFrame">–</b></div>
+          <div class="fact-item"><span>linear memory</span><b id="statMemory">–</b></div>
+          <div class="fact-item"><span>escape iterations</span><b id="statTotal">–</b></div>
+          <div class="fact-item"><span>escaped pixels</span><b id="statEscaped">–</b></div>
+          <div class="fact-item"><span>frame payload</span><b id="statPayload">–</b></div>
+          <div class="fact-item"><span>worker</span><b id="statWorker">–</b></div>
+        </div>
+        <canvas id="histogram" height="84" aria-label="Histogram of escape-iteration shades"></canvas>
+        <div class="hist-caption">shade histogram · 256 bins · √-scaled · interior pixels pile up at the right edge</div>
+      </div>
+    </section>
+
+    <p class="footline" style="margin-top:26px">Kernel source: <b>examples/static-gallery/wasm/mandel.c</b> · rebuild with <b>wasm/build.sh</b> · served from RAM cache on <b>:8085</b></p>
+  <script type="module">
+  const $ = (id) => document.getElementById(id);
+  const view = $('view');
+  const ctx = view.getContext('2d', { alpha: false });
+  const hist = $('histogram');
+  const hctx = hist.getContext('2d');
+
+  /* ---------- view state: complex-plane centre + vertical span ---------- */
+  const OVERVIEW_SPAN = 2.4;
+  const state = { cx: -0.5, cy: 0, span: OVERVIEW_SPAN, maxIter: 320 };
+  const scale = () => state.span / H;
+
+  let W = 0, H = 0;            // internal framebuffer size (capped at 1 MiB px)
+  let imgData = null;
+  let token = 0;               // stale-frame guard
+  let renderQueued = false;
+  let lastShades = null;       // latest framebuffer, kept for palette swaps
+  let worker = null;
+
+  /* ---------- palettes: 255 escape shades + one interior colour ---------- */
+  const PALETTES = {
+    inferno: { stops: [[0,0,4],[27,12,65],[74,12,107],[165,44,96],[237,105,37],[255,201,92],[252,255,164]], interior: [0,0,4] },
+    viridis: { stops: [[68,1,84],[65,68,135],[42,120,142],[34,168,132],[122,209,81],[253,231,37]], interior: [10,8,24] },
+    ice:     { stops: [[3,4,94],[2,73,202],[0,180,216],[144,224,239],[255,255,255]], interior: [2,3,44] },
+    mono:    { stops: [[0,0,0],[255,255,255]], interior: [0,0,0] },
+  };
+  let lut = new Uint8Array(768);      // shade -> rgb (index 255 = interior)
+  let lutCss = new Array(256);
+
+  function buildLut(name) {
+    const { stops, interior } = PALETTES[name];
+    const n = stops.length;
+    for (let s = 0; s < 255; s++) {
+      const t = (s / 254) * (n - 1);
+      const i0 = Math.min(n - 2, Math.floor(t));
+      const f = t - i0;
+      for (let k = 0; k < 3; k++) {
+        lut[s * 3 + k] = stops[i0][k] + (stops[i0 + 1][k] - stops[i0][k]) * f;
+      }
+    }
+    for (let k = 0; k < 3; k++) lut[255 * 3 + k] = interior[k];
+    for (let i = 0; i < 256; i++) lutCss[i] = `rgb(${lut[i*3]},${lut[i*3+1]},${lut[i*3+2]})`;
+    if (lastShades) { blit(lastShades); drawHistogram(lastShades); }
+  }
+
+  /* ---------- main-thread blit: palette LUT -> ImageData -> canvas ---------- */
+  function blit(shades) {
+    if (!imgData) return;
+    const data = imgData.data;
+    for (let i = 0, j = 0; i < shades.length; i++, j += 4) {
+      const s = shades[i] * 3;
+      data[j] = lut[s]; data[j + 1] = lut[s + 1]; data[j + 2] = lut[s + 2]; data[j + 3] = 255;
+    }
+    ctx.putImageData(imgData, 0, 0);
+  }
+
+  function drawHistogram(shades) {
+    const counts = new Uint32Array(256);
+    for (let i = 0; i < shades.length; i++) counts[shades[i]]++;
+    let max = 1;
+    for (let i = 0; i < 256; i++) if (counts[i] > max) max = counts[i];
+    const w = hist.width, h = hist.height, bw = w / 256;
+    hctx.clearRect(0, 0, w, h);
+    hctx.fillStyle = 'rgba(255,255,255,0.05)';
+    hctx.fillRect(0, h - 1, w, 1);
+    for (let i = 0; i < 256; i++) {
+      const c = counts[i];
+      if (!c) continue;
+      const bh = Math.max(1.5, Math.sqrt(c / max) * (h - 5));
+      hctx.fillStyle = lutCss[i];
+      hctx.fillRect(i * bw, h - bh, Math.max(1, bw - 0.4), bh);
+    }
+  }
+
+  /* ---------- sizing: keep the buffer under the kernel's 1 MiB framebuffer ---------- */
+  function resize() {
+    const rect = view.getBoundingClientRect();
+    if (rect.width < 8 || rect.height < 8) return;
+    let w = Math.max(64, Math.round(rect.width));
+    let h = Math.max(48, Math.round(rect.height));
+    const CAP = 1 << 20;
+    if (w * h > CAP) {
+      const k = Math.sqrt(CAP / (w * h));
+      w = Math.max(64, Math.floor(w * k));
+      h = Math.max(48, Math.floor(h * k));
+    }
+    if (w === W && h === H) return;
+    W = w; H = h;
+    view.width = W; view.height = H;
+    imgData = ctx.createImageData(W, H);
+    hist.width = hist.clientWidth || 300;
+    requestRender();
+  }
+
+  /* ---------- render pipeline: request -> worker (wasm) -> frame ---------- */
+  function requestRender() {
+    if (renderQueued || !worker) return;
+    renderQueued = true;
+    requestAnimationFrame(() => {
+      renderQueued = false;
+      if (!worker || W === 0) return;
+      worker.postMessage({
+        type: 'render', token: ++token,
+        width: W, height: H,
+        cx: state.cx, cy: state.cy, scale: scale(), maxIter: state.maxIter,
+      });
+      updateViewPills();
+    });
+  }
+
+  function fmtCoord(v) {
+    const a = Math.abs(v);
+    if (a === 0) return '0';
+    return a < 1e-3 ? v.toExponential(2) : v.toPrecision(5);
+  }
+
+  function updateViewPills() {
+    const z = OVERVIEW_SPAN / state.span;
+    $('pillZoom').textContent = z < 1000 ? `×${z.toFixed(1)}` : `×${z.toExponential(1)}`;
+    $('pillCenter').textContent = `${fmtCoord(state.cx)}, ${fmtCoord(state.cy)}i`;
+    $('pillRes').textContent = `${W}×${H}`;
+  }
+
+  /* ---------- worker wiring ---------- */
+  function showFallback(msg) {
+    $('fallbackMsg').textContent = msg;
+    $('fallback').classList.remove('hidden');
+    $('pillStatus').textContent = 'offline';
+    $('statWorker').textContent = 'failed';
+  }
+
+  function onWorkerMessage(e) {
+    const msg = e.data;
+    if (msg.type === 'ready') {
+      $('pillStatus').textContent = 'wasm ready';
+      $('statWorker').textContent = 'running';
+      $('statModule').textContent = msg.moduleBytes ? `${msg.moduleBytes} B` : 'streamed';
+      $('statCompile').textContent = `${msg.compileMs.toFixed(1)} ms`;
+      $('statMemory').textContent = `${(msg.memoryBytes / 1048576).toFixed(2)} MiB`;
+      resize();
+    } else if (msg.type === 'frame') {
+      if (msg.token !== token) return; // a newer render was requested meanwhile
+      const shades = new Uint8Array(msg.shades);
+      lastShades = shades;
+      blit(shades);
+      drawHistogram(shades);
+      const px = msg.width * msg.height;
+      $('pillFrame').textContent = `${msg.ms.toFixed(1)} ms`;
+      $('statFrame').textContent = `${msg.ms.toFixed(2)} ms · ${(px / 1024).toFixed(0)} KB out`;
+      $('statTotal').textContent = msg.total.toLocaleString('en-US');
+      $('statEscaped').textContent = `${msg.escaped.toLocaleString('en-US')} (${(100 * msg.escaped / px).toFixed(1)}%)`;
+      $('statPayload').textContent = `${(px / 1024).toFixed(0)} KB · transferred`;
+    } else if (msg.type === 'error') {
+      showFallback(`Worker error: ${msg.message}`);
+    }
+  }
+
+  function boot() {
+    buildLut($('paletteSel').value);
+    if (typeof WebAssembly !== 'object') {
+      showFallback('This browser does not expose WebAssembly, so the kernel cannot run.');
+      return;
+    }
+    try {
+      worker = new Worker(new URL('assets/wasm-lab.worker.js', import.meta.url));
+    } catch (err) {
+      showFallback(`Could not start the worker: ${err.message}`);
+      return;
+    }
+    worker.onmessage = onWorkerMessage;
+    worker.onerror = (e) => { e.preventDefault(); showFallback('The worker script failed to load or run.'); };
+    worker.postMessage({ type: 'init', url: new URL('assets/mandel.wasm', import.meta.url).href });
+  }
+
+  /* ---------- interaction: pan, wheel-zoom, pinch, double-click dive ---------- */
+  const pointers = new Map();
+  let pinchPrev = null;
+
+  function toBuffer(clientX, clientY) {
+    const rect = view.getBoundingClientRect();
+    return [
+      (clientX - rect.left) * (W / rect.width),
+      (clientY - rect.top) * (H / rect.height),
+    ];
+  }
+
+  function zoomAt(px, py, factor) {
+    const cr = state.cx + (px - W / 2) * scale();
+    const ci = state.cy + (py - H / 2) * scale();
+    state.span = Math.min(8, Math.max(1e-9, state.span * factor));
+    state.cx = cr - (px - W / 2) * scale();
+    state.cy = ci - (py - H / 2) * scale();
+    requestRender();
+  }
+
+  view.addEventListener('pointerdown', (e) => {
+    view.setPointerCapture(e.pointerId);
+    pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    view.classList.add('panning');
+    if (pointers.size === 2) {
+      const [a, b] = [...pointers.values()];
+      pinchPrev = { d: Math.hypot(a.x - b.x, a.y - b.y), mx: (a.x + b.x) / 2, my: (a.y + b.y) / 2 };
+    }
+  });
+
+  view.addEventListener('pointermove', (e) => {
+    if (!pointers.has(e.pointerId)) return;
+    const prev = pointers.get(e.pointerId);
+    pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+
+    if (pointers.size === 1) {
+      const [sx, sy] = [W / view.getBoundingClientRect().width, H / view.getBoundingClientRect().height];
+      state.cx -= (e.clientX - prev.x) * sx * scale();
+      state.cy -= (e.clientY - prev.y) * sy * scale();
+      requestRender();
+    } else if (pointers.size === 2 && pinchPrev) {
+      const [a, b] = [...pointers.values()];
+      const d = Math.hypot(a.x - b.x, a.y - b.y) || 1;
+      const mx = (a.x + b.x) / 2, my = (a.y + b.y) / 2;
+      const [px, py] = toBuffer(mx, my);
+      zoomAt(px, py, pinchPrev.d / d);
+      // pan by the midpoint drift, then remember this move
+      const rect = view.getBoundingClientRect();
+      state.cx -= (mx - pinchPrev.mx) * (W / rect.width) * scale();
+      state.cy -= (my - pinchPrev.my) * (H / rect.height) * scale();
+      pinchPrev = { d, mx, my };
+      requestRender();
+    }
+  });
+
+  const endPointer = (e) => {
+    pointers.delete(e.pointerId);
+    if (pointers.size < 2) pinchPrev = null;
+    if (pointers.size === 0) view.classList.remove('panning');
+  };
+  view.addEventListener('pointerup', endPointer);
+  view.addEventListener('pointercancel', endPointer);
+
+  view.addEventListener('wheel', (e) => {
+    e.preventDefault();
+    const [px, py] = toBuffer(e.clientX, e.clientY);
+    zoomAt(px, py, e.deltaY > 0 ? 1.18 : 1 / 1.18);
+  }, { passive: false });
+
+  view.addEventListener('dblclick', (e) => {
+    const [px, py] = toBuffer(e.clientX, e.clientY);
+    zoomAt(px, py, 1 / 2.5);
+  });
+
+  /* ---------- controls ---------- */
+  const PRESETS = {
+    presetOverview: () => { state.cx = -0.5; state.cy = 0; state.span = OVERVIEW_SPAN; },
+    presetSeahorse: () => { state.cx = -0.745; state.cy = 0.113; state.span = OVERVIEW_SPAN / 48; },
+    presetElephant: () => { state.cx = 0.282; state.cy = 0.01; state.span = OVERVIEW_SPAN / 60; },
+    presetSpiral:   () => { state.cx = -0.16; state.cy = 1.03; state.span = OVERVIEW_SPAN / 300; },
+  };
+  for (const [id, apply] of Object.entries(PRESETS)) {
+    $(id).addEventListener('click', () => { apply(); requestRender(); });
+  }
+  $('zoomIn').addEventListener('click', () => zoomAt(W / 2, H / 2, 1 / 1.6));
+  $('zoomOut').addEventListener('click', () => zoomAt(W / 2, H / 2, 1.6));
+  $('iterSlider').addEventListener('input', (e) => {
+    state.maxIter = +e.target.value;
+    $('iterOut').textContent = e.target.value;
+    requestRender();
+  });
+  $('paletteSel').addEventListener('change', (e) => buildLut(e.target.value));
+
+  new ResizeObserver(resize).observe(view);
+  window.addEventListener('resize', resize);
+  boot();
+  </script>
+  </main>
+</body>
+</html>
+</body>
+</html>

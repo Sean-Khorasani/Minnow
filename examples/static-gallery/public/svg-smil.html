@@ -1,0 +1,504 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#07080f">
+  <title>SMIL Orrery · SVG motion showcase</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%230b0d18'/%3E%3Ccircle cx='32' cy='32' r='9' fill='%23fbbf24'/%3E%3Cellipse cx='32' cy='32' rx='26' ry='11' fill='none' stroke='%238b5cf6' stroke-width='2.5'/%3E%3Ccircle cx='52' cy='26' r='4' fill='%2322d3ee'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="assets/gallery.css">
+  <style>
+    .wrap { width: min(1180px, 100%); margin: 0 auto; padding: 28px 20px 22px; position: relative; z-index: 1; }
+    .page-head { display: flex; align-items: flex-end; justify-content: space-between; gap: 22px; margin-bottom: 18px; flex-wrap: wrap; }
+    .eyebrow { font-size: 10.5px; font-weight: 700; letter-spacing: 0.18em; text-transform: uppercase; color: #c4b5fd; margin-bottom: 9px; }
+    .page-head h1 { margin: 0 0 8px; font-size: clamp(30px, 4.6vw, 50px); font-weight: 820; letter-spacing: -0.04em; line-height: 1.04; }
+    .page-head h1 span { background: linear-gradient(110deg, #c4b5fd, #f0abfc 45%, #67e8f9); -webkit-background-clip: text; background-clip: text; color: transparent; }
+    .page-head p { margin: 0; color: var(--muted); font-size: 14px; max-width: 590px; }
+    .head-chips { display: flex; gap: 7px; flex-wrap: wrap; }
+
+    .stage { overflow: hidden; border-radius: 24px; border: 1px solid var(--line-strong); background: #04050c; box-shadow: 0 44px 110px -44px rgba(0, 0, 0, 1), 0 0 90px -52px rgba(139, 92, 246, 0.7); position: relative; }
+    .scene { position: relative; display: block; width: 100%; height: auto; max-height: 74vh; aspect-ratio: 960 / 640; background: #05060f; cursor: pointer; }
+    .scene text { user-select: none; -webkit-user-select: none; pointer-events: none; }
+    .scene-overlay {
+      position: absolute; top: 14px; left: 14px; right: 14px; z-index: 2; display: flex; justify-content: space-between; gap: 8px; pointer-events: none; flex-wrap: wrap;
+    }
+    .ov-pills { display: flex; gap: 6px; flex-wrap: wrap; }
+    .ov-pill {
+      display: inline-flex; align-items: center; gap: 6px; font-family: var(--mono); font-size: 10px; color: #dbe2f4;
+      padding: 5px 9px; border-radius: 99px; background: rgba(6, 8, 18, 0.66); border: 1px solid rgba(255, 255, 255, 0.12);
+      backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px); white-space: nowrap;
+    }
+    .ov-pill i { width: 5px; height: 5px; border-radius: 50%; background: #22d3ee; box-shadow: 0 0 8px #22d3ee; }
+    .ov-pill.paused i { background: #fbbf24; box-shadow: 0 0 8px #fbbf24; }
+
+    .ctrls {
+      display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+      padding: 12px 16px; border-top: 1px solid var(--line); background: rgba(10, 12, 24, 0.84); backdrop-filter: blur(16px);
+    }
+    .ctrl-btns { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .ctrl-btns .btn.active { border-color: rgba(34, 211, 238, 0.55); background: rgba(34, 211, 238, 0.13); color: #cffafe; }
+    .ctrl-note { font-size: 11px; color: var(--faint); }
+    .ctrl-note b { font-family: var(--mono); font-weight: 500; color: var(--muted); }
+
+    .below { display: grid; grid-template-columns: 1.35fr 1fr; gap: 14px; margin-top: 14px; }
+    .info-card { padding: 18px 19px 19px; border-radius: 18px; }
+    .info-card h3 { margin: 0 0 11px; font-size: 12px; font-weight: 700; letter-spacing: 0.13em; text-transform: uppercase; color: #c4b5fd; }
+    .legend { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+    .planet-leg { display: flex; align-items: center; gap: 9px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 11px; background: rgba(255, 255, 255, 0.025); }
+    .planet-dot { width: 14px; height: 14px; border-radius: 50%; flex: none; box-shadow: 0 0 12px currentColor; }
+    .planet-leg b { display: block; font-size: 12px; font-weight: 680; letter-spacing: 0.01em; }
+    .planet-leg span { display: block; font-family: var(--mono); font-size: 9.5px; color: var(--faint); }
+    .planet-leg em { margin-left: auto; font-family: var(--mono); font-size: 9.5px; font-style: normal; color: #a5b4fc; white-space: nowrap; }
+    .smil-list { display: grid; gap: 10px; }
+    .smil-item { display: flex; gap: 10px; align-items: flex-start; font-size: 12.5px; color: var(--muted); line-height: 1.55; }
+    .smil-item i {
+      flex: none; width: 22px; height: 22px; border-radius: 7px; display: grid; place-items: center; font-style: normal;
+      font-family: var(--mono); font-size: 10px; font-weight: 700; color: #080a16; background: linear-gradient(135deg, #c4b5fd, #67e8f9);
+    }
+    .smil-item b { color: var(--text); font-weight: 620; }
+    .smil-item code { font-family: var(--mono); font-size: 10.5px; color: #c4b5fd; }
+
+    @media (max-width: 860px) { .below { grid-template-columns: 1fr; } }
+    @media (max-width: 600px) {
+      .wrap { padding: 20px 11px 16px; }
+      .scene { aspect-ratio: 4 / 3; }
+      .legend { grid-template-columns: 1fr; }
+      .ctrl-note { display: none; }
+      .ov-pill.extra { display: none; }
+    }
+  </style>
+</head>
+<body>
+  <div class="page-bg" aria-hidden="true"><div class="orb orb-a"></div><div class="orb orb-b"></div></div>
+
+  <nav class="top-nav">
+    <div class="nav-left">
+      <a class="back-link" href="./">← Gallery</a>
+      <div class="nav-crumb"><b>SMIL Orrery</b><span>svg-smil.html</span></div>
+    </div>
+    <div class="nav-right">
+      <span class="nav-tag">SVG · SMIL · 0 animation libraries</span>
+    </div>
+  </nav>
+
+  <main class="wrap">
+    <header class="page-head">
+      <div>
+        <div class="eyebrow">Declarative motion · animateMotion · animateTransform · animate</div>
+        <h1>The <span>SMIL Orrery</span></h1>
+        <p>Five planets, three moons and a comet orbiting a pulsing star — every movement is declared right in the SVG markup with native SMIL timing. No CSS animation, no JavaScript drives the motion; the buttons only call the browser’s built-in <code>pauseAnimations()</code> API.</p>
+      </div>
+      <div class="head-chips">
+        <span class="tag violet">animateMotion</span>
+        <span class="tag cyan">animateTransform</span>
+        <span class="tag pink">animate</span>
+      </div>
+    </header>
+
+    <section class="stage">
+      <div class="scene-overlay">
+        <div class="ov-pills">
+          <span class="ov-pill" id="runPill"><i></i><b id="runText">SMIL timeline running</b></span>
+          <span class="ov-pill extra">960 × 640 vector · infinite loop</span>
+        </div>
+        <div class="ov-pills">
+          <span class="ov-pill extra">click the scene to pause</span>
+        </div>
+      </div>
+
+      <svg class="scene" id="orrery" viewBox="0 0 960 640" xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" role="img" aria-label="Animated SVG orrery of five planets orbiting a glowing sun">
+        <defs>
+          <radialGradient id="space" cx="50%" cy="46%" r="72%">
+            <stop offset="0%" stop-color="#101132"/>
+            <stop offset="45%" stop-color="#080a1d"/>
+            <stop offset="100%" stop-color="#03040a"/>
+          </radialGradient>
+          <radialGradient id="nebulaViolet" cx="50%" cy="50%" r="50%">
+            <stop offset="0%" stop-color="#7c3aed" stop-opacity="0.34"/>
+            <stop offset="55%" stop-color="#4c1d95" stop-opacity="0.12"/>
+            <stop offset="100%" stop-color="#4c1d95" stop-opacity="0"/>
+          </radialGradient>
+          <radialGradient id="nebulaCyan" cx="50%" cy="50%" r="50%">
+            <stop offset="0%" stop-color="#0891b2" stop-opacity="0.28"/>
+            <stop offset="55%" stop-color="#155e75" stop-opacity="0.1"/>
+            <stop offset="100%" stop-color="#155e75" stop-opacity="0"/>
+          </radialGradient>
+          <radialGradient id="nebulaPink" cx="50%" cy="50%" r="50%">
+            <stop offset="0%" stop-color="#be185d" stop-opacity="0.2"/>
+            <stop offset="60%" stop-color="#831843" stop-opacity="0.07"/>
+            <stop offset="100%" stop-color="#831843" stop-opacity="0"/>
+          </radialGradient>
+          <radialGradient id="sunHalo" cx="50%" cy="50%" r="50%">
+            <stop offset="0%" stop-color="#fde68a" stop-opacity="0.85"/>
+            <stop offset="28%" stop-color="#fb923c" stop-opacity="0.42"/>
+            <stop offset="62%" stop-color="#db2777" stop-opacity="0.14"/>
+            <stop offset="100%" stop-color="#db2777" stop-opacity="0"/>
+          </radialGradient>
+          <radialGradient id="sunCore" cx="42%" cy="36%" r="72%">
+            <stop offset="0%" stop-color="#fffbea"/>
+            <stop offset="34%" stop-color="#fef08a"/>
+            <stop offset="68%" stop-color="#fb923c"/>
+            <stop offset="100%" stop-color="#e11d48"/>
+          </radialGradient>
+          <radialGradient id="pCinder" cx="34%" cy="30%" r="76%">
+            <stop offset="0%" stop-color="#fff7ed"/>
+            <stop offset="34%" stop-color="#fdba74"/>
+            <stop offset="70%" stop-color="#f97316"/>
+            <stop offset="100%" stop-color="#7c2d12"/>
+          </radialGradient>
+          <radialGradient id="pAura" cx="34%" cy="30%" r="76%">
+            <stop offset="0%" stop-color="#fae8ff"/>
+            <stop offset="35%" stop-color="#e879f9"/>
+            <stop offset="72%" stop-color="#9333ea"/>
+            <stop offset="100%" stop-color="#3b0764"/>
+          </radialGradient>
+          <radialGradient id="pTerra" cx="34%" cy="30%" r="78%">
+            <stop offset="0%" stop-color="#e0f2fe"/>
+            <stop offset="26%" stop-color="#38bdf8"/>
+            <stop offset="56%" stop-color="#2563eb"/>
+            <stop offset="78%" stop-color="#16a34a"/>
+            <stop offset="100%" stop-color="#0c4a6e"/>
+          </radialGradient>
+          <radialGradient id="pSaturnia" cx="34%" cy="28%" r="78%">
+            <stop offset="0%" stop-color="#fffbeb"/>
+            <stop offset="34%" stop-color="#fcd34d"/>
+            <stop offset="68%" stop-color="#f59e0b"/>
+            <stop offset="100%" stop-color="#9a3412"/>
+          </radialGradient>
+          <radialGradient id="pGlacia" cx="34%" cy="30%" r="78%">
+            <stop offset="0%" stop-color="#ffffff"/>
+            <stop offset="34%" stop-color="#a5f3fc"/>
+            <stop offset="70%" stop-color="#0891b2"/>
+            <stop offset="100%" stop-color="#164e63"/>
+          </radialGradient>
+          <radialGradient id="cometGrad" cx="50%" cy="50%" r="50%">
+            <stop offset="0%" stop-color="#ffffff"/>
+            <stop offset="40%" stop-color="#a5f3fc"/>
+            <stop offset="100%" stop-color="#22d3ee" stop-opacity="0"/>
+          </radialGradient>
+          <linearGradient id="cometTail" x1="100%" y1="0%" x2="0%" y2="100%">
+            <stop offset="0%" stop-color="#a5f3fc" stop-opacity="0.85"/>
+            <stop offset="100%" stop-color="#818cf8" stop-opacity="0"/>
+          </linearGradient>
+          <linearGradient id="ringGrad" x1="0" y1="0" x2="1" y2="0">
+            <stop offset="0%" stop-color="#fef3c7" stop-opacity="0.25"/>
+            <stop offset="45%" stop-color="#fde68a" stop-opacity="0.95"/>
+            <stop offset="100%" stop-color="#fb923c" stop-opacity="0.35"/>
+          </linearGradient>
+          <filter id="softGlow" x="-60%" y="-60%" width="220%" height="220%">
+            <feGaussianBlur stdDeviation="5" result="blur"/>
+            <feMerge>
+              <feMergeNode in="blur"/>
+              <feMergeNode in="SourceGraphic"/>
+            </feMerge>
+          </filter>
+          <filter id="tinyGlow" x="-120%" y="-120%" width="340%" height="340%">
+            <feGaussianBlur stdDeviation="2.4" result="blur"/>
+            <feMerge>
+              <feMergeNode in="blur"/>
+              <feMergeNode in="SourceGraphic"/>
+            </feMerge>
+          </filter>
+          <!-- orbital and local motion paths -->
+          <path id="orbitCinder" d="M 384,310 A 96,48 0 1,1 576,310 A 96,48 0 1,1 384,310"/>
+          <path id="orbitAura" d="M 328,310 A 152,78 0 1,1 632,310 A 152,78 0 1,1 328,310"/>
+          <path id="orbitTerra" d="M 262,310 A 218,116 0 1,1 698,310 A 218,116 0 1,1 262,310"/>
+          <path id="orbitSaturnia" d="M 184,310 A 296,160 0 1,1 776,310 A 296,160 0 1,1 184,310"/>
+          <path id="orbitGlacia" d="M 88,310 A 392,214 0 1,1 872,310 A 392,214 0 1,1 88,310"/>
+          <path id="moonAura" d="M -18,0 A 18,7 0 1,1 18,0 A 18,7 0 1,1 -18,0"/>
+          <path id="moonTerra" d="M -26,0 A 26,10 0 1,1 26,0 A 26,10 0 1,1 -26,0"/>
+          <path id="moonGlacia" d="M -20,0 A 20,8 0 1,1 20,0 A 20,8 0 1,1 -20,0"/>
+        </defs>
+
+        <!-- deep space -->
+        <rect width="960" height="640" fill="url(#space)"/>
+        <ellipse cx="180" cy="130" rx="270" ry="190" fill="url(#nebulaViolet)"/>
+        <ellipse cx="800" cy="480" rx="290" ry="210" fill="url(#nebulaCyan)"/>
+        <ellipse cx="700" cy="120" rx="220" ry="150" fill="url(#nebulaPink)"/>
+        <ellipse cx="150" cy="540" rx="240" ry="150" fill="url(#nebulaViolet)" opacity="0.7"/>
+
+        <!-- starfield -->
+        <g fill="#e0e7ff">
+          <circle cx="46" cy="70" r="1.1" opacity="0.8"/>
+          <circle cx="118" cy="212" r="1.4" opacity="0.65"/>
+          <circle cx="204" cy="46" r="1" opacity="0.9"/>
+          <circle cx="278" cy="128" r="1.2" opacity="0.55"/>
+          <circle cx="352" cy="34" r="0.9" opacity="0.8"/>
+          <circle cx="430" cy="86" r="1.3" opacity="0.5"/>
+          <circle cx="548" cy="42" r="1.1" opacity="0.85"/>
+          <circle cx="622" cy="118" r="1.5" opacity="0.6"/>
+          <circle cx="704" cy="54" r="1" opacity="0.75"/>
+          <circle cx="790" cy="160" r="1.2" opacity="0.65"/>
+          <circle cx="868" cy="74" r="1.4" opacity="0.8"/>
+          <circle cx="918" cy="198" r="0.9" opacity="0.55"/>
+          <circle cx="64" cy="330" r="1.2" opacity="0.5"/>
+          <circle cx="30" cy="458" r="1" opacity="0.75"/>
+          <circle cx="120" cy="590" r="1.3" opacity="0.6"/>
+          <circle cx="232" cy="602" r="1" opacity="0.8"/>
+          <circle cx="390" cy="580" r="1.2" opacity="0.5"/>
+          <circle cx="512" cy="614" r="1.4" opacity="0.7"/>
+          <circle cx="642" cy="586" r="1" opacity="0.8"/>
+          <circle cx="762" cy="604" r="1.3" opacity="0.6"/>
+          <circle cx="886" cy="566" r="1.1" opacity="0.75"/>
+          <circle cx="932" cy="420" r="1.2" opacity="0.5"/>
+          <circle cx="900" cy="312" r="1" opacity="0.7"/>
+          <circle cx="164" cy="430" r="0.9" opacity="0.6"/>
+        </g>
+        <!-- twinkling stars (animate opacity) -->
+        <g fill="#ffffff">
+          <circle cx="86" cy="132" r="1.7">
+            <animate attributeName="opacity" values="0.2;1;0.25;0.8;0.2" dur="4.2s" repeatCount="indefinite"/>
+          </circle>
+          <circle cx="742" cy="288" r="1.8">
+            <animate attributeName="opacity" values="0.15;0.95;0.3;0.7;0.15" dur="5.6s" repeatCount="indefinite"/>
+          </circle>
+          <circle cx="318" cy="548" r="1.6">
+            <animate attributeName="opacity" values="0.25;0.9;0.2;1;0.25" dur="3.8s" repeatCount="indefinite"/>
+          </circle>
+          <circle cx="836" cy="430" r="1.7">
+            <animate attributeName="opacity" values="0.2;0.75;0.15;0.95;0.2" dur="6.4s" repeatCount="indefinite"/>
+          </circle>
+          <circle cx="196" cy="86" r="1.5">
+            <animate attributeName="opacity" values="0.1;0.9;0.2;0.7;0.1" dur="4.9s" repeatCount="indefinite"/>
+          </circle>
+          <circle cx="606" cy="552" r="1.5">
+            <animate attributeName="opacity" values="0.3;0.85;0.15;0.6;0.3" dur="5.1s" repeatCount="indefinite"/>
+          </circle>
+          <circle cx="452" cy="138" r="1.4">
+            <animate attributeName="opacity" values="0.2;1;0.3;0.65;0.2" dur="3.4s" repeatCount="indefinite"/>
+          </circle>
+        </g>
+
+        <!-- orbit tracks -->
+        <g fill="none" stroke-linecap="round">
+          <ellipse cx="480" cy="310" rx="96" ry="48" stroke="#fdba74" stroke-opacity="0.2" stroke-width="1"/>
+          <ellipse cx="480" cy="310" rx="152" ry="78" stroke="#e879f9" stroke-opacity="0.22" stroke-width="1"/>
+          <ellipse cx="480" cy="310" rx="218" ry="116" stroke="#7dd3fc" stroke-opacity="0.26" stroke-width="1.1"/>
+          <ellipse cx="480" cy="310" rx="296" ry="160" stroke="#fcd34d" stroke-opacity="0.24" stroke-width="1.1" stroke-dasharray="2 7"/>
+          <ellipse cx="480" cy="310" rx="392" ry="214" stroke="#a5f3fc" stroke-opacity="0.24" stroke-width="1.1"/>
+        </g>
+
+        <!-- coordinate ticks like an antique instrument -->
+        <g stroke="#8b5cf6" stroke-opacity="0.24" stroke-width="1">
+          <line x1="480" y1="52" x2="480" y2="66"/>
+          <line x1="480" y1="554" x2="480" y2="568"/>
+          <line x1="52" y1="310" x2="68" y2="310"/>
+          <line x1="892" y1="310" x2="908" y2="310"/>
+        </g>
+
+        <!-- ============ SUN ============ -->
+        <g transform="translate(480 310)">
+          <circle r="128" fill="url(#sunHalo)">
+            <animate attributeName="r" values="118;136;118" dur="5.2s" repeatCount="indefinite" calcMode="spline" keySplines="0.4 0 0.6 1;0.4 0 0.6 1"/>
+            <animate attributeName="opacity" values="0.7;1;0.7" dur="5.2s" repeatCount="indefinite"/>
+          </circle>
+          <!-- rotating flare ticks, two layers opposite directions -->
+          <g fill="none" stroke="#fde68a" stroke-linecap="round">
+            <circle r="54" stroke-width="7" stroke-dasharray="1.5 16" opacity="0.75" filter="url(#softGlow)">
+              <animateTransform attributeName="transform" type="rotate" from="0" to="360" dur="16s" repeatCount="indefinite"/>
+            </circle>
+            <circle r="68" stroke-width="5" stroke-dasharray="1 22" opacity="0.5" stroke="#fb923c">
+              <animateTransform attributeName="transform" type="rotate" from="360" to="0" dur="26s" repeatCount="indefinite"/>
+            </circle>
+            <circle r="42" stroke-width="2.5" stroke-dasharray="60 140" opacity="0.9" stroke="#fff7ed">
+              <animateTransform attributeName="transform" type="rotate" from="0" to="360" dur="9s" repeatCount="indefinite"/>
+            </circle>
+          </g>
+          <!-- breathing solar core -->
+          <circle r="33" fill="url(#sunCore)" filter="url(#softGlow)">
+            <animate attributeName="r" values="31.5;35;31.5" dur="3.4s" repeatCount="indefinite" calcMode="spline" keySplines="0.4 0 0.6 1;0.4 0 0.6 1"/>
+          </circle>
+          <ellipse cx="-9" cy="-10" rx="9" ry="6" fill="#ffffff" opacity="0.55" transform="rotate(-24 -9 -10)">
+            <animate attributeName="opacity" values="0.4;0.72;0.4" dur="3.4s" repeatCount="indefinite"/>
+          </ellipse>
+        </g>
+
+        <!-- ============ COMET ============ -->
+        <g>
+          <animateMotion dur="10s" repeatCount="indefinite" path="M -70,560 Q 440,350 1030,58"/>
+          <g>
+            <animate attributeName="opacity" values="0;1;1;0" keyTimes="0;0.1;0.82;1" dur="10s" repeatCount="indefinite"/>
+            <line x1="0" y1="0" x2="-62" y2="25" stroke="url(#cometTail)" stroke-width="4" stroke-linecap="round"/>
+            <line x1="0" y1="0" x2="-34" y2="14" stroke="#e0f2fe" stroke-width="1.4" stroke-linecap="round" opacity="0.8"/>
+            <circle r="11" fill="url(#cometGrad)"/>
+            <circle r="3" fill="#ffffff"/>
+          </g>
+        </g>
+
+        <!-- ============ PLANET 1 · CINDER ============ -->
+        <g>
+          <animateMotion dur="6.5s" repeatCount="indefinite">
+            <mpath xlink:href="#orbitCinder"/>
+          </animateMotion>
+          <circle r="7.5" fill="url(#pCinder)" filter="url(#tinyGlow)"/>
+          <circle cx="-2.3" cy="-2.3" r="2" fill="#fff7ed" opacity="0.65"/>
+        </g>
+
+        <!-- ============ PLANET 2 · AURA (+ moon) ============ -->
+        <g>
+          <animateMotion dur="11s" repeatCount="indefinite">
+            <mpath xlink:href="#orbitAura"/>
+          </animateMotion>
+          <circle r="10.5" fill="url(#pAura)" filter="url(#tinyGlow)"/>
+          <ellipse cx="-3.4" cy="-3" rx="4.2" ry="2.2" fill="#fdf4ff" opacity="0.5" transform="rotate(-24 -3.4 -3)"/>
+          <ellipse cx="0" cy="0" rx="18" ry="7" fill="none" stroke="#e879f9" stroke-opacity="0.28" stroke-width="0.8"/>
+          <g>
+            <animateMotion dur="2.8s" repeatCount="indefinite" rotate="auto">
+              <mpath xlink:href="#moonAura"/>
+            </animateMotion>
+            <circle r="2.5" fill="#fbcfe8"/>
+            <circle r="0.9" cx="-0.8" cy="-0.8" fill="#ffffff" opacity="0.8"/>
+          </g>
+          <text x="0" y="25" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, monospace" font-size="8.5" letter-spacing="1.6" fill="#f0abfc" opacity="0.85">AURA</text>
+        </g>
+
+        <!-- ============ PLANET 3 · TERRA (+ moon) ============ -->
+        <g>
+          <animateMotion dur="18s" repeatCount="indefinite">
+            <mpath xlink:href="#orbitTerra"/>
+          </animateMotion>
+          <circle r="14" fill="url(#pTerra)" filter="url(#tinyGlow)"/>
+          <!-- "continents" swirl very slowly on the surface -->
+          <g opacity="0.55">
+            <ellipse cx="4" cy="-3" rx="5.5" ry="2.4" fill="#4ade80" transform="rotate(22 4 -3)">
+              <animate attributeName="rx" values="5.5;3.2;5.5" dur="8s" repeatCount="indefinite"/>
+            </ellipse>
+            <ellipse cx="-4" cy="5" rx="4" ry="1.9" fill="#86efac" transform="rotate(-18 -4 5)" opacity="0.8"/>
+          </g>
+          <ellipse cx="-4.4" cy="-4.4" rx="5.2" ry="2.8" fill="#f0f9ff" opacity="0.45" transform="rotate(-28 -4.4 -4.4)"/>
+          <ellipse cx="3" cy="2" rx="23" ry="8.5" fill="none" stroke="#93c5fd" stroke-opacity="0.3" stroke-width="0.8"/>
+          <g>
+            <animateMotion dur="3.4s" repeatCount="indefinite" rotate="auto">
+              <mpath xlink:href="#moonTerra"/>
+            </animateMotion>
+            <circle r="3.6" fill="#e2e8f0"/>
+            <circle cx="-1" cy="-1" r="1.2" fill="#ffffff"/>
+            <circle cx="1.2" cy="0.8" r="0.9" fill="#94a3b8"/>
+          </g>
+          <text x="0" y="30" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, monospace" font-size="8.5" letter-spacing="1.6" fill="#7dd3fc" opacity="0.9">TERRA</text>
+        </g>
+
+        <!-- ============ PLANET 4 · SATURNIA (ringed) ============ -->
+        <g>
+          <animateMotion dur="28s" repeatCount="indefinite">
+            <mpath xlink:href="#orbitSaturnia"/>
+          </animateMotion>
+          <!-- back half of ring -->
+          <ellipse cx="0" cy="0" rx="33" ry="8.5" fill="none" stroke="url(#ringGrad)" stroke-width="3.4" transform="rotate(-20)" opacity="0.55" stroke-dasharray="70 34"/>
+          <circle r="17" fill="url(#pSaturnia)" filter="url(#tinyGlow)"/>
+          <!-- banding stripes -->
+          <path d="M -14,-5 Q 0,-9 14,-5" fill="none" stroke="#fffbeb" stroke-opacity="0.4" stroke-width="2" stroke-linecap="round"/>
+          <path d="M -15,2 Q 0,-1 15,2" fill="none" stroke="#b45309" stroke-opacity="0.38" stroke-width="2" stroke-linecap="round"/>
+          <path d="M -13,8 Q 0,5 13,8" fill="none" stroke="#fef3c7" stroke-opacity="0.3" stroke-width="1.6" stroke-linecap="round"/>
+          <circle cx="-5.5" cy="-5.5" r="5.5" fill="#fffbeb" opacity="0.35"/>
+          <!-- front half of ring (drawn over planet) -->
+          <path d="M -31,-11 A 33,8.5 0 0 0 31,11" fill="none" stroke="url(#ringGrad)" stroke-width="3.6" transform="rotate(-20)" stroke-linecap="round"/>
+          <text x="0" y="34" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, monospace" font-size="9" letter-spacing="1.8" fill="#fde68a" opacity="0.9">SATURNIA</text>
+        </g>
+
+        <!-- ============ PLANET 5 · GLACIA (+ moon) ============ -->
+        <g>
+          <animateMotion dur="44s" repeatCount="indefinite">
+            <mpath xlink:href="#orbitGlacia"/>
+          </animateMotion>
+          <circle r="11" fill="url(#pGlacia)" filter="url(#tinyGlow)"/>
+          <ellipse cx="-3.5" cy="-3.5" rx="4" ry="2.1" fill="#ffffff" opacity="0.55" transform="rotate(-26 -3.5 -3.5)"/>
+          <ellipse cx="0" cy="0" rx="20" ry="8" fill="none" stroke="#a5f3fc" stroke-opacity="0.28" stroke-width="0.8"/>
+          <g>
+            <animateMotion dur="5s" repeatCount="indefinite" rotate="auto">
+              <mpath xlink:href="#moonGlacia"/>
+            </animateMotion>
+            <circle r="2.8" fill="#cffafe"/>
+            <circle cx="-0.9" cy="-0.9" r="0.9" fill="#ffffff"/>
+          </g>
+          <text x="0" y="27" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, monospace" font-size="8.5" letter-spacing="1.6" fill="#a5f3fc" opacity="0.85">GLACIA</text>
+        </g>
+
+        <!-- corner plate -->
+        <g font-family="'JetBrains Mono', ui-monospace, monospace" fill="#8b8fb8">
+          <text x="28" y="612" font-size="9.5" letter-spacing="2.2">ORRERY · SYSTEM SOL-96 · DECLARATIVE PLATE I</text>
+          <text x="932" y="612" font-size="9.5" letter-spacing="2.2" text-anchor="end">SVG 1.1 · SMIL · NO SCRIPT ANIMATION</text>
+        </g>
+      </svg>
+
+      <div class="ctrls">
+        <div class="ctrl-btns">
+          <button class="btn active" id="playBtn" type="button">▶ Play</button>
+          <button class="btn" id="pauseBtn" type="button">❚❚ Pause</button>
+          <button class="btn ghost" id="restartBtn" type="button">↺ Restart orbits</button>
+        </div>
+        <span class="ctrl-note">SVG timeline clock: <b id="clockText">running</b> · orbits 6.5s → 44s · comet 10s</span>
+      </div>
+    </section>
+
+    <section class="below">
+      <article class="info-card glass">
+        <h3>Bodies &amp; orbital periods</h3>
+        <div class="legend">
+          <div class="planet-leg"><i class="planet-dot" style="background:radial-gradient(circle at 35% 30%,#fff7ed,#f97316 55%,#7c2d12);color:#fb923c"></i><div><b>Cinder</b><span>innermost · rocky</span></div><em>6.5 s</em></div>
+          <div class="planet-leg"><i class="planet-dot" style="background:radial-gradient(circle at 35% 30%,#fae8ff,#c084fc 55%,#3b0764);color:#c084fc"></i><div><b>Aura</b><span>1 moon · violet bands</span></div><em>11 s</em></div>
+          <div class="planet-leg"><i class="planet-dot" style="background:radial-gradient(circle at 35% 30%,#bae6fd,#2563eb 55%,#15803d);color:#38bdf8"></i><div><b>Terra</b><span>1 moon · oceans</span></div><em>18 s</em></div>
+          <div class="planet-leg"><i class="planet-dot" style="background:radial-gradient(circle at 35% 30%,#fffbeb,#f59e0b 55%,#9a3412);color:#fbbf24"></i><div><b>Saturnia</b><span>ringed giant</span></div><em>28 s</em></div>
+          <div class="planet-leg"><i class="planet-dot" style="background:radial-gradient(circle at 35% 30%,#ffffff,#67e8f9 55%,#164e63);color:#67e8f9"></i><div><b>Glacia</b><span>outer ice world + moon</span></div><em>44 s</em></div>
+          <div class="planet-leg"><i class="planet-dot" style="background:radial-gradient(circle at 35% 30%,#fffbea,#fde047 45%,#fb923c 75%,#e11d48);color:#fbbf24"></i><div><b>Sol</b><span>pulsing star · rotating flares</span></div><em>3.4 s</em></div>
+        </div>
+      </article>
+      <article class="info-card glass">
+        <h3>What drives each motion</h3>
+        <div class="smil-list">
+          <div class="smil-item"><i>1</i><div><b><code>&lt;animateMotion&gt;</code></b> moves every planet along an elliptical <code>&lt;mpath&gt;</code> reference. Moons use the same element with local coordinates inside their parent planet group, so they orbit while being carried around the star.</div></div>
+          <div class="smil-item"><i>2</i><div><b><code>&lt;animateTransform&gt;</code></b> spins three layers of sun flares in alternating directions at 16s, 26s and 9s — no CSS <code>@keyframes</code> involved.</div></div>
+          <div class="smil-item"><i>3</i><div><b><code>&lt;animate&gt;</code></b> breathes the sun’s halo and core radius/opacity, twinkles seven stars, and fades the comet in and out at the exact ends of its pass.</div></div>
+          <div class="smil-item"><i>4</i><div><b>Controls use the SVG clock.</b> Play/Pause call <code>svg.pauseAnimations()</code> / <code>unpauseAnimations()</code>, and Restart sets <code>svg.setCurrentTime(0)</code> — 6 lines of glue JS total.</div></div>
+        </div>
+      </article>
+    </section>
+  </main>
+
+  <script>
+  /* The only JavaScript on this page talks to the SVG timeline clock.
+   * Every orbit, moon, twinkle and flare is declared as SMIL inside the markup. */
+  (() => {
+    "use strict";
+    const svg = document.getElementById("orrery");
+    const playBtn = document.getElementById("playBtn");
+    const pauseBtn = document.getElementById("pauseBtn");
+    const restartBtn = document.getElementById("restartBtn");
+    const pill = document.getElementById("runPill");
+    const runText = document.getElementById("runText");
+    const clockText = document.getElementById("clockText");
+    let paused = false;
+
+    function syncUI() {
+      pill.classList.toggle("paused", paused);
+      runText.textContent = paused ? "SMIL timeline paused" : "SMIL timeline running";
+      clockText.textContent = paused ? "paused" : "running";
+      playBtn.classList.toggle("active", !paused);
+      pauseBtn.classList.toggle("active", paused);
+    }
+    function setPaused(next) {
+      if (next === paused) return;
+      paused = next;
+      if (paused) svg.pauseAnimations();
+      else svg.unpauseAnimations();
+      syncUI();
+    }
+
+    playBtn.addEventListener("click", () => setPaused(false));
+    pauseBtn.addEventListener("click", () => setPaused(true));
+    restartBtn.addEventListener("click", () => {
+      svg.setCurrentTime(0);
+      if (paused) { paused = false; svg.unpauseAnimations(); }
+      syncUI();
+    });
+    svg.addEventListener("click", () => setPaused(!paused));
+
+    if (window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+      paused = true;
+      svg.pauseAnimations();
+    }
+    syncUI();
+  })();
+  </script>
+</body>
+</html>
