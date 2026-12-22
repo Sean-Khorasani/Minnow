@@ -1,0 +1,375 @@
+/* Bounded LRU response cache with FNV-1a chained hash index.
+ *
+ * Each cached entry owns an open fd and a precomputed 200 response header
+ * block (status, Content-Type/Length, ETag, Last-Modified, Cache-Control),
+ * so serving is a header memcpy plus sendfile/read. Files larger than
+ * cfg->cache_file_max stream through an orphan entry: never cached, freed
+ * when the last reference is released.
+ */
+#include "cache.h"
+#include "http.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <unistd.h>
+
+/* ---------- low-level file helpers ---------- */
+
+MfFile mf_open_read(const char *path) {
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    return fd < 0 ? MF_FILE_INVALID : (MfFile)fd;
+}
+
+void mf_close_file(MfFile file) {
+    if (file != MF_FILE_INVALID) close((int)file);
+}
+
+static void stat_to_mfstat(const struct stat *st, MfStat *out) {
+    out->size = (uint64_t)st->st_size;
+#ifdef __APPLE__
+    out->mtime_sec = (uint64_t)st->st_mtimespec.tv_sec;
+    out->mtime_nsec = (uint64_t)st->st_mtimespec.tv_nsec;
+#else
+    out->mtime_sec = (uint64_t)st->st_mtim.tv_sec;
+    out->mtime_nsec = (uint64_t)st->st_mtim.tv_nsec;
+#endif
+    out->device = (uint64_t)st->st_dev;
+    out->inode = (uint64_t)st->st_ino;
+}
+
+int mf_stat_file(MfFile file, MfStat *out) {
+    struct stat st;
+    if (file == MF_FILE_INVALID || fstat((int)file, &st)) return -1;
+    stat_to_mfstat(&st, out);
+    return 0;
+}
+
+int mf_stat_path(const char *path, MfStat *out) {
+    struct stat st;
+    if (stat(path, &st)) return -1;
+    stat_to_mfstat(&st, out);
+    return 0;
+}
+
+int mf_read_file(MfFile file, void *data, size_t len) {
+    char *out = data;
+    size_t done = 0;
+    while (done < len) {
+        ssize_t n = read((int)file, out + done, len - done);
+        if (n <= 0) {
+            if (n < 0 && errno == EINTR) continue;
+            return -1;
+        }
+        done += (size_t)n;
+    }
+    return 0;
+}
+
+/* ---------- hashing ---------- */
+
+static uint64_t fnv1a(const void *data, size_t len) {
+    const unsigned char *p = data;
+    uint64_t hash = 14695981039346656037ULL;
+    while (len--) {
+        hash ^= *p++;
+        hash *= 1099511628211ULL;
+    }
+    return hash;
+}
+
+static unsigned bucket_of(const Cache *cache, const char *path) {
+    return (unsigned)(fnv1a(path, strlen(path)) & cache->bucket_mask);
+}
+
+/* ---------- entry lifecycle ---------- */
+
+static CacheEntry *entry_alloc(Cache *cache) {
+    CacheEntry *entry;
+    if (!cache->free_count) return NULL;
+    entry = &cache->entries[cache->free_stack[--cache->free_count]];
+    memset(entry, 0, sizeof(*entry));
+    entry->file = MF_FILE_INVALID;
+    return entry;
+}
+
+static void entry_push_free(Cache *cache, CacheEntry *entry) {
+    cache->free_stack[cache->free_count++] = (unsigned)(entry - cache->entries);
+}
+
+static void entry_destroy(Cache *cache, CacheEntry *entry) {
+    mf_close_file(entry->file);
+    free(entry->path);
+    free(entry->data);
+    free(entry->header);
+    cache->used--;
+    entry_push_free(cache, entry);
+}
+
+static void unlink_hash(Cache *cache, CacheEntry *entry) {
+    unsigned bucket = bucket_of(cache, entry->path);
+    CacheEntry **link = &cache->buckets[bucket];
+    while (*link && *link != entry) link = &(*link)->hnext;
+    if (*link) *link = entry->hnext;
+    entry->hnext = NULL;
+}
+
+static void lru_unlink(Cache *cache, CacheEntry *entry) {
+    if (entry->prev) entry->prev->next = entry->next;
+    else cache->head = entry->next;
+    if (entry->next) entry->next->prev = entry->prev;
+    else cache->tail = entry->prev;
+    entry->prev = entry->next = NULL;
+}
+
+static void lru_push_head(Cache *cache, CacheEntry *entry) {
+    entry->prev = NULL;
+    entry->next = cache->head;
+    if (cache->head) cache->head->prev = entry;
+    cache->head = entry;
+    if (!cache->tail) cache->tail = entry;
+}
+
+/* Detach a cached entry that must not be served any more (file changed or
+ * vanished while it was in flight). Entries with live references survive
+ * until cache_release; unreferenced ones are freed immediately. */
+static void entry_retire(Cache *cache, CacheEntry *entry) {
+    if (!entry->orphan) {
+        entry->orphan = 1;
+        unlink_hash(cache, entry);
+        lru_unlink(cache, entry);
+    }
+    if (!entry->refs) {
+        cache->bytes -= entry->data ? entry->stat.size : 0;
+        entry_destroy(cache, entry);
+    }
+}
+
+static void evict_lru(Cache *cache, size_t need) {
+    CacheEntry *entry = cache->tail;
+    while ((cache->used >= cache->capacity ||
+            cache->bytes + need > cache->max_bytes) && entry) {
+        CacheEntry *next = entry->prev;
+        if (!entry->refs) {
+            cache->bytes -= entry->data ? entry->stat.size : 0;
+            entry_destroy(cache, entry);
+        }
+        entry = next;
+    }
+}
+
+/* ---------- response header block ---------- */
+
+static void build_etag(char out[48], const MfStat *st) {
+    uint64_t hash = fnv1a(st, sizeof(*st));
+    snprintf(out, 48, "\"%016llx\"", (unsigned long long)hash);
+}
+
+static void build_header(Cache *cache, CacheEntry *entry) {
+    Buffer buf = {0};
+    char date[30];
+    const char *mime = http_mime(entry->path);
+    http_format_date(entry->stat.mtime_sec, date);
+    buffer_puts(&buf, "HTTP/1.1 200 OK\r\n");
+    buffer_printf(&buf, "Content-Type: %s\r\n", mime);
+    buffer_printf(&buf, "Content-Length: %llu\r\n", (unsigned long long)entry->stat.size);
+    buffer_printf(&buf, "ETag: %s\r\n", entry->etag);
+    buffer_printf(&buf, "Last-Modified: %s\r\n", date);
+    /* No trailing blank line and no Connection header here: those are
+     * request-dependent and appended per request by serve_static(). */
+    if (cache->cache_max_age)
+        buffer_printf(&buf, "Cache-Control: public, max-age=%u\r\n", cache->cache_max_age);
+    free(entry->header);
+    entry->header = buf.data;
+    entry->header_len = buf.len;
+}
+
+/* Re-stat the entry's *path*; returns 1 if the entry still describes the
+ * file currently at that path, 0 if the path is gone or now names a
+ * different file (caller must retire it and re-read). The old code fstat'ed
+ * the cached fd: a replaced file keeps its old inode alive through the fd,
+ * so replacement/deployment went unnoticed forever. */
+static int entry_refresh(Cache *cache, CacheEntry *entry) {
+    MfStat next;
+    MfFile file;
+    if (mf_stat_path(entry->path, &next)) return 0; /* path gone */
+    if (next.inode == entry->stat.inode &&
+        next.size == entry->stat.size &&
+        next.mtime_sec == entry->stat.mtime_sec &&
+        next.mtime_nsec == entry->stat.mtime_nsec)
+        return 1; /* unchanged */
+    /* Path was replaced (new inode) or modified in place: re-read it. */
+    file = mf_open_read(entry->path);
+    if (file == MF_FILE_INVALID) return 0;
+    mf_close_file(entry->file);
+    entry->file = file;
+    entry->stat = next;
+    build_etag(entry->etag, &next);
+    build_header(cache, entry);
+    if (entry->data) {
+        unsigned char *data = realloc(entry->data, next.size ? next.size : 1);
+        if (!data) return 1; /* keep old buffer; header already updated */
+        entry->data = data;
+        if (pread((int)entry->file, data, next.size, 0) < 0) return 1;
+    }
+    return 1;
+}
+
+/* ---------- public API ---------- */
+
+int cache_init(Cache *cache, const Site *site) {
+    unsigned capacity = site->cache_entries ? site->cache_entries : 1;
+    unsigned bucket_count = 64;
+    memset(cache, 0, sizeof(*cache));
+    cache->capacity = capacity;
+    cache->max_bytes = site->cache_bytes;
+    cache->max_file = site->cache_file_max;
+    cache->revalidate = site->cache_revalidate;
+    cache->cache_max_age = site->cache_max_age;
+    while (bucket_count < capacity * 2) bucket_count *= 2;
+    cache->bucket_mask = bucket_count - 1;
+    cache->entries = calloc(capacity, sizeof(CacheEntry));
+    cache->buckets = calloc(bucket_count, sizeof(CacheEntry *));
+    cache->free_stack = calloc(capacity, sizeof(unsigned));
+    if (!cache->entries || !cache->buckets || !cache->free_stack) {
+        cache_destroy(cache);
+        return -1;
+    }
+    {
+        unsigned i;
+        for (i = 0; i < capacity; i++) cache->free_stack[i] = capacity - 1 - i;
+        cache->free_count = capacity;
+    }
+    return 0;
+}
+
+void cache_destroy(Cache *cache) {
+    CacheEntry *entry, *next;
+    for (entry = cache->head; entry; entry = next) {
+        next = entry->next;
+        mf_close_file(entry->file);
+        free(entry->path);
+        free(entry->data);
+        free(entry->header);
+    }
+    free(cache->entries);
+    free(cache->buckets);
+    free(cache->free_stack);
+    memset(cache, 0, sizeof(*cache));
+}
+
+int cache_lookup(Cache *cache, const char *path, uint64_t now, CacheEntry **out) {
+    CacheEntry *entry;
+    MfStat st;
+    unsigned bucket;
+    MfFile file;
+
+    cache->now = now;
+    bucket = bucket_of(cache, path);
+    for (entry = cache->buckets[bucket]; entry; entry = entry->hnext) {
+        if (!strcmp(entry->path, path)) break;
+    }
+    if (entry && !entry->orphan) {
+        if (cache->revalidate && now - entry->checked_at >= cache->revalidate) {
+            if (!entry_refresh(cache, entry)) {
+                entry_retire(cache, entry);
+                entry = NULL;
+            }
+        }
+        if (entry) {
+            entry->checked_at = now;
+            lru_unlink(cache, entry);
+            lru_push_head(cache, entry);
+            entry->refs++;
+            *out = entry;
+            return 0;
+        }
+        /* retired entry: fall through to a fresh lookup of the path */
+    }
+
+    file = mf_open_read(path);
+    if (file == MF_FILE_INVALID) {
+        if (errno == ENOENT || errno == ENOTDIR) return 404;
+        if (errno == EACCES || errno == EPERM) return 403;
+        return 500;
+    }
+    if (mf_stat_file(file, &st)) {
+        mf_close_file(file);
+        return 500;
+    }
+    {
+        struct stat probe;
+        if (fstat((int)file, &probe) || !S_ISREG(probe.st_mode)) {
+            mf_close_file(file);
+            return 403;
+        }
+    }
+
+    entry = entry_alloc(cache);
+    if (!entry) {
+        /* Cache exhausted: stream through an uncached orphan entry. */
+        entry = malloc(sizeof(CacheEntry));
+        if (!entry) {
+            mf_close_file(file);
+            return 500;
+        }
+        memset(entry, 0, sizeof(*entry));
+        entry->file = file;
+        entry->stat = st;
+        entry->orphan = 1;
+        entry->refs = 0;
+        build_etag(entry->etag, &st);
+        build_header(cache, entry);
+        entry->refs = 1;
+        *out = entry;
+        return 0;
+    }
+
+    entry->file = file;
+    entry->stat = st;
+    entry->path = strdup(path);
+    if (!entry->path) {
+        entry_destroy(cache, entry);
+        return 500;
+    }
+    build_etag(entry->etag, &st);
+    build_header(cache, entry);
+
+    if (st.size <= cache->max_file) {
+        entry->data = malloc(st.size ? st.size : 1);
+        if (!entry->data || mf_read_file(file, entry->data, st.size)) {
+            free(entry->data);
+            entry->data = NULL;
+        }
+    }
+    if (entry->data) cache->bytes += st.size;
+    cache->used++;
+    evict_lru(cache, entry->data ? st.size : 0);
+    entry->hnext = cache->buckets[bucket];
+    cache->buckets[bucket] = entry;
+    lru_push_head(cache, entry);
+    entry->refs++;
+    *out = entry;
+    return 0;
+}
+
+void cache_release(Cache *cache, CacheEntry *entry) {
+    if (!entry || !entry->refs) return;
+    if (--entry->refs) return;
+    if (entry->orphan) {
+        mf_close_file(entry->file);
+        free(entry->path);
+        free(entry->data);
+        free(entry->header);
+        /* Pool-allocated orphans go back on the free stack; heap ones are
+         * distinguished by not being inside the entries array. */
+        if (entry >= cache->entries && entry < cache->entries + cache->capacity)
+            entry_push_free(cache, entry);
+        else
+            free(entry);
+    }
+}
