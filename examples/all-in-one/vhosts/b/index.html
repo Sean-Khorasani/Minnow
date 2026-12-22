@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>b.local — all-in-one vhost demo</title>
+<style>
+  :root { color-scheme: dark; }
+  body { margin: 0; min-height: 100vh; display: grid; place-items: center;
+         font: 16px/1.6 system-ui, sans-serif; color: #e6e6f0;
+         background: radial-gradient(1200px 600px at 80% -10%, #5e2b4a 0%, #2b1425 55%, #1a0c14 100%); }
+  .card { max-width: 34rem; padding: 2.5rem 3rem; border-radius: 1rem;
+          background: rgba(255,255,255,.05); border: 1px solid rgba(255,255,255,.12);
+          backdrop-filter: blur(12px); box-shadow: 0 20px 60px rgba(0,0,0,.45); }
+  h1 { margin: 0 0 .5rem; font-size: 1.6rem; letter-spacing: .02em; }
+  .tag { display: inline-block; padding: .15rem .6rem; border-radius: 999px;
+         font-size: .8rem; font-weight: 600; letter-spacing: .05em;
+         background: rgba(255,120,180,.16); color: #ffaacc; border: 1px solid rgba(255,120,180,.4); }
+  p { margin: .8rem 0 0; color: #b8bac9; }
+  code { background: rgba(255,255,255,.08); padding: .1rem .4rem; border-radius: .3rem; }
+</style>
+</head>
+<body>
+  <main class="card">
+    <span class="tag">server_name b.local</span>
+    <h1>Vhost B</h1>
+    <p>Same listener as A (<code>127.0.0.1:8090</code>), same process —
+       this page comes from the <code>b.local</code> server block's own
+       <code>root</code>.</p>
+    <p>No cross-site bleed by construction: each site owns its cache
+       instance and its limits.</p>
+  </main>
+</body>
+</html>
