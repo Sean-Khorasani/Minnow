@@ -1,0 +1,18 @@
+#ifndef MF_UTIL_H
+#define MF_UTIL_H
+
+#include <stddef.h>
+
+typedef struct {
+    char *data;
+    size_t len;
+    size_t cap;
+} Buffer;
+
+void buffer_free(Buffer *buffer);
+int buffer_reserve(Buffer *buffer, size_t extra);
+int buffer_append(Buffer *buffer, const void *data, size_t len);
+int buffer_puts(Buffer *buffer, const char *text);
+int buffer_printf(Buffer *buffer, const char *format, ...);
+
+#endif
