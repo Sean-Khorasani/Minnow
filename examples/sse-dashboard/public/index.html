@@ -1,0 +1,166 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#05070d">
+  <title>MF Pulse — SSE live telemetry</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='16' fill='%230b1220'/%3E%3Cpath d='M6 34h14l6-18 10 36 8-24 5 10h9' fill='none' stroke='%2322d3ee' stroke-width='5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <div class="bg" aria-hidden="true">
+    <div class="glow g1"></div>
+    <div class="glow g2"></div>
+    <div class="dots"></div>
+  </div>
+
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-mark">
+        <svg viewBox="0 0 64 64" aria-hidden="true"><rect width="64" height="64" rx="18" fill="url(#pg)"/><path d="M6 34h14l6-18 10 36 8-24 5 10h9" fill="none" stroke="#05070d" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/><defs><linearGradient id="pg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#22d3ee"/><stop offset="1" stop-color="#818cf8"/></linearGradient></defs></svg>
+      </div>
+      <div>
+        <div class="brand-name">MF<span>PULSE</span></div>
+        <div class="brand-sub">Server-Sent Events telemetry</div>
+      </div>
+    </div>
+    <div class="top-actions">
+      <button id="stressBtn" class="stress-btn" type="button">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M13 2 4.5 13.5H11L9.5 22 19 10h-6.5L13 2z"/></svg>
+        <span>Stress test</span><small>1,500 events</small>
+      </button>
+      <div class="conn-pill" id="connPill" data-state="connecting">
+        <span class="dot"></span>
+        <span id="connText">Connecting…</span>
+      </div>
+    </div>
+  </header>
+
+  <main class="dash">
+    <section class="hero">
+      <div class="hero-copy">
+        <p class="eyebrow"><span class="eyebrow-line"></span>SSE STREAMING PASSTHROUGH</p>
+        <h1>Live pulse from <em>Minnow</em></h1>
+        <p class="lede">Every event is de-chunked and flushed to this page the moment it arrives — no buffering, no polling, no framework.</p>
+      </div>
+      <div class="hero-chips">
+        <div class="chip"><span>Content-Type</span><b>text/event-stream</b></div>
+        <div class="chip"><span>Front door</span><b>C · epoll · :8084</b></div>
+        <div class="chip"><span>Backend</span><b>Node :4001</b></div>
+      </div>
+    </section>
+
+    <section class="stats" aria-label="Live metrics">
+      <article class="stat-card accent-cyan">
+        <div class="stat-label">CPU load</div>
+        <div class="stat-value"><span id="statCpu">—</span><small>%</small></div>
+        <div class="stat-foot"><span class="trend" id="statCpuTrend"></span><span>8 vCPU · simulated</span></div>
+      </article>
+      <article class="stat-card accent-violet">
+        <div class="stat-label">Memory</div>
+        <div class="stat-value"><span id="statMem">—</span><small>%</small></div>
+        <div class="stat-foot"><span class="trend" id="statMemTrend"></span><span>16 GiB pool</span></div>
+      </article>
+      <article class="stat-card accent-cyan">
+        <div class="stat-label">Requests / sec</div>
+        <div class="stat-value"><span id="statRps">—</span><small>rps</small></div>
+        <div class="stat-foot"><span class="trend" id="statRpsTrend"></span><span>rolling window</span></div>
+      </article>
+      <article class="stat-card accent-amber">
+        <div class="stat-label">p95 latency</div>
+        <div class="stat-value"><span id="statP95">—</span><small>ms</small></div>
+        <div class="stat-foot"><span class="trend" id="statP95Trend"></span><span>proxy + backend</span></div>
+      </article>
+      <article class="stat-card accent-green">
+        <div class="stat-label">Frames received</div>
+        <div class="stat-value"><span id="statEvents">0</span></div>
+        <div class="stat-foot"><span class="trend up">this session</span><span>SSE frames</span></div>
+      </article>
+      <article class="stat-card accent-violet">
+        <div class="stat-label">Active subscribers</div>
+        <div class="stat-value"><span id="statClients">—</span></div>
+        <div class="stat-foot"><span class="trend up">live streams</span><span>across the server</span></div>
+      </article>
+    </section>
+
+    <section class="grid">
+      <article class="card chart-card main-chart">
+        <header class="card-head">
+          <div>
+            <h2>CPU &amp; Memory</h2>
+            <p>rolling 180 samples · 250 ms tick</p>
+          </div>
+          <div class="legend">
+            <span class="lg"><i class="sw cpu"></i>CPU</span>
+            <span class="lg"><i class="sw mem"></i>Memory</span>
+          </div>
+        </header>
+        <div class="canvas-wrap main"><canvas id="chartMain"></canvas></div>
+      </article>
+
+      <article class="card log-card">
+        <header class="card-head">
+          <div>
+            <h2>Event log</h2>
+            <p>raw trace frames</p>
+          </div>
+          <span class="live-tag"><i></i>LIVE</span>
+        </header>
+        <ul id="logList" class="log-list" aria-live="polite"></ul>
+      </article>
+
+      <article class="card chart-card small-chart">
+        <header class="card-head">
+          <div>
+            <h2>Latency</h2>
+            <p>p50 vs p95 · milliseconds</p>
+          </div>
+          <div class="legend">
+            <span class="lg"><i class="sw amber"></i>p50</span>
+            <span class="lg"><i class="sw pink"></i>p95</span>
+          </div>
+        </header>
+        <div class="canvas-wrap small"><canvas id="chartLat"></canvas></div>
+      </article>
+
+      <article class="card chart-card small-chart">
+        <header class="card-head">
+          <div>
+            <h2>Throughput</h2>
+            <p>requests per second</p>
+          </div>
+          <span class="badge" id="rpsBadge">— rps</span>
+        </header>
+        <div class="canvas-wrap small"><canvas id="chartRps"></canvas></div>
+      </article>
+
+      <article class="card burst-card">
+        <header class="card-head">
+          <div>
+            <h2>Stress tunnel</h2>
+            <p>second EventSource · ?burst=1500</p>
+          </div>
+          <span class="badge violet" id="burstBadge">idle</span>
+        </header>
+        <div class="burst-body">
+          <div class="burst-count"><span id="burstCount">0</span><small>/ 1,500 events</small></div>
+          <div class="progress"><div class="progress-fill" id="burstBar"></div></div>
+          <div class="burst-meta">
+            <span id="burstStatus">Press “Stress test” to open a second stream and count frames as they land.</span>
+            <span id="burstTime"></span>
+          </div>
+        </div>
+      </article>
+    </section>
+
+    <footer class="foot">
+      <span>Minnow · SSE passthrough · <b>Connection: close</b> streaming stream</span>
+      <span>backend tick <b id="footTick">250 ms</b></span>
+    </footer>
+  </main>
+
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+  <script src="app.js"></script>
+</body>
+</html>
