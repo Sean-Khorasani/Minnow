@@ -1,0 +1,107 @@
+#ifndef MF_COMMON_H
+#define MF_COMMON_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#define MF_VERSION "0.1"
+#define MF_MAX_ROUTES 64
+#define MF_NAME_LEN 128
+#define MF_PATH_LEN 1024
+#define MF_MAX_SITES 32
+#define MF_MAX_NAMES 16
+
+typedef struct {
+    int ipv6;
+    int is_unix;                 /* backend is a unix-domain socket path */
+    unsigned char v4[4];
+    unsigned char v6[16];
+    uint16_t port;
+    char path[MF_PATH_LEN];      /* unix socket path (is_unix) */
+} Address;
+
+typedef enum { ROUTE_PROXY, ROUTE_FASTCGI, ROUTE_WS } RouteType;
+
+typedef struct {
+    RouteType type;
+    char prefix[MF_NAME_LEN];
+    Address address;
+    char script[MF_PATH_LEN]; /* optional fixed FastCGI SCRIPT_FILENAME */
+} Route;
+
+typedef struct {
+    char name[MF_NAME_LEN];      /* server_name; empty = catch-all */
+    int is_wildcard;             /* name starts with "*." */
+    int is_default;              /* default_server */
+} SiteName;
+
+/* TLS configuration flags tracked per site (own scope only, not inherited). */
+#define MF_TLS_EXP_CERT     (1u << 0)
+#define MF_TLS_EXP_KEY      (1u << 1)
+#define MF_TLS_EXP_MIN_VER  (1u << 2)
+#define MF_TLS_EXP_ALPN     (1u << 3)
+#define MF_TLS_EXP_TICKETS  (1u << 4)
+#define MF_TLS_EXP_CRL      (1u << 5)
+#define MF_TLS_EXP_OCSP     (1u << 6)
+
+/* One server block. A flat config file is exactly one
+ * implicit Site built from the global defaults. Per-site overrides live
+ * here; per-connection decisions go through the Conn's site pointer. */
+typedef struct {
+    Address listen[8];           /* unique plaintext TCP listen addresses */
+    unsigned listen_count;
+    int listen_line[8];          /* config line of each listen address */
+    Address tls_listen[8];       /* unique TLS (HTTPS) TCP listen addresses */
+    unsigned tls_listen_count;
+    int tls_listen_line[8];
+    SiteName names[MF_MAX_NAMES];
+    unsigned name_count;
+    int strict_host;             /* unknown Host -> 421 */
+    char root[MF_PATH_LEN];
+    char index[MF_NAME_LEN];
+    /* TLS material/policy. Values are inherited from global defaults when a
+     * server block opens; explicit-* markers track directives written in the
+     * block itself so inherited defaults never make a plaintext block fail. */
+    char tls_cert[MF_PATH_LEN];
+    char tls_key[MF_PATH_LEN];
+    char tls_crl[MF_PATH_LEN];
+    char tls_ocsp_staple[MF_PATH_LEN];
+    char tls_alpn[256];          /* comma-separated ALPN protocols */
+    unsigned tls_min_minor;      /* 2 = TLS 1.2, 3 = TLS 1.3 */
+    unsigned tls_tickets;        /* 1 = session tickets enabled */
+    unsigned tls_explicit;       /* MF_TLS_EXP_* directives in this scope */
+    int tls_cert_line, tls_key_line, tls_crl_line, tls_ocsp_line;
+    int tls_min_line, tls_alpn_line, tls_tickets_line;
+    int tls_first_line;          /* first explicit TLS directive in scope */
+    size_t cache_bytes;
+    size_t cache_file_max;
+    unsigned cache_entries;
+    unsigned cache_revalidate;
+    unsigned cache_max_age;
+    unsigned max_connections;
+    unsigned header_timeout;
+    unsigned backend_timeout;
+    size_t max_header;
+    size_t max_body;
+    Route routes[MF_MAX_ROUTES];
+    unsigned route_count;
+} Site;
+
+/* Global config: workers/max_connections are global-only; everything
+ * else is a default inherited by every site block. */
+typedef struct {
+    unsigned workers;
+    unsigned max_connections;
+    int admin_listen;              /* runtime control: 1 enabled (default) */
+    char admin_path[MF_PATH_LEN]; /* "" = default /tmp/mfws-admin-<uid>.sock */
+    Site sites[MF_MAX_SITES];
+    unsigned site_count;
+    unsigned site_implicit;      /* flat file: sites[] is one implicit site */
+} Config;
+
+void config_defaults(Config *cfg);
+int config_load(const char *path, Config *cfg, char *error, size_t error_len);
+Route *config_route(const Site *site, const char *path);
+int address_parse(const char *text, Address *address);
+int address_equal(const Address *a, const Address *b);
+#endif
