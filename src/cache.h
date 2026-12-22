@@ -1,0 +1,58 @@
+#ifndef MF_CACHE_H
+#define MF_CACHE_H
+
+#include "common.h"
+#include "util.h"
+
+#include <stddef.h>
+#include <stdint.h>
+
+typedef intptr_t MfFile;
+#define MF_FILE_INVALID ((MfFile)-1)
+
+typedef struct {
+    uint64_t size, mtime_sec, mtime_nsec, device, inode;
+} MfStat;
+
+MfFile mf_open_read(const char *path);
+void mf_close_file(MfFile file);
+int mf_stat_file(MfFile file, MfStat *stat);
+int mf_stat_path(const char *path, MfStat *stat);
+int mf_read_file(MfFile file, void *data, size_t len);
+
+typedef struct CacheEntry {
+    MfFile file;
+    MfStat stat;
+    char *path;
+    unsigned char *data;
+    char *header;
+    size_t header_len;
+    char etag[48];
+    unsigned refs;
+    int orphan;
+    uint64_t checked_at;
+    struct CacheEntry *prev, *next;
+    struct CacheEntry *hnext; /* chained hash bucket */
+} CacheEntry;
+
+typedef struct {
+    CacheEntry *entries;
+    unsigned capacity, used;
+    size_t bytes, max_bytes, max_file;
+    unsigned revalidate;
+    CacheEntry *head, *tail;
+    CacheEntry **buckets;
+    unsigned bucket_mask;
+    unsigned *free_stack;
+    unsigned free_count;
+    uint64_t now;
+    unsigned cache_max_age;
+} Cache;
+
+int cache_init(Cache *cache, const Site *site);
+void cache_destroy(Cache *cache);
+/* 0 = file, 404 = absent, 403 = non-regular, 500 = other failure. */
+int cache_lookup(Cache *cache, const char *path, uint64_t now, CacheEntry **entry);
+void cache_release(Cache *cache, CacheEntry *entry);
+
+#endif
