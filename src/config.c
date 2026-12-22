@@ -1,0 +1,1046 @@
+#include "common.h"
+
+#include <ctype.h>
+#include <errno.h>
+#include <limits.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+#ifdef _WIN32
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#else
+#include <arpa/inet.h>
+#endif
+
+/* ---------- defaults ---------- */
+
+/* Per-site defaults match the historical flat-file defaults; global
+ * directives (workers, max_connections) keep their own defaults. */
+static void site_defaults(Site *site) {
+    memset(site, 0, sizeof(*site));
+    strcpy(site->root, "static");
+    strcpy(site->index, "index.html");
+    site->cache_bytes = 8u * 1024u * 1024u;
+    site->cache_file_max = 128u * 1024u;
+    site->cache_entries = 512;
+    site->cache_revalidate = 1;
+    site->cache_max_age = 0;
+    site->max_connections = 1024;
+    site->header_timeout = 15;
+    site->backend_timeout = 30;
+    site->max_header = 16u * 1024u;
+    site->max_body = 1024u * 1024u;
+    strcpy(site->tls_alpn, "http/1.1");
+    site->tls_min_minor = 2;
+    site->tls_tickets = 1;
+}
+
+void config_defaults(Config *cfg) {
+    memset(cfg, 0, sizeof(*cfg));
+    cfg->workers = 1;
+    cfg->max_connections = 1024;
+    cfg->admin_listen = 1; /* runtime control on by default */
+    site_defaults(&cfg->sites[0]);
+    cfg->site_count = 1;
+    cfg->site_implicit = 1;
+}
+
+/* ---------- helpers ---------- */
+
+static void set_error(char *dst, size_t cap, const char *path, int line,
+                      const char *fmt, ...) {
+    va_list ap;
+    int n = snprintf(dst, cap, "%s:%d: ", path, line);
+    if (n < 0 || (size_t)n >= cap) return;
+    va_start(ap, fmt);
+    vsnprintf(dst + n, cap - (size_t)n, fmt, ap);
+    va_end(ap);
+}
+
+static int copy_string(char *dst, size_t cap, const char *src) {
+    size_t n = strlen(src);
+    if (n >= cap) return -1;
+    memcpy(dst, src, n + 1);
+    return 0;
+}
+
+static int parse_size(const char *s, size_t *value) {
+    char *end;
+    unsigned long long n;
+    errno = 0;
+    n = strtoull(s, &end, 10);
+    if (errno || end == s || n > SIZE_MAX) return -1;
+    if (*end) {
+        size_t scale;
+        if ((end[0] == 'k' || end[0] == 'K') && !end[1]) scale = 1024;
+        else if ((end[0] == 'm' || end[0] == 'M') && !end[1]) scale = 1024 * 1024;
+        else if ((end[0] == 'g' || end[0] == 'G') && !end[1]) scale = 1024ULL * 1024 * 1024;
+        else return -1;
+        if (n > SIZE_MAX / scale) return -1;
+        n *= scale;
+    }
+    *value = (size_t)n;
+    return 0;
+}
+
+static int parse_uint(const char *s, unsigned max, unsigned *value) {
+    size_t n;
+    if (parse_size(s, &n) || n > max) return -1;
+    *value = (unsigned)n;
+    return 0;
+}
+
+int address_parse(const char *text, Address *address) {
+    char host[MF_NAME_LEN];
+    const char *port_text;
+    char *end;
+    unsigned long port;
+    memset(address, 0, sizeof(*address));
+    if (strncmp(text, "unix:", 5) == 0) {
+        /* Unix-domain backend socket: "unix:/path/to.sock". */
+        size_t len = strlen(text + 5);
+        if (!len || len >= sizeof(address->path)) return -1;
+        memcpy(address->path, text + 5, len + 1);
+        address->is_unix = 1;
+        return 0;
+    }
+    if (text[0] == '[') {
+        const char *close = strchr(text + 1, ']');
+        size_t len;
+        if (!close || close[1] != ':') return -1;
+        len = (size_t)(close - text - 1);
+        if (len >= sizeof(host)) return -1;
+        memcpy(host, text + 1, len);
+        host[len] = 0;
+        address->ipv6 = 1;
+        port_text = close + 2;
+        if (inet_pton(AF_INET6, host, address->v6) != 1) return -1;
+    } else {
+        const char *colon = strrchr(text, ':');
+        size_t len;
+        if (!colon) return -1;
+        len = (size_t)(colon - text);
+        if (!len || len >= sizeof(host)) return -1;
+        memcpy(host, text, len);
+        host[len] = 0;
+        port_text = colon + 1;
+        if (inet_pton(AF_INET, host, address->v4) != 1) return -1;
+    }
+    errno = 0;
+    port = strtoul(port_text, &end, 10);
+    if (errno || end == port_text || *end || !port || port > 65535) return -1;
+    address->port = (uint16_t)port;
+    return 0;
+}
+
+int address_equal(const Address *a, const Address *b) {
+    if (a->is_unix != b->is_unix) return 0;
+    if (a->is_unix) return !strcmp(a->path, b->path);
+    if (a->ipv6 != b->ipv6) return 0;
+    if (a->port != b->port) return 0;
+    if (a->ipv6) return !memcmp(a->v6, b->v6, 16);
+    return !memcmp(a->v4, b->v4, 4);
+}
+
+static int split_line(char *line, char **words, int max_words) {
+    int count = 0;
+    char *p = line;
+    while (*p) {
+        char *start;
+        while (isspace((unsigned char)*p)) p++;
+        if (!*p || *p == '#') break;
+        if (count == max_words) return -1;
+        if (*p == '"' || *p == '\'') {
+            char quote = *p++;
+            char *out = p;
+            start = p;
+            while (*p && *p != quote) {
+                if (*p == '\\' && p[1]) p++;
+                *out++ = *p++;
+            }
+            if (*p != quote) return -1;
+            *out = 0;
+            p++;
+            if (*p && !isspace((unsigned char)*p) && *p != '#') return -1;
+        } else {
+            start = p;
+            while (*p && !isspace((unsigned char)*p) && *p != '#') p++;
+        }
+        words[count++] = start;
+        if (*p == '#') break;
+        if (*p) *p++ = 0;
+    }
+    return count;
+}
+
+static int is_absolute(const char *path) {
+#ifdef _WIN32
+    return path[0] == '/' || path[0] == '\\' ||
+           (isalpha((unsigned char)path[0]) && path[1] == ':');
+#else
+    return path[0] == '/';
+#endif
+}
+
+/* Make a relative path absolute by joining it with the config file's dir. */
+static int resolve_relative(char *field, size_t cap, const char *config_path) {
+    char joined[MF_PATH_LEN];
+    const char *slash1, *slash2;
+    size_t dir_len;
+    if (is_absolute(field)) return 0;
+    slash1 = strrchr(config_path, '/');
+    slash2 = strrchr(config_path, '\\');
+    if (!slash1) slash1 = slash2;
+    else if (slash2 && slash2 > slash1) slash1 = slash2;
+    dir_len = slash1 ? (size_t)(slash1 - config_path + 1) : 0;
+    if (dir_len + strlen(field) >= cap) return -1;
+    memcpy(joined, config_path, dir_len);
+    strcpy(joined + dir_len, field);
+    strcpy(field, joined);
+    return 0;
+}
+
+/* Collapse "." and ".." components in a path (POSIX-style). php-fpm
+ * rejects SCRIPT_FILENAME values that still contain ".." components
+ * ("Primary script unknown" -> its own "File not found."), so FastCGI
+ * script paths must be normalized before they reach a backend.
+ * Returns 1 on success (path normalized in place), 0 if the path would
+ * escape its root via a leading ".." (caller rejects). */
+static int path_normalize(char *path) {
+    char tmp[MF_PATH_LEN];
+    char *parts[512];
+    size_t plens[512];
+    size_t np = 0, tmp_len = 0;
+    char *p = path;
+    int absolute = path[0] == '/';
+    while (*p) {
+        char *comp = p;
+        size_t clen;
+        while (*p && *p != '/') p++;
+        clen = (size_t)(p - comp);
+        if (*p) p++; /* step over the '/' */
+        if (clen == 0) continue;                 /* empty component (//) */
+        if (clen == 1 && comp[0] == '.') continue; /* "." */
+        if (clen == 2 && comp[0] == '.' && comp[1] == '.') {
+            if (np == 0) return 0; /* ".." escapes the root */
+            np--;
+            continue;
+        }
+        if (np >= sizeof(parts) / sizeof(parts[0])) return 0;
+        parts[np] = comp;
+        plens[np] = clen;
+        np++;
+    }
+    if (absolute) tmp[tmp_len++] = '/';
+    for (size_t i = 0; i < np; i++) {
+        if (tmp_len + plens[i] + 1 >= sizeof(tmp)) return 0;
+        if (i) tmp[tmp_len++] = '/'; /* separator between components */
+        memcpy(tmp + tmp_len, parts[i], plens[i]);
+        tmp_len += plens[i];
+    }
+    tmp[tmp_len] = 0;
+    memcpy(path, tmp, tmp_len + 1);
+    return 1;
+}
+
+/* ---------- parsing context ---------- */
+
+typedef struct {
+    Config *cfg;
+    const char *path;      /* config file path as given (for errors) */
+    char *error;
+    size_t error_len;
+    int line_no;
+    Site *cur;             /* NULL = global scope (flat directives) */
+    int in_block;           /* inside a server { } block */
+    int block_line;         /* line where the open block started */
+    int depth;              /* brace nesting depth */
+} Parser;
+
+#define MAX_LISTEN 8
+
+static int parser_fail(Parser *ps, const char *fmt, ...) {
+    va_list ap;
+    int n;
+    va_start(ap, fmt);
+    n = vsnprintf(ps->error, ps->error_len, fmt, ap);
+    va_end(ap);
+    if (n < 0 || (size_t)n >= ps->error_len) {
+        snprintf(ps->error, ps->error_len, "config error at line %d", ps->line_no);
+    }
+    return -1;
+}
+
+/* Line-numbered failure for TLS directives/validation: "path:line: msg". */
+static int parser_fail_at(Parser *ps, int line, const char *fmt, ...) {
+    va_list ap;
+    int n = snprintf(ps->error, ps->error_len, "%s:%d: ", ps->path, line);
+    if (n < 0 || (size_t)n >= ps->error_len) {
+        snprintf(ps->error, ps->error_len, "%s:%d: TLS configuration error",
+                 ps->path, line);
+        return -1;
+    }
+    va_start(ap, fmt);
+    vsnprintf(ps->error + n, ps->error_len - (size_t)n, fmt, ap);
+    va_end(ap);
+    return -1;
+}
+
+/* Adds a listen address to a site; rejects duplicates within the site. */
+static int site_add_listen(Site *site, const char *text, int line) {
+    Address address;
+    unsigned i;
+    if (site->listen_count == MAX_LISTEN) return -1;
+    if (address_parse(text, &address) || address.is_unix) return -1;
+    for (i = 0; i < site->listen_count; i++)
+        if (address_equal(&site->listen[i], &address)) return -1;
+    for (i = 0; i < site->tls_listen_count; i++)
+        if (address_equal(&site->tls_listen[i], &address)) return -1;
+    site->listen_line[site->listen_count] = line;
+    site->listen[site->listen_count++] = address;
+    return 0;
+}
+
+/* Adds a TLS listen address; TLS and plaintext must not share an address. */
+static int site_add_tls_listen(Site *site, const char *text, int line) {
+    Address address;
+    unsigned i;
+    if (site->tls_listen_count == MAX_LISTEN) return -1;
+    if (address_parse(text, &address) || address.is_unix) return -1;
+    for (i = 0; i < site->tls_listen_count; i++)
+        if (address_equal(&site->tls_listen[i], &address)) return -1;
+    for (i = 0; i < site->listen_count; i++)
+        if (address_equal(&site->listen[i], &address)) return -1;
+    site->tls_listen_line[site->tls_listen_count] = line;
+    site->tls_listen[site->tls_listen_count++] = address;
+    return 0;
+}
+
+/* Validates a tls_alpn list now: only HTTP/1.1 is served, so advertising
+ * h2/h3 or any other protocol would break clients that select it. */
+static int tls_alpn_validate(const char *list, char *bad, size_t bad_cap) {
+    const char *p = list;
+    int seen = 0;
+    if (!list || !list[0]) {
+        snprintf(bad, bad_cap, "empty ALPN protocol list");
+        return -1;
+    }
+    while (*p) {
+        const char *comma = strchr(p, ',');
+        size_t len = comma ? (size_t)(comma - p) : strlen(p), i;
+        if (!len || len > 255) {
+            snprintf(bad, bad_cap, "invalid ALPN protocol length");
+            return -1;
+        }
+        for (i = 0; i < len; i++) {
+            unsigned char c = (unsigned char)p[i];
+            if (c < 0x21 || c > 0x7e) {
+                snprintf(bad, bad_cap, "invalid character in ALPN list");
+                return -1;
+            }
+        }
+        if (len != 8 || memcmp(p, "http/1.1", 8)) {
+            snprintf(bad, bad_cap, "unsupported ALPN protocol \"%.*s\" "
+                     "(only http/1.1 is available)",
+                     (int)len, p);
+            return -1;
+        }
+        if (seen) {
+            snprintf(bad, bad_cap, "duplicate ALPN protocol \"http/1.1\"");
+            return -1;
+        }
+        seen = 1;
+        if (!comma) break;
+        p = comma + 1;
+        if (!*p) {
+            snprintf(bad, bad_cap, "empty ALPN protocol");
+            return -1;
+        }
+    }
+    return 0;
+}
+
+/* Adds a server_name; rejects duplicates within the site. Names are
+ * lower-cased (RFC 9110: Host is case-insensitive) and the "*.suffix"
+ * wildcard flag is set from the normalised text. */
+static int site_add_name(Site *site, const char *text) {
+    unsigned i;
+    SiteName *name;
+    if (site->name_count == MF_MAX_NAMES) return -1;
+    if (!text[0] || strlen(text) >= MF_NAME_LEN) return -1;
+    for (i = 0; i < site->name_count; i++)
+        if (!strcasecmp(site->names[i].name, text)) return -1;
+    memset(&site->names[site->name_count], 0, sizeof(site->names[0]));
+    name = &site->names[site->name_count];
+    {
+        unsigned j;
+        for (j = 0; text[j] && j < MF_NAME_LEN - 1; j++)
+            name->name[j] = (char)tolower((unsigned char)text[j]);
+        name->name[j] = 0;
+    }
+    if (name->name[0] == '*' && name->name[1] == '.') name->is_wildcard = 1;
+    site->name_count++;
+    return 0;
+}
+
+/* ---------- directive application ---------- */
+
+/* Directive targets:
+ *   global-only:            workers, max_connections
+ *   global default, per-site override: root, index, cache_*, header_timeout,
+ *                           backend_timeout, max_header, max_body, routes
+ *   per-site only:          listen, server_name, default_server, strict_host
+ *
+ * Flat files (no blocks) keep working: global-scope directives fill the
+ * single implicit site; per-site-only directives at global scope are an
+ * error with a clear message. */
+static int apply_directive(Parser *ps, char **words, int n) {
+    Config *cfg = ps->cfg;
+    Site *site = ps->cur;
+
+#define FAIL(msg) return parser_fail(ps, "%s", msg)
+#define REQUIRE(count) do { if (n != (count)) FAIL("wrong argument count"); } while (0)
+#define BAD_VALUE() FAIL("invalid value")
+#define NEED_BLOCK() do { if (!site) FAIL("directive not valid outside a server block"); } while (0)
+
+    if (!strcmp(words[0], "workers")) {
+        REQUIRE(2);
+        if (parse_uint(words[1], 256, &cfg->workers) || !cfg->workers) BAD_VALUE();
+    } else if (!strcmp(words[0], "max_connections")) {
+        REQUIRE(2);
+        if (parse_uint(words[1], 1048576, &cfg->max_connections) || !cfg->max_connections)
+            BAD_VALUE();
+    } else if (!strcmp(words[0], "admin_listen")) {
+        /* Global scope: runtime control socket path, or "none". */
+        if (site) NEED_BLOCK();
+        REQUIRE(2);
+        if (!strcmp(words[1], "none")) {
+            cfg->admin_listen = 0;
+        } else if (copy_string(cfg->admin_path, sizeof(cfg->admin_path), words[1])) {
+            BAD_VALUE();
+        } else {
+            cfg->admin_listen = 1;
+        }
+    } else if (!strcmp(words[0], "listen")) {
+        if (!site) site = &cfg->sites[0]; /* flat file: implicit site */
+        REQUIRE(2);
+        if (site_add_listen(site, words[1], ps->line_no))
+            return parser_fail_at(ps, ps->line_no,
+                                  "invalid, duplicate or conflicting listen address");
+    } else if (!strcmp(words[0], "tls_listen")) {
+        if (!site) site = &cfg->sites[0]; /* flat file: implicit site */
+        if (n != 2)
+            return parser_fail_at(ps, ps->line_no,
+                                  "tls_listen expects <address:port>");
+        if (site_add_tls_listen(site, words[1], ps->line_no))
+            return parser_fail_at(ps, ps->line_no,
+                                  "invalid, duplicate or conflicting tls_listen address");
+    } else if (!strcmp(words[0], "tls_cert")) {
+        if (!site) site = &cfg->sites[0];
+        if (n != 2 || !words[1][0])
+            return parser_fail_at(ps, ps->line_no,
+                                  "tls_cert expects a file path");
+        if (copy_string(site->tls_cert, sizeof(site->tls_cert), words[1]))
+            return parser_fail_at(ps, ps->line_no, "tls_cert path is too long");
+        site->tls_explicit |= MF_TLS_EXP_CERT;
+        site->tls_cert_line = ps->line_no;
+        if (!site->tls_first_line) site->tls_first_line = ps->line_no;
+    } else if (!strcmp(words[0], "tls_key")) {
+        if (!site) site = &cfg->sites[0];
+        if (n != 2 || !words[1][0])
+            return parser_fail_at(ps, ps->line_no,
+                                  "tls_key expects a file path");
+        if (copy_string(site->tls_key, sizeof(site->tls_key), words[1]))
+            return parser_fail_at(ps, ps->line_no, "tls_key path is too long");
+        site->tls_explicit |= MF_TLS_EXP_KEY;
+        site->tls_key_line = ps->line_no;
+        if (!site->tls_first_line) site->tls_first_line = ps->line_no;
+    } else if (!strcmp(words[0], "tls_crl")) {
+        if (!site) site = &cfg->sites[0];
+        if (n != 2 || !words[1][0])
+            return parser_fail_at(ps, ps->line_no,
+                                  "tls_crl expects a file path");
+        if (copy_string(site->tls_crl, sizeof(site->tls_crl), words[1]))
+            return parser_fail_at(ps, ps->line_no, "tls_crl path is too long");
+        site->tls_explicit |= MF_TLS_EXP_CRL;
+        site->tls_crl_line = ps->line_no;
+        if (!site->tls_first_line) site->tls_first_line = ps->line_no;
+    } else if (!strcmp(words[0], "tls_ocsp_staple")) {
+        if (!site) site = &cfg->sites[0];
+        if (n != 2 || !words[1][0])
+            return parser_fail_at(ps, ps->line_no,
+                                  "tls_ocsp_staple expects a file path");
+        if (copy_string(site->tls_ocsp_staple, sizeof(site->tls_ocsp_staple), words[1]))
+            return parser_fail_at(ps, ps->line_no,
+                                  "tls_ocsp_staple path is too long");
+        site->tls_explicit |= MF_TLS_EXP_OCSP;
+        site->tls_ocsp_line = ps->line_no;
+        if (!site->tls_first_line) site->tls_first_line = ps->line_no;
+    } else if (!strcmp(words[0], "tls_min_version")) {
+        if (!site) site = &cfg->sites[0];
+        if (n != 2)
+            return parser_fail_at(ps, ps->line_no,
+                                  "tls_min_version expects 1.2 or 1.3");
+        if (!strcmp(words[1], "1.2")) site->tls_min_minor = 2;
+        else if (!strcmp(words[1], "1.3")) site->tls_min_minor = 3;
+        else
+            return parser_fail_at(ps, ps->line_no,
+                                  "tls_min_version must be 1.2 or 1.3 "
+                                  "(TLS below 1.2 is never allowed)");
+        site->tls_explicit |= MF_TLS_EXP_MIN_VER;
+        site->tls_min_line = ps->line_no;
+        if (!site->tls_first_line) site->tls_first_line = ps->line_no;
+    } else if (!strcmp(words[0], "tls_alpn")) {
+        char bad[160];
+        if (!site) site = &cfg->sites[0];
+        if (n != 2)
+            return parser_fail_at(ps, ps->line_no,
+                                  "tls_alpn expects a comma-separated protocol list");
+        if (tls_alpn_validate(words[1], bad, sizeof(bad)))
+            return parser_fail_at(ps, ps->line_no, "%s", bad);
+        if (copy_string(site->tls_alpn, sizeof(site->tls_alpn), words[1]))
+            return parser_fail_at(ps, ps->line_no, "tls_alpn list is too long");
+        site->tls_explicit |= MF_TLS_EXP_ALPN;
+        site->tls_alpn_line = ps->line_no;
+        if (!site->tls_first_line) site->tls_first_line = ps->line_no;
+    } else if (!strcmp(words[0], "tls_tickets")) {
+        if (!site) site = &cfg->sites[0];
+        if (n != 2 || (strcmp(words[1], "0") && strcmp(words[1], "1")))
+            return parser_fail_at(ps, ps->line_no,
+                                  "tls_tickets expects 0 or 1");
+        site->tls_tickets = words[1][0] == '1' ? 1 : 0;
+        site->tls_explicit |= MF_TLS_EXP_TICKETS;
+        site->tls_tickets_line = ps->line_no;
+        if (!site->tls_first_line) site->tls_first_line = ps->line_no;
+    } else if (!strcmp(words[0], "tls_cert_pq") || !strcmp(words[0], "tls_key_pq")) {
+        return parser_fail_at(ps, ps->line_no,
+                              "%s is a post-quantum TLS feature and is not "
+                              "supported by this build", words[0]);
+    } else if (!strcmp(words[0], "tls_sct")) {
+        return parser_fail_at(ps, ps->line_no,
+                              "tls_sct (certificate transparency) is not "
+                              "supported by this build");
+    } else if (!strcmp(words[0], "tls_early_data")) {
+        if (n != 2 || (strcmp(words[1], "0") && strcmp(words[1], "1")))
+            return parser_fail_at(ps, ps->line_no,
+                                  "tls_early_data expects 0 or 1");
+        if (words[1][0] == '1')
+            return parser_fail_at(ps, ps->line_no,
+                                  "tls_early_data 1 is not supported "
+                                  "(0-RTT is off by default)");
+    } else if (!strcmp(words[0], "tls_ech_config") || !strcmp(words[0], "tls_ech_key")) {
+        return parser_fail_at(ps, ps->line_no,
+                              "%s (ECH) is not supported by this build",
+                              words[0]);
+    } else if (!strcmp(words[0], "http2") || !strcmp(words[0], "quic_listen")) {
+        return parser_fail_at(ps, ps->line_no,
+                              "%s is not supported by this build", words[0]);
+    } else if (!strcmp(words[0], "server_name")) {
+        NEED_BLOCK();
+        REQUIRE(2);
+        if (site_add_name(site, words[1])) BAD_VALUE();
+    } else if (!strcmp(words[0], "default_server")) {
+        NEED_BLOCK();
+        REQUIRE(1);
+        {
+            unsigned i;
+            for (i = 0; i < site->name_count; i++) site->names[i].is_default = 0;
+            if (site->name_count) {
+                site->names[0].is_default = 1;
+            } else {
+                /* No server_name yet: mark the site itself as default by
+                 * storing a sentinel empty name (validated later). */
+                memset(&site->names[0], 0, sizeof(site->names[0]));
+                site->names[0].is_default = 1;
+                site->name_count = 1;
+            }
+        }
+    } else if (!strcmp(words[0], "strict_host")) {
+        if (!site) site = &cfg->sites[0]; /* flat file: implicit site */
+        REQUIRE(2);
+        {
+            unsigned v;
+            if (parse_uint(words[1], 1, &v)) BAD_VALUE();
+            site->strict_host = (int)v;
+        }
+    } else if (!strcmp(words[0], "root")) {
+        REQUIRE(2);
+        if (!site) site = &cfg->sites[0];
+        if (copy_string(site->root, sizeof(site->root), words[1])) BAD_VALUE();
+    } else if (!strcmp(words[0], "index")) {
+        REQUIRE(2);
+        if (!site) site = &cfg->sites[0];
+        if (!words[1][0] || strchr(words[1], '/') || strchr(words[1], '\\') ||
+            copy_string(site->index, sizeof(site->index), words[1])) BAD_VALUE();
+    } else if (!strcmp(words[0], "cache_size")) {
+        REQUIRE(2);
+        if (!site) site = &cfg->sites[0];
+        if (parse_size(words[1], &site->cache_bytes)) BAD_VALUE();
+    } else if (!strcmp(words[0], "cache_file_max")) {
+        REQUIRE(2);
+        if (!site) site = &cfg->sites[0];
+        if (parse_size(words[1], &site->cache_file_max)) BAD_VALUE();
+    } else if (!strcmp(words[0], "cache_entries")) {
+        REQUIRE(2);
+        if (!site) site = &cfg->sites[0];
+        if (parse_uint(words[1], 1048576, &site->cache_entries)) BAD_VALUE();
+    } else if (!strcmp(words[0], "cache_revalidate")) {
+        REQUIRE(2);
+        if (!site) site = &cfg->sites[0];
+        if (parse_uint(words[1], 86400, &site->cache_revalidate)) BAD_VALUE();
+    } else if (!strcmp(words[0], "cache_max_age")) {
+        REQUIRE(2);
+        if (!site) site = &cfg->sites[0];
+        if (parse_uint(words[1], 31536000, &site->cache_max_age)) BAD_VALUE();
+    } else if (!strcmp(words[0], "header_timeout") || !strcmp(words[0], "backend_timeout")) {
+        unsigned *target;
+        REQUIRE(2);
+        if (!site) site = &cfg->sites[0];
+        target = words[0][0] == 'h' ? &site->header_timeout : &site->backend_timeout;
+        if (parse_uint(words[1], 86400, target) || !*target) BAD_VALUE();
+    } else if (!strcmp(words[0], "max_header")) {
+        REQUIRE(2);
+        if (!site) site = &cfg->sites[0];
+        if (parse_size(words[1], &site->max_header) || site->max_header < 1024) BAD_VALUE();
+    } else if (!strcmp(words[0], "max_body")) {
+        REQUIRE(2);
+        if (!site) site = &cfg->sites[0];
+        if (parse_size(words[1], &site->max_body)) BAD_VALUE();
+    } else if (!strcmp(words[0], "proxy") || !strcmp(words[0], "fastcgi") ||
+               !strcmp(words[0], "ws")) {
+        Route *route;
+        int kind = words[0][0] == 'f' ? 1 : (words[0][0] == 'w' ? 2 : 0);
+        REQUIRE(kind == 1 ? 4 : 3);
+        if (!site) site = &cfg->sites[0];
+        if (site->route_count == MF_MAX_ROUTES) FAIL("too many routes for this server block");
+        route = &site->routes[site->route_count++];
+        route->type = kind == 1 ? ROUTE_FASTCGI
+                                : (kind == 2 ? ROUTE_WS : ROUTE_PROXY);
+        if (words[1][0] != '/' || copy_string(route->prefix, sizeof(route->prefix), words[1]) ||
+            address_parse(words[2], &route->address)) BAD_VALUE();
+        if (kind == 1 && copy_string(route->script, sizeof(route->script), words[3])) BAD_VALUE();
+    } else {
+        FAIL("unknown directive");
+    }
+
+#undef FAIL
+#undef REQUIRE
+#undef BAD_VALUE
+#undef NEED_BLOCK
+    return 0;
+}
+
+/* ---------- validation ---------- */
+
+static int site_is_named(const Site *site) {
+    unsigned i;
+    for (i = 0; i < site->name_count; i++)
+        if (site->names[i].name[0]) return 1;
+    return 0;
+}
+
+static int validate(Parser *ps) {
+    Config *cfg = ps->cfg;
+    unsigned i, j;
+    /* Every site needs at least one listen or tls_listen address (the
+     * implicit site gets flat "listen"/"tls_listen" directives; blocks need
+     * their own). */
+    for (i = 0; i < cfg->site_count; i++) {
+        Site *site = &cfg->sites[i];
+        if (!site->listen_count && !site->tls_listen_count) {
+            set_error(ps->error, ps->error_len, ps->path, 0,
+                     "server block %u has no listen or tls_listen address", i);
+            return -1;
+        }
+        {
+            unsigned k;
+            for (k = 0; k < site->name_count; k++) {
+                const char *name = site->names[k].name;
+                if (!name[0]) continue; /* default_server sentinel */
+                if (name[0] == '*') {
+                    if (name[1] != '.' || !name[2] || strchr(name + 2, '.')) {
+                        set_error(ps->error, ps->error_len, ps->path, 0,
+                                 "wildcard server_name must be \"*.suffix\"");
+                        return -1;
+                    }
+                    site->names[k].is_wildcard = 1;
+                }
+            }
+        }
+        /* TLS directives must be backed by a TLS listener in the same scope:
+         * fail closed instead of silently ignoring a typo'd TLS setup. */
+        if ((site->tls_explicit & (MF_TLS_EXP_CERT | MF_TLS_EXP_KEY |
+                                   MF_TLS_EXP_MIN_VER | MF_TLS_EXP_ALPN |
+                                   MF_TLS_EXP_TICKETS | MF_TLS_EXP_CRL |
+                                   MF_TLS_EXP_OCSP)) &&
+            !site->tls_listen_count) {
+            int line = site->tls_first_line;
+            set_error(ps->error, ps->error_len, ps->path, line,
+                      "TLS directives require tls_listen in the same server scope");
+            return -1;
+        }
+        if (site->tls_listen_count) {
+            if (!site->tls_cert[0] || !site->tls_key[0]) {
+                int line = site->tls_listen_line[0];
+                if (site->tls_explicit & MF_TLS_EXP_CERT) line = site->tls_cert_line;
+                else if (site->tls_explicit & MF_TLS_EXP_KEY) line = site->tls_key_line;
+                set_error(ps->error, ps->error_len, ps->path, line,
+                          "tls_listen requires both tls_cert and tls_key");
+                return -1;
+            }
+            if (site->tls_min_minor != 2 && site->tls_min_minor != 3) {
+                set_error(ps->error, ps->error_len, ps->path,
+                          site->tls_min_line, "tls_min_version must be 1.2 or 1.3");
+                return -1;
+            }
+            if (site->tls_alpn[0] == 0) {
+                set_error(ps->error, ps->error_len, ps->path,
+                          site->tls_alpn_line, "empty tls_alpn list");
+                return -1;
+            }
+        }
+    }
+
+    /* Plaintext and TLS must never share one address: two SO_REUSEPORT
+     * sockets on the same IP:port would race and could expose plaintext or
+     * drop TLS handshakes. */
+    for (i = 0; i < cfg->site_count; i++) {
+        for (j = 0; j < cfg->site_count; j++) {
+            unsigned a, b;
+            for (a = 0; a < cfg->sites[i].tls_listen_count; a++) {
+                for (b = 0; b < cfg->sites[j].listen_count; b++) {
+                    if (address_equal(&cfg->sites[i].tls_listen[a],
+                                      &cfg->sites[j].listen[b])) {
+                        set_error(ps->error, ps->error_len, ps->path,
+                                  cfg->sites[i].tls_listen_line[a],
+                                  "tls_listen conflicts with plaintext listen "
+                                  "on the same address (sites %u and %u)", i, j);
+                        return -1;
+                    }
+                }
+            }
+        }
+    }
+
+    /* Duplicate listen+port across sites: allowed when the sites are
+     * disambiguated by server_name (name vhosts). Two unnamed sites
+     * sharing a port is ambiguous (the first one wins by config order,
+     * which is never what an author means) and stays an error. The
+     * implicit flat site (sites[0] with site_implicit set) may share a
+     * port with named blocks: it acts as that port's default. The same
+     * rule applies to tls_listen (SNI name vhosts). */
+    for (i = 0; i < cfg->site_count; i++) {
+        for (j = i + 1; j < cfg->site_count; j++) {
+            unsigned a, b;
+            int shares_plain = 0, shares_tls = 0;
+            int plain_line = 0, tls_line = 0;
+            for (a = 0; a < cfg->sites[i].listen_count; a++) {
+                for (b = 0; b < cfg->sites[j].listen_count; b++) {
+                    if (address_equal(&cfg->sites[i].listen[a],
+                                      &cfg->sites[j].listen[b])) {
+                        shares_plain = 1;
+                        plain_line = cfg->sites[i].listen_line[a];
+                    }
+                }
+            }
+            for (a = 0; a < cfg->sites[i].tls_listen_count; a++) {
+                for (b = 0; b < cfg->sites[j].tls_listen_count; b++) {
+                    if (address_equal(&cfg->sites[i].tls_listen[a],
+                                      &cfg->sites[j].tls_listen[b])) {
+                        shares_tls = 1;
+                        tls_line = cfg->sites[i].tls_listen_line[a];
+                    }
+                }
+            }
+            if (!shares_plain && !shares_tls) continue;
+            {
+                int named_i = site_is_named(&cfg->sites[i]);
+                int named_j = site_is_named(&cfg->sites[j]);
+                int implicit_i = cfg->site_implicit && i == 0;
+                int implicit_j = cfg->site_implicit && j == 0;
+                if ((named_i && named_j) || implicit_i || implicit_j) continue;
+                if (shares_plain) {
+                    set_error(ps->error, ps->error_len, ps->path, plain_line,
+                              "sites %u and %u share a listen address without "
+                              "server_name disambiguation", i, j);
+                    return -1;
+                }
+                set_error(ps->error, ps->error_len, ps->path, tls_line,
+                          "sites %u and %u share a tls_listen address without "
+                          "server_name disambiguation", i, j);
+                return -1;
+            }
+        }
+    }
+    return 0;
+}
+
+/* ---------- config loading ---------- */
+
+int config_load(const char *path, Config *cfg, char *error, size_t error_len) {
+    FILE *file;
+    char line[4096];
+#ifndef PATH_MAX
+#define PATH_MAX 4096
+#endif
+    char abs_path[PATH_MAX]; /* glibc FORTIFY requires >= PATH_MAX for realpath */
+    const char *resolve_path = path;
+    Parser ps;
+    int line_no = 0;
+    file = fopen(path, "rb");
+    if (!file) {
+        snprintf(error, error_len, "%s: %s", path, strerror(errno));
+        return -1;
+    }
+    /* Resolve the config file's own location so that relative paths written
+     * in it (root, FastCGI script, unix socket) join against an absolute
+     * directory regardless of the process working directory. */
+    if (realpath(path, abs_path)) resolve_path = abs_path;
+    ps.cfg = cfg;
+    ps.path = path;
+    ps.error = error;
+    ps.error_len = error_len;
+    ps.cur = NULL;
+    ps.in_block = 0;
+    ps.block_line = 0;
+    ps.depth = 0;
+    ps.line_no = 0;
+    while (fgets(line, sizeof(line), file)) {
+        char *words[5];
+        int n;
+        size_t len = strlen(line);
+        line_no++;
+        ps.line_no = line_no;
+        if (len == sizeof(line) - 1 && line[len - 1] != '\n') {
+            set_error(error, error_len, path, line_no, "line too long");
+            fclose(file);
+            return -1;
+        }
+        /* Brace handling: "server {" opens a block, "}" closes it. Only
+         * one nesting level is supported (blocks cannot nest). */
+        {
+            char *brace = strchr(line, '{');
+            char *close = strchr(line, '}');
+            if (brace && (!close || brace < close)) {
+                char *p = brace;
+                *p = 0;
+                {
+                    char *end = brace;
+                    while (end > line && (end[-1] == ' ' || end[-1] == '\t' ||
+                                          end[-1] == '\r'))
+                        *--end = 0;
+                }
+                n = split_line(line, words, 4);
+                if (n != 1 || strcmp(words[0], "server")) {
+                    set_error(error, error_len, path, line_no,
+                             "only \"server {\" blocks are supported");
+                    fclose(file);
+                    return -1;
+                }
+                if (cfg->site_count >= MF_MAX_SITES) {
+                    set_error(error, error_len, path, line_no,
+                             "too many server blocks (max %d)", MF_MAX_SITES);
+                    fclose(file);
+                    return -1;
+                }
+                if (ps.depth) {
+                    set_error(error, error_len, path, line_no,
+                             "server blocks cannot nest");
+                    fclose(file);
+                    return -1;
+                }
+                cfg->sites[cfg->site_count] = cfg->sites[0]; /* inherit defaults */
+                cfg->sites[cfg->site_count].names[0].is_default = 0;
+                cfg->sites[cfg->site_count].name_count = 0;
+                cfg->sites[cfg->site_count].listen_count = 0;
+                cfg->sites[cfg->site_count].tls_listen_count = 0;
+                cfg->sites[cfg->site_count].route_count = 0;
+                /* TLS material/policy values are inherited from global
+                 * defaults, but listen/TLS-explicit markers belong to the
+                 * block's own scope only. */
+                cfg->sites[cfg->site_count].tls_explicit = 0;
+                cfg->sites[cfg->site_count].tls_cert_line = 0;
+                cfg->sites[cfg->site_count].tls_key_line = 0;
+                cfg->sites[cfg->site_count].tls_crl_line = 0;
+                cfg->sites[cfg->site_count].tls_ocsp_line = 0;
+                cfg->sites[cfg->site_count].tls_min_line = 0;
+                cfg->sites[cfg->site_count].tls_alpn_line = 0;
+                cfg->sites[cfg->site_count].tls_tickets_line = 0;
+                cfg->sites[cfg->site_count].tls_first_line = 0;
+                cfg->site_count++;
+                ps.cur = &cfg->sites[cfg->site_count - 1];
+                ps.in_block = 1;
+                ps.block_line = line_no;
+                ps.depth = 1;
+                continue;
+            }
+            if (close) {
+                int closes = 0;
+                char *p = close;
+                while ((p = strchr(p, '}'))) { closes++; p++; }
+                if (!ps.cur || ps.depth < 1) {
+                    set_error(error, error_len, path, line_no,
+                             "unexpected '}' (no open server block)");
+                    fclose(file);
+                    return -1;
+                }
+                if (closes != 1) {
+                    set_error(error, error_len, path, line_no,
+                             "server block must close with a single '}' on its own line");
+                    fclose(file);
+                    return -1;
+                }
+                {
+                    char *p2 = line;
+                    while (*p2 == ' ' || *p2 == '\t') p2++;
+                    if (*p2 != '}') {
+                        set_error(error, error_len, path, line_no,
+                                 "stray content before '}'");
+                        fclose(file);
+                        return -1;
+                    }
+                    p2++;
+                    while (*p2 == ' ' || *p2 == '\t' || *p2 == '\r' || *p2 == '\n') p2++;
+                    if (*p2 && *p2 != '#') {
+                        set_error(error, error_len, path, line_no,
+                                 "stray content after '}'");
+                        fclose(file);
+                        return -1;
+                    }
+                }
+                ps.depth = 0;
+                ps.cur = NULL;
+                ps.in_block = 0;
+                continue;
+            }
+        }
+        n = split_line(line, words, 5);
+        if (n < 0) {
+            set_error(error, error_len, path, line_no, "invalid quoting or too many fields");
+            fclose(file);
+            return -1;
+        }
+        if (!n) continue;
+        if (apply_directive(&ps, words, n)) {
+            fclose(file);
+            return -1;
+        }
+    }
+    if (ferror(file)) {
+        snprintf(error, error_len, "%s: read failed", path);
+        fclose(file);
+        return -1;
+    }
+    fclose(file);
+    if (ps.cur) {
+        set_error(error, error_len, path, ps.block_line, "unterminated server block");
+        return -1;
+    }
+    /* A config made ONLY of server { } blocks leaves the pre-seeded
+     * implicit flat site (sites[0], the defaults template) empty: drop
+     * it so block indices start at 0 and the admin plane lists only real
+     * sites. Flat and mixed confs keep sites[0] as the implicit default
+     * site (it carries the flat listen/root directives). */
+    if (cfg->site_implicit && cfg->site_count > 1 &&
+        !cfg->sites[0].listen_count && !cfg->sites[0].tls_listen_count &&
+        !cfg->sites[0].name_count && !cfg->sites[0].route_count) {
+        memmove(&cfg->sites[0], &cfg->sites[1],
+                (cfg->site_count - 1) * sizeof(cfg->sites[0]));
+        cfg->site_count--;
+    }
+    if (validate(&ps)) return -1;
+    /* Relative paths resolve against the config file's directory. */
+    {
+        unsigned i;
+        for (i = 0; i < cfg->site_count; i++) {
+            Site *site = &cfg->sites[i];
+            if (resolve_relative(site->root, sizeof(site->root), resolve_path)) {
+                snprintf(error, error_len, "document root path is too long");
+                return -1;
+            }
+            {
+                struct { char *field; size_t cap; int line; const char *name; } tf[4];
+                unsigned t;
+                tf[0].field = site->tls_cert; tf[0].cap = sizeof(site->tls_cert);
+                tf[0].line = site->tls_cert_line; tf[0].name = "tls_cert";
+                tf[1].field = site->tls_key; tf[1].cap = sizeof(site->tls_key);
+                tf[1].line = site->tls_key_line; tf[1].name = "tls_key";
+                tf[2].field = site->tls_crl; tf[2].cap = sizeof(site->tls_crl);
+                tf[2].line = site->tls_crl_line; tf[2].name = "tls_crl";
+                tf[3].field = site->tls_ocsp_staple;
+                tf[3].cap = sizeof(site->tls_ocsp_staple);
+                tf[3].line = site->tls_ocsp_line; tf[3].name = "tls_ocsp_staple";
+                for (t = 0; t < 4; t++) {
+                    if (!tf[t].field[0]) continue;
+                    if (resolve_relative(tf[t].field, tf[t].cap, resolve_path)) {
+                        set_error(error, error_len, path,
+                                  tf[t].line ? tf[t].line : site->tls_listen_line[0],
+                                  "%s path is too long", tf[t].name);
+                        return -1;
+                    }
+                }
+                if (site->tls_listen_count) {
+                    for (t = 0; t < 4; t++) {
+                        int line;
+                        if (!tf[t].field[0]) continue;
+                        line = tf[t].line ? tf[t].line : site->tls_listen_line[0];
+                        if (access(tf[t].field, R_OK) != 0) {
+                            set_error(error, error_len, path, line,
+                                      "%s: %s: %s", tf[t].name, tf[t].field,
+                                      strerror(errno));
+                            return -1;
+                        }
+                    }
+                }
+            }
+            {
+                unsigned r;
+                for (r = 0; r < site->route_count; r++) {
+                    Route *route = &site->routes[r];
+                    if (route->type == ROUTE_FASTCGI && route->script[0]) {
+                        if (resolve_relative(route->script, sizeof(route->script),
+                                             resolve_path)) {
+                            snprintf(error, error_len,
+                                     "fastcgi script path is too long");
+                            return -1;
+                        }
+                        /* php-fpm rejects SCRIPT_FILENAME values that still
+                         * contain ".." components ("Primary script unknown"),
+                         * so collapse them before the path reaches a backend. */
+                        if (!path_normalize(route->script)) {
+                            snprintf(error, error_len,
+                                     "fastcgi script path escapes its root");
+                            return -1;
+                        }
+                    }
+                    if (route->address.is_unix && route->address.path[0] &&
+                        !is_absolute(route->address.path) &&
+                        resolve_relative(route->address.path, sizeof(route->address.path),
+                                         resolve_path)) {
+                        snprintf(error, error_len, "unix socket path is too long");
+                        return -1;
+                    }
+                }
+            }
+        }
+    }
+    return 0;
+}
+
+Route *config_route(const Site *site, const char *path) {
+    const Route *best = NULL;
+    size_t best_len = 0;
+    unsigned i;
+    for (i = 0; i < site->route_count; i++) {
+        size_t len = strlen(site->routes[i].prefix);
+        if (len > best_len && !strncmp(path, site->routes[i].prefix, len)) {
+            best = &site->routes[i];
+            best_len = len;
+        }
+    }
+    return (Route *)best;
+}
