@@ -1,0 +1,3 @@
+User-agent: *
+Disallow: /env
+# No robots were harmed in the making of this guestbook. 1996 called.
