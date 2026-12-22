@@ -1,0 +1,138 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#07070c">
+  <title>MF Chat — WebSocket rooms</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0' stop-color='%238b5cf6'/%3E%3Cstop offset='1' stop-color='%2322d3ee'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='64' height='64' rx='16' fill='url(%23g)'/%3E%3Cpath d='M18 22h22a6 6 0 0 1 6 6v8a6 6 0 0 1-6 6H30l-8 7v-7h-4a4 4 0 0 1-4-4V26a4 4 0 0 1 4-4z' fill='%2307070c'/%3E%3Ccircle cx='24' cy='32' r='2.5' fill='%2322d3ee'/%3E%3Ccircle cx='32' cy='32' r='2.5' fill='%23c4b5fd'/%3E%3Ccircle cx='40' cy='32' r='2.5' fill='%23f472b6'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <div class="backdrop" aria-hidden="true">
+    <span class="blob b1"></span>
+    <span class="blob b2"></span>
+    <span class="blob b3"></span>
+    <span class="grain"></span>
+  </div>
+
+  <div class="app">
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-mark">
+          <svg viewBox="0 0 64 64" aria-hidden="true"><rect width="64" height="64" rx="18" fill="url(#bg1)"/><path d="M18 22h22a6 6 0 0 1 6 6v8a6 6 0 0 1-6 6H30l-8 7v-7h-4a4 4 0 0 1-4-4V26a4 4 0 0 1 4-4z" fill="#07070c"/><circle cx="24" cy="32" r="2.5" fill="#22d3ee"/><circle cx="32" cy="32" r="2.5" fill="#c4b5fd"/><circle cx="40" cy="32" r="2.5" fill="#f472b6"/><defs><linearGradient id="bg1" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#8b5cf6"/><stop offset="1" stop-color="#22d3ee"/></linearGradient></defs></svg>
+        </div>
+        <div>
+          <div class="brand-name">MF<span>CHAT</span></div>
+          <div class="brand-sub">WebSocket rooms · raw frames</div>
+        </div>
+      </div>
+
+      <div class="status-card" id="statusCard" data-state="connecting">
+        <span class="status-dot"></span>
+        <div class="status-copy">
+          <strong id="statusText">Connecting…</strong>
+          <small id="statusSub">ws://localhost/ws</small>
+        </div>
+        <span class="latency" id="latency"></span>
+      </div>
+
+      <section class="side-block">
+        <h3>Rooms</h3>
+        <div id="roomChips" class="room-chips"></div>
+      </section>
+
+      <section class="side-block">
+        <h3>Display name</h3>
+        <form id="nameForm" class="name-form">
+          <input id="nameInput" maxlength="20" minlength="2" placeholder="Your name" aria-label="Display name">
+          <button type="submit" class="mini-btn">Save</button>
+        </form>
+      </section>
+
+      <section class="side-block grow">
+        <h3>Online <span id="userCount" class="count">0</span></h3>
+        <ul id="userList" class="user-list"></ul>
+      </section>
+
+      <footer class="side-foot">
+        <div class="stat"><span>Protocol</span><b>RFC 6455</b></div>
+        <div class="stat"><span>Handshake</span><b>C · SHA-1</b></div>
+        <div class="stat"><span>Frame backend</span><b>Node · raw TCP</b></div>
+      </footer>
+    </aside>
+
+    <main class="chat">
+      <header class="chat-head">
+        <div class="room-title">
+          <span class="hash">#</span>
+          <h1 id="roomTitle">lobby</h1>
+          <span class="topic" id="roomTopic">Everyone welcome</span>
+        </div>
+        <div class="head-actions">
+          <span class="pill" id="headCount">0 online</span>
+          <button id="switchBtn" class="ghost-btn" type="button">Switch room</button>
+        </div>
+      </header>
+
+      <div class="messages-wrap" id="messagesWrap">
+        <div id="messages" class="messages" aria-live="polite"></div>
+        <button id="jumpBtn" class="jump-btn hidden" type="button">↓ Jump to latest</button>
+        <div id="typing" class="typing hidden" aria-live="polite">
+          <span class="typing-dots"><i></i><i></i><i></i></span>
+          <span id="typingText"></span>
+        </div>
+      </div>
+
+      <form id="composer" class="composer" autocomplete="off">
+        <div class="emoji-row" id="emojiRow"></div>
+        <div class="composer-box">
+          <textarea id="input" rows="1" maxlength="2000" placeholder="Message #lobby…" aria-label="Message"></textarea>
+          <button id="sendBtn" type="submit" class="send-btn" aria-label="Send message">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3.4 20.4 21.8 12 3.4 3.6l2.9 6.9 9.1 1.5-9.1 1.5-2.9 6.9z"/></svg>
+          </button>
+        </div>
+        <div class="composer-foot">
+          <span id="hint">Enter to send · Shift+Enter for a new line</span>
+          <span id="charCount">0 / 2000</span>
+        </div>
+      </form>
+    </main>
+  </div>
+
+  <div id="joinModal" class="modal" role="dialog" aria-modal="true" aria-labelledby="joinTitle">
+    <div class="modal-card">
+      <div class="modal-glow" aria-hidden="true"></div>
+      <div class="brand modal-brand">
+        <div class="brand-mark small">
+          <svg viewBox="0 0 64 64" aria-hidden="true"><rect width="64" height="64" rx="18" fill="url(#bg2)"/><path d="M18 22h22a6 6 0 0 1 6 6v8a6 6 0 0 1-6 6H30l-8 7v-7h-4a4 4 0 0 1-4-4V26a4 4 0 0 1 4-4z" fill="#07070c"/><circle cx="24" cy="32" r="2.5" fill="#22d3ee"/><circle cx="32" cy="32" r="2.5" fill="#c4b5fd"/><circle cx="40" cy="32" r="2.5" fill="#f472b6"/><defs><linearGradient id="bg2" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#8b5cf6"/><stop offset="1" stop-color="#22d3ee"/></linearGradient></defs></svg>
+        </div>
+        <div>
+          <div class="brand-name">MF<span>CHAT</span></div>
+          <div class="brand-sub">WebSocket demo app</div>
+        </div>
+      </div>
+      <h2 id="joinTitle">Join the conversation</h2>
+      <p class="modal-lede">The C server terminates the RFC 6455 handshake with SHA-1 + base64, then tunnels frames to a zero-dependency Node backend.</p>
+      <form id="joinForm" class="join-form">
+        <label class="field">
+          <span>Display name</span>
+          <input id="joinName" maxlength="20" minlength="2" placeholder="e.g. Ada" required>
+        </label>
+        <div class="field">
+          <span>Pick a room</span>
+          <div id="joinRooms" class="join-rooms"></div>
+        </div>
+        <button type="submit" class="primary-btn">
+          <span id="joinBtnLabel">Enter #lobby</span>
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h13m0 0-5-5m5 5-5 5"/></svg>
+        </button>
+      </form>
+      <p class="modal-foot">No account · no npm · no bundled WebSocket library</p>
+    </div>
+  </div>
+
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+  <script src="app.js"></script>
+</body>
+</html>
