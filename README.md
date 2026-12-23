@@ -1,10 +1,11 @@
 # Minnow
 
 A small, fast, event-driven web server: static file hosting (HTTP or HTTPS
-with TLS 1.2/1.3, SNI, ALPN and session tickets; built-in mbedTLS or OpenSSL
-backend) plus app-server offloading (PHP via FastCGI, Node/apps via HTTP
-reverse proxy or WebSocket tunnel, SSE streaming passthrough). Linux-first
-(epoll + sendfile), with `_WIN32` guards kept for a future Windows build.
+with TLS 1.2/1.3, SNI, ALPN, session tickets and post-quantum ML-KEM groups;
+built-in mbedTLS or OpenSSL backend) plus app-server offloading (PHP via
+FastCGI, Node/apps via HTTP reverse proxy or WebSocket tunnel, SSE streaming
+passthrough). Linux-first (epoll + sendfile), with `_WIN32` guards kept for a
+future Windows build.
 
 ## Build
 
@@ -13,21 +14,29 @@ reverse proxy or WebSocket tunnel, SSE streaming passthrough). Linux-first
     make TLS_BACKEND=openssl OPENSSL_PREFIX=/path/to/openssl
                                 # -> link a non-system OpenSSL (adds -I/-L + RUNPATH)
     make test                   # full suite (needs node + python3 + openssl CLI)
+    make test-pq                # ML-KEM known-answer tests (NIST ACVP subset)
+    make test-dsa               # ML-DSA known-answer tests (NIST ACVP subset)
     make run                    # build and run with ./webserver.conf
     make clean
 
 The default build vendors mbedTLS with a minimal server-only profile (TLS 1.2
-+ 1.3, AEAD suites, X25519/P-256/P-384) and links it statically (binary
-~680 KiB, ~582 KiB stripped, no shared TLS libraries). `TLS_BACKEND=openssl`
-drops the vendored archive and links OpenSSL dynamically (binary ~139 KiB,
-~122 KiB stripped with OpenSSL 4.1.1, plus `libssl`/`libcrypto`; verified
-against system OpenSSL 3.0.13 and OpenSSL 4.1.1 via `OPENSSL_PREFIX`). Both
-builds implement the same `src/tls_api.h`
-contract and pass the same test suite. Switching `TLS_BACKEND` (or
-`OPENSSL_PREFIX`) always rebuilds/relinks (`make TLS_BACKEND=...`).
-OpenSSL ≥ 3.5 provides native ML-KEM/ML-DSA/hybrid groups and 4.x adds ECH,
-QUIC server and DTLS 1.3; those are available for future work, while the
-current profile still pins the classical groups and suites listed below.
++ 1.3, AEAD suites, classical + patched ML-KEM groups) and links it statically
+(binary ~703 KiB, ~602 KiB stripped, no shared TLS libraries).
+`TLS_BACKEND=openssl` drops the vendored archive and links OpenSSL dynamically
+(binary ~139 KiB, ~122 KiB stripped with OpenSSL 4.1.1, plus
+`libssl`/`libcrypto`; verified against system OpenSSL 3.0.13 and OpenSSL 4.1.1
+via `OPENSSL_PREFIX`). Both builds implement the same `src/tls_api.h` contract
+and pass the same test suite.
+Switching `TLS_BACKEND` (or `OPENSSL_PREFIX`) always rebuilds/relinks
+(`make TLS_BACKEND=...`).
+
+The transport-free post-quantum primitives (FIPS 203 ML-KEM, FIPS 204 ML-DSA,
+Keccak/SHAKE) live under `src/crypto/`; they are KAT-tested independently and
+only the objects a backend needs are linked (OpenSSL uses its native
+implementations, including ML-DSA). OpenSSL ≥ 3.5 enables native PQ groups and
+dual-certificate ML-DSA authentication; older OpenSSL builds and mbedTLS keep
+classical TLS fully working and capability-gate PQ features fail-closed. See
+[Post-quantum TLS](#post-quantum-tls) below.
 
 Sources are plain C11 + one GAS assembly file (`src/header_end_x86_64.S`,
 an SSE2 CRLFCRLF header scanner, fuzz-verified against the C fallback).
@@ -106,13 +115,20 @@ file's directory, and are validated fail-closed with line-numbered errors:
     tls_tickets 1               # default 1; 0 disables all resumption
     tls_crl crl.pem             # PEM/DER CRL loaded into the verify store
     tls_ocsp_staple ocsp.der    # static DER OCSP response (OpenSSL backend)
+    tls_cert_pq certs/pq.crt    # optional ML-DSA dual cert (OpenSSL >= 3.5)
+    tls_key_pq certs/pq.key     # required with tls_cert_pq; pair must match
 
 `tls_listen` requires both `tls_cert` and `tls_key` in the same scope; cert
-and key are loaded before fork and checked to match. Encrypted private keys,
-missing/malformed files, malformed CRLs, ALPN protocols other than
-`http/1.1`, and TLS directives without `tls_listen` abort startup. Directives
-for features not implemented yet fail closed too (`tls_cert_pq`, `tls_key_pq`,
-`tls_sct`, `tls_early_data 1`, `tls_ech_config`, `tls_ech_key`).
+and key are loaded before fork and checked to match. `tls_cert_pq` and
+`tls_key_pq` are optional and must be specified together with the classical
+pair (dual-certificate mode); missing/malformed/encrypted/wrong-type
+(non-ML-DSA) material, mismatched PQ cert/key and a lone PQ directive abort
+startup. Config errors name the file and line, and relative paths resolve
+against the config file's directory. Encrypted private keys, missing files,
+malformed CRLs, ALPN protocols other than `http/1.1`, and TLS directives
+without `tls_listen` abort startup. Directives for features not implemented
+yet fail closed too (`tls_sct`, `tls_early_data 1`, `tls_ech_config`,
+`tls_ech_key`).
 
 Protocol profile (fixed, explicit preference order, never library defaults):
 
@@ -120,7 +136,13 @@ Protocol profile (fixed, explicit preference order, never library defaults):
   ChaCha20-Poly1305-SHA256.
 - **TLS 1.2 suites**: ECDHE-ECDSA/RSA with AES-256-GCM-SHA384,
   AES-128-GCM-SHA256, ChaCha20-Poly1305-SHA256. No CBC, static-RSA or DHE.
-- **Groups**: X25519, P-256, P-384 (P-521 and FFDHE rejected).
+- **Groups (TLS 1.3, preference order)**: RFC 10024 hybrids
+  `X25519MLKEM768` (0x11EC, preferred/default when the client offers it),
+  `SecP256r1MLKEM768` (0x11EB), `SecP384r1MLKEM1024` (0x11ED); classical
+  `X25519`, `P-256`, `P-384` (always retained); draft-ietf-tls-mlkem raw
+  groups `MLKEM768` (0x0201), `MLKEM512` (0x0200), `MLKEM1024` (0x0202).
+  P-521, FFDHE and unlisted groups are rejected. TLS 1.2 uses classical
+  groups only.
 - **ALPN**: server preference `http/1.1`; a client offering no overlap gets a
   fatal `no_application_protocol` alert (RFC 7301).
 - **SNI**: each `tls_listen` socket picks the site's certificate by exact
@@ -136,6 +158,43 @@ Protocol profile (fixed, explicit preference order, never library defaults):
   (connection closed; a global 1.3 config sends a protocol_version alert at
   handshake). TLS 1.1 and below are always refused.
 
+### Post-quantum TLS
+
+PQ key exchange and authentication are capability-gated per backend and
+reported in the startup line (`pq_kex=0|1, pq_auth=0|1`):
+
+| Backend | PQ groups (hybrid + raw ML-KEM) | ML-DSA dual-cert auth | OCSP staple |
+|---|---|---|---|
+| mbedTLS 3.6.5 (vendored, patched) | yes — ML-KEM proven via `src/crypto/` | no — PQ cert/key config fails closed at startup | no — fails closed |
+| OpenSSL < 3.5 (tested 3.0.13) | no — classical fallback; PQ-only clients rejected | no — PQ cert/key config fails closed at startup | yes |
+| OpenSSL ≥ 3.5 (tested 4.1.1) | yes — native OpenSSL | yes — native ML-DSA dual-cert selection | yes |
+
+- **ML-KEM groups**: the three RFC 10024 hybrids and three raw ML-KEM groups
+  above are advertised by default on capable backends without dropping any
+  classical group. Wire shares follow RFC 10024 (for X25519MLKEM768, ML-KEM
+  ek/ciphertext precedes the X25519 share; secrets are ML-KEM ‖ X25519) and
+  draft-ietf-tls-mlkem (raw ek/ciphertext only). Clients sending malformed
+  share lengths, invalid ML-KEM encapsulation keys or unsupported-only groups
+  are rejected (`illegal_parameter`/`handshake_failure`); HRR works for large
+  hybrid/raw shares. The raw ML-KEM groups are still a working-group draft,
+  so their wire values are isolated in `src/crypto/kem_ml.h`.
+- **ML-DSA auth**: configure a classical cert/key pair plus an ML-DSA
+  (44/65/87) cert/key pair via `tls_cert_pq`/`tls_key_pq`. The server offers
+  both and selects the ML-DSA certificate when the client's
+  `signature_algorithms` accept it, otherwise the classical certificate;
+  TLS 1.2 and non-ML-DSA clients keep using the classical cert. Only the
+  OpenSSL ≥ 3.5 backend implements this natively; mbedTLS has no ML-DSA
+  support, so PQ auth fails closed at startup there (KEM groups still work).
+- **mbedTLS patch**: vendored upstream files remain pristine. The small
+  build-time patch in `third-party/mbedTLS/patches/` is applied to a staged
+  copy under `third-party/mbedTLS/objs/src/` and drives ML-KEM key shares and
+  TLS 1.3 secret derivation using the transport-free primitives in
+  `src/crypto/` (shared with future QUIC work).
+- **SLH-DSA deferred**: FIPS 205 SLH-DSA signatures are 7.8–49.9 KB (and
+  CertificateVerify alone can exceed an entire TLS record budget), which
+  would bloat every handshake/certificate chain and break naive large-cert
+  paths; it is out of scope until certificate compression (Phase 5) exists.
+
 Backend differences are capability-gated, not config-level:
 
 - **mbedTLS 3.6.5 (default, vendored static)**: all of the above; no
@@ -148,8 +207,8 @@ Backend differences are capability-gated, not config-level:
   both TLS 1.2 and 1.3, and an 80-byte shared ticket key set before fork. CRL
   is added to the certificate store. OpenSSL 4.x requires the OCSP-stapled
   leaf to be CA-signed (it refuses to staple self-signed certs). Native
-  ML-KEM/ML-DSA/hybrid-group APIs exist in OpenSSL ≥ 3.5 and ECH/QUIC in 4.x,
-  but post-quantum TLS is not wired into the server yet.
+  ML-KEM/ML-DSA groups and signatures are wired under a compile-time
+  OpenSSL ≥ 3.5 guard.
 
 All client I/O — static files (via `pread()` chunks over TLS), proxied
 bodies, SSE streams and WebSocket tunnels — goes through the same encrypted
@@ -264,8 +323,10 @@ against a server on `127.0.0.1:18091`.
 
 ## Testing
 
-`make test` runs `test/run_tests.sh` (81 checks with the default mbedTLS
-backend, 83 with `TLS_BACKEND=openssl`): it starts a Node proxy backend, a
+`make test` runs `test/run_tests.sh` (105 checks with the default mbedTLS
+backend, 94 with `TLS_BACKEND=openssl` on OpenSSL 3.0.13, 117 on OpenSSL
+4.1.1 when a PQ-capable OpenSSL 3.5+ CLI is available; the extra checks are
+backend-aware): it starts a Node proxy backend, a
 Python FastCGI responder, the Node WebSocket chat backend and a Python SSE
 backend from `test/`, runs the server on `127.0.0.1:18080` with
 proxy/fastcgi/ws routes, and checks static serving, 304/HEAD, traversal
@@ -281,7 +342,8 @@ strict_host 421 semantics on 18090/18092.
 
 The TLS section runs `test/tls_probe.py` against name-vhost HTTPS listeners
 using the fixtures in `test/tls/` (ECDSA alpha, RSA beta, wildcard, encrypted
-key, CRL, OCSP response): TLS 1.2/1.3 handshakes, all six
+key, CRL, OCSP response, ML-DSA-65 `pq.crt`/`pq.key`, mismatch/encrypted PQ
+keys): TLS 1.2/1.3 handshakes, all six
 TLS 1.2 suites and all three TLS 1.3 suites, server cipher preference, groups
 X25519/P-256/P-384 (P-521 rejected), CBC/static-RSA/DHE/TLS-1.1 rejection,
 SNI cert selection incl. wildcard/default/no-SNI, ALPN preference and fatal
@@ -292,11 +354,23 @@ proxy/WebSocket/SSE routes against the live backends, relative config-dir
 path resolution, valid/invalid CRL, OCSP stapling (OpenSSL) or fail-closed
 OCSP (mbedTLS), and fail-closed startup checks for invalid/encrypted
 material, mismatched cert/key, missing files and every rejected TLS
-directive. The script needs `openssl` CLI in addition to node/python3. Run it
+directive. PQ coverage adds capability-gating checks (mbedTLS KEM-only,
+OpenSSL 4.1.1 KEM+ML-DSA, 3.0.13 fail-closed), all six hybrid/raw ML-KEM
+groups plus retained classical groups, default hybrid preference, HRR,
+unsupported-group rejection, malformed key-share `illegal_parameter` probes,
+TLS 1.2 rejection of PQ-only groups, dual-cert ML-DSA vs classical selection
+with SNI isolation, relative PQ path resolution, and fail-closed wrong-type/
+mismatched/encrypted/malformed PQ material. `make test-pq` and
+`make test-dsa` run the reduced NIST ACVP KAT subsets (42 ML-KEM and 79
+ML-DSA checks across all parameter sets). The script needs `openssl` CLI in
+addition to node/python3; PQ negotiation/dual-cert tests use a PQ-capable
+OpenSSL 3.5+ CLI (the suite finds one on PATH or at
+`$HOME/.local/bin/openssl`, and prints a skip notice if none exists). Run it
 against both builds with:
 
     make TLS_BACKEND=mbedtls && make test
     make TLS_BACKEND=openssl && make test
+    make TLS_BACKEND=openssl OPENSSL_PREFIX=$HOME/.local/openssl-4.1.1 && make test
 
 ## Sample applications
 
@@ -360,8 +434,14 @@ at these rates. Idle keep-alive connections are reaped after
 - One upstream connection per client request (no upstream connection pool).
 - Backend addresses must be literal IPs; no DNS resolution.
 - HTTP/1.x only (no HTTP/2 or HTTP/3); built-in TLS 1.2/1.3 uses the fixed
-  AES-256/128-GCM and ChaCha20-Poly1305 suites and X25519/P-256/P-384 groups
-  only.
+  AES-256/128-GCM and ChaCha20-Poly1305 suites. TLS 1.3 key exchange uses the
+  fixed group order above (hybrid/raw ML-KEM plus X25519/P-256/P-384,
+  capability-gated); TLS 1.2 keeps the classical groups only.
+- Post-quantum authentication (`tls_cert_pq`/`tls_key_pq`) requires the
+  OpenSSL ≥ 3.5 backend; mbedTLS and older OpenSSL fail closed at startup.
+  Raw ML-KEM groups follow a working-group draft (values isolated in
+  `src/crypto/kem_ml.h`). SLH-DSA is deferred until certificate compression
+  (very large signatures/handshakes).
 - Client-certificate (mTLS) enforcement is not wired yet: `tls_crl` is parsed
   into the verify store and malformed CRLs fail startup, but no client
   certificate is required yet. `tls_ocsp_staple` is a static DER file
