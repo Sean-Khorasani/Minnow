@@ -22,6 +22,7 @@ typedef struct {
     size_t used;              /* bytes buffered in buf */
     size_t rate;              /* bytes per permutation (136/72/168/104) */
     unsigned char dsbyte;     /* domain padding byte (0x06 SHA3, 0x1F SHAKE) */
+    size_t sq;                /* squeeze cursor: bytes drawn from current block */
 } Keccak;
 
 void keccak_init(Keccak *ctx, size_t rate, unsigned char dsbyte);
@@ -29,6 +30,16 @@ void keccak_update(Keccak *ctx, const void *data, size_t len);
 /* Squeeze `outlen` bytes of (XOF) output. For SHA3 call with the fixed
  * digest size (32/64); for SHAKE any length. */
 void keccak_final(Keccak *ctx, unsigned char *out, size_t outlen);
+
+/* Streaming XOF interface for sampling loops that need unbounded output
+ * (e.g., ML-KEM SampleNTT rejection): keccak_pad() applies the domain
+ * padding and finalizes the absorb; keccak_squeeze() then draws output
+ * bytes from the sponge on demand, any number of times — the stream is
+ * continuous across calls (a squeeze cursor tracks position, permuting
+ * whenever a rate-block boundary is crossed). After keccak_pad() only
+ * squeeze — do not update again. */
+void keccak_pad(Keccak *ctx);
+void keccak_squeeze(Keccak *ctx, unsigned char *out, size_t outlen);
 
 void sha3_256(const void *in, size_t len, unsigned char out[32]);
 void sha3_512(const void *in, size_t len, unsigned char out[64]);
