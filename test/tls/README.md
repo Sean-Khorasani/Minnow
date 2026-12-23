@@ -15,6 +15,9 @@ depend on generating CA/CRL/OCSP material at test time; valid to 2036).
 | `ocsp-ca.crt` / `ocsp-ca.key` | Test CA (`CN=mfws OCSP Test CA`) issuing the OCSP leaf + signing the OCSP response |
 | `ocsp.crt` / `ocsp.key` | ECDSA P-256 leaf cert+key signed by `ocsp-ca` (CN/SAN `alpha.local`); used for OCSP stapling (OpenSSL 4.x refuses to staple self-signed certs) |
 | `ocsp.resp` | Real DER OCSP "good" response for `ocsp.crt`, signed by `ocsp-ca` |
+| `pq.crt` / `pq.key` | ML-DSA-65 self-signed cert+key, CN/SAN `alpha.local` (OpenSSL 3.5+ backend dual-cert auth) |
+| `pq2.key` | Second ML-DSA-65 private key (mismatched with `pq.crt`; startup must fail closed) |
+| `pq-enc.key` | `pq.key` encrypted with AES-256 (passphrase `mfws-test`); startup must fail closed |
 
 ## Regenerating
 
@@ -68,4 +71,11 @@ openssl ocsp -issuer ocsp-ca.crt -cert ocsp.crt -reqout /tmp/oreq.der -no_nonce
 openssl ocsp -index /tmp/oidx.txt -CA ocsp-ca.crt -rsigner ocsp-ca.crt \
     -rkey ocsp-ca.key -reqin /tmp/oreq.der -respout ocsp.resp -ndays 3650
 rm -f ocsp.csr leaf.ext
+
+# ML-DSA-65 dual-cert fixtures (need OpenSSL 3.5+ CLI).
+openssl genpkey -algorithm ML-DSA-65 -out pq.key
+openssl req -x509 -new -key pq.key -out pq.crt -days 3650 \
+    -subj "/CN=alpha.local" -addext "subjectAltName=DNS:alpha.local"
+openssl genpkey -algorithm ML-DSA-65 -out pq2.key
+openssl pkey -in pq.key -aes256 -passout pass:mfws-test -out pq-enc.key
 ```
