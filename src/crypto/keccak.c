@@ -82,6 +82,7 @@ void keccak_init(Keccak *ctx, size_t rate, unsigned char dsbyte) {
     ctx->used = 0;
     ctx->rate = rate;
     ctx->dsbyte = dsbyte;
+    ctx->sq = 0;
 }
 
 /* XOR one full rate-sized block (little-endian lanes) into the state and
@@ -112,9 +113,7 @@ void keccak_update(Keccak *ctx, const void *data, size_t len) {
     }
 }
 
-void keccak_final(Keccak *ctx, unsigned char *out, size_t outlen) {
-    size_t i;
-
+void keccak_pad(Keccak *ctx) {
     /* pad10*1 with the domain byte: the domain byte carries the first pad
      * bit (0x06 = SHA3 domain 01 + leading 1; 0x1F = SHAKE domain 11111
      * with its own LSB already the leading pad bit), zeros follow, and the
@@ -129,19 +128,36 @@ void keccak_final(Keccak *ctx, unsigned char *out, size_t outlen) {
     ctx->buf[ctx->rate - 1] ^= 0x80;
     keccak_absorb_block(ctx);
     ctx->used = 0;
+}
 
-    /* squeeze */
+void keccak_squeeze(Keccak *ctx, unsigned char *out, size_t outlen) {
+    size_t i;
+
+    /* squeeze: rate bytes per permutation, little-endian lanes. The cursor
+     * ctx->sq tracks the position within the current block, so repeated
+     * calls form one continuous XOF stream (needed by the unbounded
+     * rejection loops in ML-KEM/ML-DSA sampling). */
     while (outlen > 0) {
-        size_t n = outlen < ctx->rate ? outlen : ctx->rate;
+        size_t avail = ctx->rate - ctx->sq;
+        size_t n = outlen < avail ? outlen : avail;
         for (i = 0; i < n; i++) {
-            size_t lane = i / 8, off = i % 8;
+            size_t idx = ctx->sq + i;
+            size_t lane = idx / 8, off = idx % 8;
             out[i] = (unsigned char)(ctx->st[lane] >> (8 * off));
         }
+        ctx->sq += n;
         out += n;
         outlen -= n;
-        if (outlen > 0)
+        if (ctx->sq == ctx->rate) {
+            ctx->sq = 0;
             keccak_f1600(ctx->st);
+        }
     }
+}
+
+void keccak_final(Keccak *ctx, unsigned char *out, size_t outlen) {
+    keccak_pad(ctx);
+    keccak_squeeze(ctx, out, outlen);
 }
 
 void sha3_256(const void *in, size_t len, unsigned char out[32]) {
