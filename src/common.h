@@ -43,6 +43,8 @@ typedef struct {
 #define MF_TLS_EXP_TICKETS  (1u << 4)
 #define MF_TLS_EXP_CRL      (1u << 5)
 #define MF_TLS_EXP_OCSP     (1u << 6)
+#define MF_TLS_EXP_CERT_PQ  (1u << 7)
+#define MF_TLS_EXP_KEY_PQ   (1u << 8)
 
 /* One server block. A flat config file is exactly one
  * implicit Site built from the global defaults. Per-site overrides live
@@ -64,6 +66,8 @@ typedef struct {
      * block itself so inherited defaults never make a plaintext block fail. */
     char tls_cert[MF_PATH_LEN];
     char tls_key[MF_PATH_LEN];
+    char tls_cert_pq[MF_PATH_LEN]; /* optional ML-DSA dual-cert material */
+    char tls_key_pq[MF_PATH_LEN];
     char tls_crl[MF_PATH_LEN];
     char tls_ocsp_staple[MF_PATH_LEN];
     char tls_alpn[256];          /* comma-separated ALPN protocols */
@@ -71,6 +75,7 @@ typedef struct {
     unsigned tls_tickets;        /* 1 = session tickets enabled */
     unsigned tls_explicit;       /* MF_TLS_EXP_* directives in this scope */
     int tls_cert_line, tls_key_line, tls_crl_line, tls_ocsp_line;
+    int tls_cert_pq_line, tls_key_pq_line;
     int tls_min_line, tls_alpn_line, tls_tickets_line;
     int tls_first_line;          /* first explicit TLS directive in scope */
     size_t cache_bytes;
