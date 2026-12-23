@@ -65,11 +65,26 @@
     "TLS_AES_256_GCM_SHA384:" \
     "TLS_AES_128_GCM_SHA256:" \
     "TLS_CHACHA20_POLY1305_SHA256"
+/* TLS 1.3 groups: NS-recommended hybrid ML-KEM first, then the required
+ * classical groups, then the draft raw ML-KEM groups. The classical list is
+ * never dropped. OpenSSL >= 3.5 (0x30500000) is the conservative guard for
+ * native ML-KEM; older builds keep the classical list and fail closed on PQ
+ * config directives. */
+#if OPENSSL_VERSION_NUMBER >= 0x30500000L
+#define TLS_GROUP_LIST \
+    "X25519MLKEM768:SecP256r1MLKEM768:SecP384r1MLKEM1024:" \
+    "X25519:P-256:P-384:" \
+    "MLKEM768:MLKEM512:MLKEM1024"
+#else
 #define TLS_GROUP_LIST "X25519:P-256:P-384"
+#endif
 
 typedef struct {
     X509 *x509;                /* owned */
     EVP_PKEY *pkey;            /* owned */
+    X509 *pq_x509;             /* optional dual-cert ML-DSA material */
+    EVP_PKEY *pq_pkey;
+    int has_pq;
     SiteName names[MF_MAX_NAMES];
     unsigned name_count;
     unsigned min_minor;
@@ -236,6 +251,12 @@ static int sni_callback(SSL *s, int *al, void *arg) {
         *al = SSL_AD_INTERNAL_ERROR;
         return SSL_TLSEXT_ERR_ALERT_FATAL;
     }
+    if (mat->has_pq &&
+        (SSL_use_certificate(s, mat->pq_x509) != 1 ||
+         SSL_use_PrivateKey(s, mat->pq_pkey) != 1)) {
+        *al = SSL_AD_INTERNAL_ERROR;
+        return SSL_TLSEXT_ERR_ALERT_FATAL;
+    }
     conn->site = idx;
     return SSL_TLSEXT_ERR_OK;
 }
@@ -312,6 +333,24 @@ static X509_CRL *load_crl_file(const char *path) {
     return crl;
 }
 
+#if OPENSSL_VERSION_NUMBER >= 0x30500000L
+/* ML-DSA keys/certs use the standard OID names OpenSSL 3.5+ exposes to
+ * EVP_PKEY_is_a. Only the FIPS 204 parameter sets are accepted in the PQ
+ * dual-cert slot; wrong-type material fails closed. */
+static int is_mldsa_pkey(EVP_PKEY *pkey) {
+    return pkey && (EVP_PKEY_is_a(pkey, "ML-DSA-44") ||
+                    EVP_PKEY_is_a(pkey, "ML-DSA-65") ||
+                    EVP_PKEY_is_a(pkey, "ML-DSA-87"));
+}
+
+static int is_mldsa_cert(X509 *x509) {
+    EVP_PKEY *pk = X509_get_pubkey(x509);
+    int ok = is_mldsa_pkey(pk);
+    EVP_PKEY_free(pk);
+    return ok;
+}
+#endif
+
 /* ---------- context ---------- */
 
 const MfTlsCapability *mf_tls_context_create(MfTlsContext **ctx_out,
@@ -378,7 +417,24 @@ const MfTlsCapability *mf_tls_context_create(MfTlsContext **ctx_out,
     cap.tickets = ctx->ticket_ready;
     cap.ocsp_stapling = 1;
     cap.crl = 1;
+#if OPENSSL_VERSION_NUMBER >= 0x30500000L
+    cap.mlkem = 1;          /* TLS_GROUP_LIST above accepted by this OpenSSL */
+    {
+        /* Honest capability probe: native ML-DSA must be available from the
+         * active providers, not merely present in the headers. */
+        EVP_PKEY_CTX *probe =
+            EVP_PKEY_CTX_new_from_name(NULL, "ML-DSA-65", NULL);
+        if (probe) {
+            cap.mldsa = 1;
+            EVP_PKEY_CTX_free(probe);
+        } else {
+            ERR_clear_error();
+        }
+    }
+#else
     cap.mlkem = 0;          /* no post-quantum groups */
+    cap.mldsa = 0;          /* no ML-DSA authentication */
+#endif
     cap.alpn = 1;
     cap.resumption = 1;     /* session-ID cache + tickets */
     *ctx_out = ctx;
@@ -395,6 +451,9 @@ int mf_tls_context_add_cert(MfTlsContext *ctx, const MfTlsCertSource *source,
     SiteTlsMaterial *mat;
     X509 *x509;
     EVP_PKEY *pkey;
+    X509 *pq_x509 = NULL;
+    EVP_PKEY *pq_pkey = NULL;
+    int want_pq;
     unsigned k;
 
     if (!ctx || !source) {
@@ -408,6 +467,21 @@ int mf_tls_context_add_cert(MfTlsContext *ctx, const MfTlsCertSource *source,
     if (!source->cert_path[0] || !source->key_path[0]) {
         if (error && error_len) snprintf(error, error_len, "missing cert or key path");
         return -1;
+    }
+    want_pq = source->pq_cert_path[0] || source->pq_key_path[0];
+    if (want_pq) {
+        if (!source->pq_cert_path[0] || !source->pq_key_path[0]) {
+            if (error && error_len)
+                snprintf(error, error_len,
+                         "tls_cert_pq and tls_key_pq must be specified together");
+            return -1;
+        }
+#if OPENSSL_VERSION_NUMBER < 0x30500000L
+        if (error && error_len)
+            snprintf(error, error_len,
+                     "tls_cert_pq/tls_key_pq (ML-DSA) require OpenSSL 3.5 or newer");
+        return -1;
+#endif
     }
     mat = &ctx->site_mat[source->site_index];
     if (mat->loaded) {
@@ -438,8 +512,69 @@ int mf_tls_context_add_cert(MfTlsContext *ctx, const MfTlsCertSource *source,
         EVP_PKEY_free(pkey);
         return -1;
     }
+#if OPENSSL_VERSION_NUMBER >= 0x30500000L
+    if (want_pq) {
+        pq_x509 = load_cert_file(source->pq_cert_path);
+        if (!pq_x509) {
+            if (error && error_len)
+                snprintf(error, error_len,
+                         "failed to parse tls_cert_pq certificate %s",
+                         source->pq_cert_path);
+            X509_free(x509);
+            EVP_PKEY_free(pkey);
+            return -1;
+        }
+        if (!is_mldsa_cert(pq_x509)) {
+            if (error && error_len)
+                snprintf(error, error_len,
+                         "tls_cert_pq certificate %s is not an ML-DSA certificate",
+                         source->pq_cert_path);
+            X509_free(pq_x509);
+            X509_free(x509);
+            EVP_PKEY_free(pkey);
+            return -1;
+        }
+        pq_pkey = load_key_file(source->pq_key_path);
+        if (!pq_pkey) {
+            if (error && error_len)
+                snprintf(error, error_len,
+                         "failed to parse tls_key_pq private key %s",
+                         source->pq_key_path);
+            X509_free(pq_x509);
+            X509_free(x509);
+            EVP_PKEY_free(pkey);
+            return -1;
+        }
+        if (!is_mldsa_pkey(pq_pkey)) {
+            if (error && error_len)
+                snprintf(error, error_len,
+                         "tls_key_pq private key %s is not an ML-DSA key",
+                         source->pq_key_path);
+            EVP_PKEY_free(pq_pkey);
+            X509_free(pq_x509);
+            X509_free(x509);
+            EVP_PKEY_free(pkey);
+            return -1;
+        }
+        if (X509_check_private_key(pq_x509, pq_pkey) != 1) {
+            if (error && error_len)
+                snprintf(error, error_len,
+                         "tls_cert_pq certificate and tls_key_pq private key "
+                         "do not match for site %u",
+                         source->site_index);
+            EVP_PKEY_free(pq_pkey);
+            X509_free(pq_x509);
+            X509_free(x509);
+            EVP_PKEY_free(pkey);
+            return -1;
+        }
+    }
+#endif
     mat->x509 = x509;
     mat->pkey = pkey;
+    mat->pq_x509 = pq_x509;
+    mat->pq_pkey = pq_pkey;
+    mat->has_pq = (pq_x509 != NULL && pq_pkey != NULL);
     mat->name_count = 0;
     for (k = 0; k < source->name_count && k < MF_MAX_NAMES; k++) {
         mat->names[k] = source->names[k];
@@ -717,12 +852,20 @@ int mf_tls_context_finalize(MfTlsContext *ctx, char *error, size_t error_len) {
     }
     /* Install the default site's material on the CTX as the baseline cert
      * (connections without SNI get it even before the servername callback
-     * runs; the callback then overrides per-SSL when SNI selects a site). */
-    if (SSL_CTX_use_certificate(ctx->ssl_ctx, ctx->site_mat[def].x509) != 1 ||
-        SSL_CTX_use_PrivateKey(ctx->ssl_ctx, ctx->site_mat[def].pkey) != 1) {
-        if (error && error_len)
-            snprintf(error, error_len, "failed to install default certificate");
-        return -1;
+     * runs; the callback then overrides per-SSL when SNI selects a site).
+     * Both the classical and optional ML-DSA certs go into their key-type
+     * slots so clients pick by signature_algorithms. */
+    {
+        SiteTlsMaterial *defmat = &ctx->site_mat[def];
+        if (SSL_CTX_use_certificate(ctx->ssl_ctx, defmat->x509) != 1 ||
+            SSL_CTX_use_PrivateKey(ctx->ssl_ctx, defmat->pkey) != 1 ||
+            (defmat->has_pq &&
+             (SSL_CTX_use_certificate(ctx->ssl_ctx, defmat->pq_x509) != 1 ||
+              SSL_CTX_use_PrivateKey(ctx->ssl_ctx, defmat->pq_pkey) != 1))) {
+            if (error && error_len)
+                snprintf(error, error_len, "failed to install default certificate");
+            return -1;
+        }
     }
     ctx->default_site = def;
     return 0;
@@ -743,6 +886,8 @@ void mf_tls_context_destroy(MfTlsContext *ctx) {
             if (ctx->site_mat[i].loaded) {
                 X509_free(ctx->site_mat[i].x509);
                 EVP_PKEY_free(ctx->site_mat[i].pkey);
+                X509_free(ctx->site_mat[i].pq_x509);
+                EVP_PKEY_free(ctx->site_mat[i].pq_pkey);
             }
         }
     }
