@@ -48,7 +48,7 @@ OBJS    := $(SRCS:.c=.o) src/header_end_x86_64.o
 TARGET  := webserver
 CONF    := webserver.conf
 
-.PHONY: all clean test test-pq run install FORCE
+.PHONY: all clean test test-pq test-dsa run install FORCE
 
 all: $(TARGET)
 
@@ -90,6 +90,16 @@ test/pq/test_pq: test/pq/test_pq.c test/pq/vectors_mlkem.h \
 	$(CC) $(CFLAGS) -Isrc/crypto -Itest/pq -o $@ \
 		test/pq/test_pq.c src/crypto/kem_ml.c src/crypto/keccak.c
 
+# ML-DSA known-answer test against the reduced NIST ACVP vector subset.
+test-dsa: test/pq/test_dsa
+	./test/pq/test_dsa
+
+test/pq/test_dsa: test/pq/test_dsa.c test/pq/vectors_mldsa.h \
+		src/crypto/dsa_ml.c src/crypto/dsa_ml.h \
+		src/crypto/keccak.c src/crypto/keccak.h
+	$(CC) $(CFLAGS) -Isrc/crypto -Itest/pq -o $@ \
+		test/pq/test_dsa.c src/crypto/dsa_ml.c src/crypto/keccak.c
+
 install: $(TARGET)
 	install -d $(DESTDIR)$(PREFIX)/bin
 	install -m 755 $(TARGET) $(DESTDIR)$(PREFIX)/bin/$(TARGET)
@@ -97,5 +107,5 @@ install: $(TARGET)
 	install -m 644 $(CONF) $(DESTDIR)$(PREFIX)/etc/$(TARGET)/$(CONF)
 
 clean:
-	rm -f $(OBJS) src/tls/tls_mbedtls.o src/tls/tls_openssl.o src/header_end_x86_64.o test/pq/test_pq $(TARGET) $(TLS_STAMP)
+	rm -f $(OBJS) src/tls/tls_mbedtls.o src/tls/tls_openssl.o src/header_end_x86_64.o test/pq/test_pq test/pq/test_dsa $(TARGET) $(TLS_STAMP)
 	$(MAKE) -C $(MBEDTLS_DIR) clean
