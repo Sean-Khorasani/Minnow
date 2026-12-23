@@ -516,10 +516,26 @@ static int apply_directive(Parser *ps, char **words, int n) {
         site->tls_explicit |= MF_TLS_EXP_TICKETS;
         site->tls_tickets_line = ps->line_no;
         if (!site->tls_first_line) site->tls_first_line = ps->line_no;
-    } else if (!strcmp(words[0], "tls_cert_pq") || !strcmp(words[0], "tls_key_pq")) {
-        return parser_fail_at(ps, ps->line_no,
-                              "%s is a post-quantum TLS feature and is not "
-                              "supported by this build", words[0]);
+    } else if (!strcmp(words[0], "tls_cert_pq")) {
+        if (!site) site = &cfg->sites[0];
+        if (n != 2 || !words[1][0])
+            return parser_fail_at(ps, ps->line_no,
+                                  "tls_cert_pq expects a file path");
+        if (copy_string(site->tls_cert_pq, sizeof(site->tls_cert_pq), words[1]))
+            return parser_fail_at(ps, ps->line_no, "tls_cert_pq path is too long");
+        site->tls_explicit |= MF_TLS_EXP_CERT_PQ;
+        site->tls_cert_pq_line = ps->line_no;
+        if (!site->tls_first_line) site->tls_first_line = ps->line_no;
+    } else if (!strcmp(words[0], "tls_key_pq")) {
+        if (!site) site = &cfg->sites[0];
+        if (n != 2 || !words[1][0])
+            return parser_fail_at(ps, ps->line_no,
+                                  "tls_key_pq expects a file path");
+        if (copy_string(site->tls_key_pq, sizeof(site->tls_key_pq), words[1]))
+            return parser_fail_at(ps, ps->line_no, "tls_key_pq path is too long");
+        site->tls_explicit |= MF_TLS_EXP_KEY_PQ;
+        site->tls_key_pq_line = ps->line_no;
+        if (!site->tls_first_line) site->tls_first_line = ps->line_no;
     } else if (!strcmp(words[0], "tls_sct")) {
         return parser_fail_at(ps, ps->line_no,
                               "tls_sct (certificate transparency) is not "
@@ -676,7 +692,8 @@ static int validate(Parser *ps) {
         if ((site->tls_explicit & (MF_TLS_EXP_CERT | MF_TLS_EXP_KEY |
                                    MF_TLS_EXP_MIN_VER | MF_TLS_EXP_ALPN |
                                    MF_TLS_EXP_TICKETS | MF_TLS_EXP_CRL |
-                                   MF_TLS_EXP_OCSP)) &&
+                                   MF_TLS_EXP_OCSP | MF_TLS_EXP_CERT_PQ |
+                                   MF_TLS_EXP_KEY_PQ)) &&
             !site->tls_listen_count) {
             int line = site->tls_first_line;
             set_error(ps->error, ps->error_len, ps->path, line,
@@ -690,6 +707,14 @@ static int validate(Parser *ps) {
                 else if (site->tls_explicit & MF_TLS_EXP_KEY) line = site->tls_key_line;
                 set_error(ps->error, ps->error_len, ps->path, line,
                           "tls_listen requires both tls_cert and tls_key");
+                return -1;
+            }
+            if (!!site->tls_cert_pq[0] != !!site->tls_key_pq[0]) {
+                int line = site->tls_cert_pq[0] ? site->tls_cert_pq_line
+                                                : site->tls_key_pq_line;
+                if (!line) line = site->tls_listen_line[0];
+                set_error(ps->error, ps->error_len, ps->path, line,
+                          "tls_cert_pq and tls_key_pq must be specified together");
                 return -1;
             }
             if (site->tls_min_minor != 2 && site->tls_min_minor != 3) {
@@ -865,6 +890,8 @@ int config_load(const char *path, Config *cfg, char *error, size_t error_len) {
                 cfg->sites[cfg->site_count].tls_explicit = 0;
                 cfg->sites[cfg->site_count].tls_cert_line = 0;
                 cfg->sites[cfg->site_count].tls_key_line = 0;
+                cfg->sites[cfg->site_count].tls_cert_pq_line = 0;
+                cfg->sites[cfg->site_count].tls_key_pq_line = 0;
                 cfg->sites[cfg->site_count].tls_crl_line = 0;
                 cfg->sites[cfg->site_count].tls_ocsp_line = 0;
                 cfg->sites[cfg->site_count].tls_min_line = 0;
@@ -963,7 +990,7 @@ int config_load(const char *path, Config *cfg, char *error, size_t error_len) {
                 return -1;
             }
             {
-                struct { char *field; size_t cap; int line; const char *name; } tf[4];
+                struct { char *field; size_t cap; int line; const char *name; } tf[6];
                 unsigned t;
                 tf[0].field = site->tls_cert; tf[0].cap = sizeof(site->tls_cert);
                 tf[0].line = site->tls_cert_line; tf[0].name = "tls_cert";
@@ -974,7 +1001,13 @@ int config_load(const char *path, Config *cfg, char *error, size_t error_len) {
                 tf[3].field = site->tls_ocsp_staple;
                 tf[3].cap = sizeof(site->tls_ocsp_staple);
                 tf[3].line = site->tls_ocsp_line; tf[3].name = "tls_ocsp_staple";
-                for (t = 0; t < 4; t++) {
+                tf[4].field = site->tls_cert_pq;
+                tf[4].cap = sizeof(site->tls_cert_pq);
+                tf[4].line = site->tls_cert_pq_line; tf[4].name = "tls_cert_pq";
+                tf[5].field = site->tls_key_pq;
+                tf[5].cap = sizeof(site->tls_key_pq);
+                tf[5].line = site->tls_key_pq_line; tf[5].name = "tls_key_pq";
+                for (t = 0; t < 6; t++) {
                     if (!tf[t].field[0]) continue;
                     if (resolve_relative(tf[t].field, tf[t].cap, resolve_path)) {
                         set_error(error, error_len, path,
@@ -984,7 +1017,7 @@ int config_load(const char *path, Config *cfg, char *error, size_t error_len) {
                     }
                 }
                 if (site->tls_listen_count) {
-                    for (t = 0; t < 4; t++) {
+                    for (t = 0; t < 6; t++) {
                         int line;
                         if (!tf[t].field[0]) continue;
                         line = tf[t].line ? tf[t].line : site->tls_listen_line[0];
