@@ -45,6 +45,15 @@ endif
 SRCS    := $(wildcard src/*.c) $(wildcard src/crypto/*.c) $(TLS_SRC)
 ASMS    := src/header_end_x86_64.S
 OBJS    := $(SRCS:.c=.o) src/header_end_x86_64.o
+# Compile all primitives for warning coverage, but link only what the selected
+# backend uses: mbedTLS's patched glue calls ML-KEM (+Keccak), OpenSSL uses
+# its native ML-KEM/ML-DSA. Phase 6 QUIC can link the rest from src/crypto/.
+ifeq ($(TLS_BACKEND),mbedtls)
+CRYPTO_LINK_OBJS := src/crypto/kem_ml.o src/crypto/keccak.o
+else
+CRYPTO_LINK_OBJS :=
+endif
+LINK_OBJS := $(filter-out src/crypto/%,$(OBJS)) $(CRYPTO_LINK_OBJS)
 TARGET  := webserver
 CONF    := webserver.conf
 
@@ -60,9 +69,10 @@ $(TLS_STAMP): FORCE
 FORCE:
 
 $(TARGET): $(OBJS) $(TLS_DEPS) $(TLS_STAMP)
-	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $(OBJS) $(TLS_LIBS) $(LDFLAGS)
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $(LINK_OBJS) $(TLS_LIBS) $(LDFLAGS)
 
-$(MBEDTLS_A): $(MBEDTLS_DIR)/Makefile $(MBEDTLS_DIR)/entropy_alt.c $(wildcard $(MBEDTLS_DIR)/library/*.c $(MBEDTLS_DIR)/library/*.h $(MBEDTLS_DIR)/include/mbedtls/*.h)
+MBEDTLS_PATCHES := $(wildcard $(MBEDTLS_DIR)/patches/*.patch)
+$(MBEDTLS_A): $(MBEDTLS_DIR)/Makefile $(MBEDTLS_PATCHES) $(MBEDTLS_DIR)/entropy_alt.c $(wildcard $(MBEDTLS_DIR)/library/*.c $(MBEDTLS_DIR)/library/*.h $(MBEDTLS_DIR)/include/mbedtls/*.h)
 	$(MAKE) -C $(MBEDTLS_DIR)
 
 src/%.o: src/%.c src/common.h src/http.h src/util.h src/backend.h src/cache.h src/ws.h src/sha1.h src/tls_api.h
