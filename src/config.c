@@ -37,6 +37,14 @@ static void site_defaults(Site *site) {
     strcpy(site->tls_alpn, "http/1.1");
     site->tls_min_minor = 2;
     site->tls_tickets = 1;
+    site->http2 = 0;
+    site->http2_max_streams = 0;
+    site->http2_max_header_list = 0;
+    site->http2_prior_knowledge = 0;
+    site->http2_line = 0;
+    site->http2_prior_knowledge_line = 0;
+    site->http2_max_streams_line = 0;
+    site->http2_max_header_list_line = 0;
 }
 
 void config_defaults(Config *cfg) {
@@ -320,11 +328,16 @@ static int site_add_tls_listen(Site *site, const char *text, int line) {
     return 0;
 }
 
-/* Validates a tls_alpn list now: only HTTP/1.1 is served, so advertising
- * h2/h3 or any other protocol would break clients that select it. */
+/* Validates a tls_alpn list. Allowed protocols: "h2" and/or "http/1.1".
+ * Commas separate multiple entries; each may appear at most once. Advertising
+ * only "h2" lets HTTP/1.1-only clients fall back; advertising only
+ * "http/1.1" keeps existing behaviour. Duplicate detection is protocol-
+ * specific (no two "h2", no two "http/1.1"). If both are present the order
+ * "h2,http/1.1" is preferred but "http/1.1,h2" is also accepted. */
 static int tls_alpn_validate(const char *list, char *bad, size_t bad_cap) {
     const char *p = list;
-    int seen = 0;
+    int have_h2 = 0;
+    int have_http11 = 0;
     if (!list || !list[0]) {
         snprintf(bad, bad_cap, "empty ALPN protocol list");
         return -1;
@@ -343,17 +356,25 @@ static int tls_alpn_validate(const char *list, char *bad, size_t bad_cap) {
                 return -1;
             }
         }
-        if (len != 8 || memcmp(p, "http/1.1", 8)) {
+        /* Accept exactly "h2" (len==2) or "http/1.1" (len==8). */
+        if (len == 2 && !memcmp(p, "h2", 2)) {
+            if (have_h2) {
+                snprintf(bad, bad_cap, "duplicate ALPN protocol \"h2\"");
+                return -1;
+            }
+            have_h2 = 1;
+        } else if (len == 8 && !memcmp(p, "http/1.1", 8)) {
+            if (have_http11) {
+                snprintf(bad, bad_cap, "duplicate ALPN protocol \"http/1.1\"");
+                return -1;
+            }
+            have_http11 = 1;
+        } else {
             snprintf(bad, bad_cap, "unsupported ALPN protocol \"%.*s\" "
-                     "(only http/1.1 is available)",
+                     "(only h2 and http/1.1 are available)",
                      (int)len, p);
             return -1;
         }
-        if (seen) {
-            snprintf(bad, bad_cap, "duplicate ALPN protocol \"http/1.1\"");
-            return -1;
-        }
-        seen = 1;
         if (!comma) break;
         p = comma + 1;
         if (!*p) {
@@ -552,9 +573,48 @@ static int apply_directive(Parser *ps, char **words, int n) {
         return parser_fail_at(ps, ps->line_no,
                               "%s (ECH) is not supported by this build",
                               words[0]);
-    } else if (!strcmp(words[0], "http2") || !strcmp(words[0], "quic_listen")) {
+    } else if (!strcmp(words[0], "http2")) {
+        if (n != 2)
+            return parser_fail_at(ps, ps->line_no,
+                                  "http2 expects 1 or 0");
+        if (!strcmp(words[1], "1")) {
+            site->http2 = 1;
+        } else if (!strcmp(words[1], "0")) {
+            site->http2 = 0;
+        } else {
+            return parser_fail_at(ps, ps->line_no,
+                                  "http2 expects 1 or 0");
+        }
+        site->http2_line = ps->line_no;
+    } else if (!strcmp(words[0], "http2_max_streams")) {
+        REQUIRE(2);
+        if (parse_uint(words[1], 8192, &site->http2_max_streams) || !site->http2_max_streams)
+            return parser_fail_at(ps, ps->line_no,
+                                  "http2_max_streams expects 1..8192");
+        site->http2_max_streams_line = ps->line_no;
+    } else if (!strcmp(words[0], "http2_max_header_list")) {
+        REQUIRE(2);
+        if (parse_size(words[1], &site->http2_max_header_list) || !site->http2_max_header_list)
+            return parser_fail_at(ps, ps->line_no,
+                                  "http2_max_header_list expects positive size");
+        site->http2_max_header_list_line = ps->line_no;
+    } else if (!strcmp(words[0], "http2_prior_knowledge")) {
+        if (n != 2)
+            return parser_fail_at(ps, ps->line_no,
+                                  "http2_prior_knowledge expects 1 or 0");
+        site->http2_prior_knowledge_line = ps->line_no;
+        if (!strcmp(words[1], "1")) {
+            site->http2_prior_knowledge = 1;
+        } else if (!strcmp(words[1], "0")) {
+            site->http2_prior_knowledge = 0;
+        } else {
+            return parser_fail_at(ps, ps->line_no,
+                                  "http2_prior_knowledge expects 1 or 0");
+        }
+    } else if (!strcmp(words[0], "quic_listen")) {
         return parser_fail_at(ps, ps->line_no,
-                              "%s is not supported by this build", words[0]);
+                              "quic_listen is not supported by this build "
+                              "(Phase 6)");
     } else if (!strcmp(words[0], "server_name")) {
         NEED_BLOCK();
         REQUIRE(2);
@@ -727,6 +787,27 @@ static int validate(Parser *ps) {
                           site->tls_alpn_line, "empty tls_alpn list");
                 return -1;
             }
+        }
+        /* http2_max_streams / http2_max_header_list / http2_prior_knowledge
+         * require `http2 1` in the same scope; fail closed with the
+         * offending line number. */
+        if (site->http2_max_streams_line && !site->http2) {
+            set_error(ps->error, ps->error_len, ps->path,
+                      site->http2_max_streams_line,
+                      "http2_max_streams requires http2 1");
+            return -1;
+        }
+        if (site->http2_max_header_list_line && !site->http2) {
+            set_error(ps->error, ps->error_len, ps->path,
+                      site->http2_max_header_list_line,
+                      "http2_max_header_list requires http2 1");
+            return -1;
+        }
+        if (site->http2_prior_knowledge && !site->http2) {
+            set_error(ps->error, ps->error_len, ps->path,
+                      site->http2_prior_knowledge_line,
+                      "http2_prior_knowledge requires http2 1");
+            return -1;
         }
     }
 
