@@ -42,13 +42,13 @@ else
 $(error unknown TLS_BACKEND '$(TLS_BACKEND)' (use mbedtls or openssl))
 endif
 
-SRCS    := $(wildcard src/*.c) $(TLS_SRC)
+SRCS    := $(wildcard src/*.c) $(wildcard src/crypto/*.c) $(TLS_SRC)
 ASMS    := src/header_end_x86_64.S
 OBJS    := $(SRCS:.c=.o) src/header_end_x86_64.o
 TARGET  := webserver
 CONF    := webserver.conf
 
-.PHONY: all clean test run install FORCE
+.PHONY: all clean test test-pq run install FORCE
 
 all: $(TARGET)
 
@@ -80,6 +80,16 @@ run: $(TARGET)
 test: $(TARGET)
 	@sh test/run_tests.sh ./$(TARGET) ./$(CONF)
 
+# ML-KEM known-answer test against the reduced NIST ACVP vector subset.
+test-pq: test/pq/test_pq
+	./test/pq/test_pq
+
+test/pq/test_pq: test/pq/test_pq.c test/pq/vectors_mlkem.h \
+		src/crypto/kem_ml.c src/crypto/kem_ml.h \
+		src/crypto/keccak.c src/crypto/keccak.h
+	$(CC) $(CFLAGS) -Isrc/crypto -Itest/pq -o $@ \
+		test/pq/test_pq.c src/crypto/kem_ml.c src/crypto/keccak.c
+
 install: $(TARGET)
 	install -d $(DESTDIR)$(PREFIX)/bin
 	install -m 755 $(TARGET) $(DESTDIR)$(PREFIX)/bin/$(TARGET)
@@ -87,5 +97,5 @@ install: $(TARGET)
 	install -m 644 $(CONF) $(DESTDIR)$(PREFIX)/etc/$(TARGET)/$(CONF)
 
 clean:
-	rm -f $(OBJS) src/tls/tls_mbedtls.o src/tls/tls_openssl.o src/header_end_x86_64.o $(TARGET) $(TLS_STAMP)
+	rm -f $(OBJS) src/tls/tls_mbedtls.o src/tls/tls_openssl.o src/header_end_x86_64.o test/pq/test_pq $(TARGET) $(TLS_STAMP)
 	$(MAKE) -C $(MBEDTLS_DIR) clean
