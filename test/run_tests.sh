@@ -359,7 +359,8 @@ TLSROOT="$DIR/static/tls"
 TLS_TMP=$TMP/mfws_tls
 mkdir -p "$TLS_TMP/bad" "$TLS_TMP/rel"
 cp "$TLSDIR/alpha.crt" "$TLSDIR/alpha.key" "$TLSDIR/good.crl" \
-   "$TLSDIR/ocsp.crt" "$TLSDIR/ocsp.key" "$TLSDIR/ocsp.resp" "$TLS_TMP/rel/"
+   "$TLSDIR/ocsp.crt" "$TLSDIR/ocsp.key" "$TLSDIR/ocsp.resp" \
+   "$TLSDIR/pq.crt" "$TLSDIR/pq.key" "$TLS_TMP/rel/"
 python3 -c 'import sys; sys.stdout.buffer.write(bytes((i*37+11)&255 for i in range(200000)))' \
     > "$TLSROOT/alpha/big.bin"
 
@@ -449,6 +450,29 @@ write_tls_conf "$TLS_TMP/rel/ocsp.conf" \
     "tls_ocsp_staple ocsp.resp" \
     "root $TLSROOT/alpha" \
     "index index.html"
+# Dual-cert ML-DSA listener (OpenSSL 3.5+ only): relative PQ cert/key paths
+# resolve against this config's directory; beta is a classical-only SNI site.
+write_tls_conf "$TLS_TMP/rel/pq.conf" \
+    "server {" \
+    "    tls_listen 127.0.0.1:18102" \
+    "    root $TLSROOT/alpha" \
+    "    index index.html" \
+    "    server_name alpha.local" \
+    "    default_server" \
+    "    tls_cert alpha.crt" \
+    "    tls_key alpha.key" \
+    "    tls_cert_pq pq.crt" \
+    "    tls_key_pq pq.key" \
+    "}" \
+    "server {" \
+    "    tls_listen 127.0.0.1:18102" \
+    "    root $TLSROOT/beta" \
+    "    index index.html" \
+    "    server_name beta.local" \
+    "    tls_cert $TLSDIR/beta.crt" \
+    "    tls_key $TLSDIR/beta.key" \
+    "    tls_min_version 1.3" \
+    "}"
 
 tls_start() { # tls_start <config> <log>
     setsid nohup "$WS" "$1" >"$2" 2>&1 </dev/null &
@@ -485,6 +509,27 @@ case "$TLS_BANNER" in
     *mbedTLS*) TLS_BACKEND_NAME=mbedtls ;;
     *) TLS_BACKEND_NAME=unknown ;;
 esac
+TLS_PQ_KEX=0
+TLS_PQ_AUTH=0
+case "$TLS_BANNER" in *pq_kex=1*) TLS_PQ_KEX=1 ;; esac
+case "$TLS_BANNER" in *pq_auth=1*) TLS_PQ_AUTH=1 ;; esac
+if [ "$TLS_BACKEND_NAME" = mbedtls ]; then
+    check "mbedTLS advertises PQ KEM groups but no ML-DSA auth" \
+        "1/0" "$TLS_PQ_KEX/$TLS_PQ_AUTH"
+elif [ "$TLS_BACKEND_NAME" = openssl ]; then
+    check "OpenSSL advertises PQ KEM and ML-DSA capabilities together" \
+        "$TLS_PQ_KEX" "$TLS_PQ_AUTH"
+fi
+# Locate an OpenSSL 3.5+ CLI for the PQ group/ML-DSA tests.
+PQ_OPENSSL=""
+for cand in openssl "$HOME/.local/bin/openssl" /usr/bin/openssl; do
+    if [ -x "$cand" ] || command -v "$cand" >/dev/null 2>&1; then
+        if "$cand" list -tls1_3 -tls-groups 2>/dev/null | grep -q 'X25519MLKEM768'; then
+            PQ_OPENSSL=$cand
+            break
+        fi
+    fi
+done
 
 TLS_PROBE_OUT=$TMP/tls_probe.out
 if python3 test/tls_probe.py 127.0.0.1 18095 >"$TLS_PROBE_OUT" 2>&1; then
@@ -693,12 +738,11 @@ write_tls_conf "$TLS_TMP/bad/conflict.conf" \
     "    tls_key $TLSDIR/alpha.key" \
     "    root $TLSROOT/alpha" \
     "}"
-for feature in sct early ech pq; do
+for feature in sct early ech; do
     case "$feature" in
         sct)   d="tls_sct";   v="$TLSDIR/alpha.crt"; pat="tls_sct (certificate transparency) is not supported" ;;
         early) d="tls_early_data"; v="1"; pat="tls_early_data 1 is not supported" ;;
         ech)   d="tls_ech_config"; v="$TLSDIR/alpha.crt"; pat="tls_ech_config (ECH) is not supported" ;;
-        pq)    d="tls_cert_pq"; v="$TLSDIR/alpha.crt"; pat="tls_cert_pq is a post-quantum TLS feature" ;;
     esac
     write_tls_conf "$TLS_TMP/bad/$feature.conf" \
         "tls_listen 127.0.0.1:18191" \
@@ -727,6 +771,81 @@ write_tls_conf "$TLS_TMP/bad/badcrl.conf" \
     "tls_key $TLSDIR/alpha.key" \
     "tls_crl $TLSDIR/bad.crl" \
     "root $TLSROOT/alpha"
+write_tls_conf "$TLS_TMP/bad/pqcertonly.conf" \
+    "tls_listen 127.0.0.1:18191" \
+    "tls_cert $TLSDIR/alpha.crt" \
+    "tls_key $TLSDIR/alpha.key" \
+    "tls_cert_pq $TLSDIR/pq.crt" \
+    "root $TLSROOT/alpha"
+write_tls_conf "$TLS_TMP/bad/pqkeyonly.conf" \
+    "tls_listen 127.0.0.1:18191" \
+    "tls_cert $TLSDIR/alpha.crt" \
+    "tls_key $TLSDIR/alpha.key" \
+    "tls_key_pq $TLSDIR/pq.key" \
+    "root $TLSROOT/alpha"
+write_tls_conf "$TLS_TMP/bad/pqnolisten.conf" \
+    "listen 127.0.0.1:18191" \
+    "tls_cert $TLSDIR/alpha.crt" \
+    "tls_key $TLSDIR/alpha.key" \
+    "tls_cert_pq $TLSDIR/pq.crt" \
+    "tls_key_pq $TLSDIR/pq.key" \
+    "root $TLSROOT/alpha"
+write_tls_conf "$TLS_TMP/bad/pqmissingcert.conf" \
+    "tls_listen 127.0.0.1:18191" \
+    "tls_cert $TLSDIR/alpha.crt" \
+    "tls_key $TLSDIR/alpha.key" \
+    "tls_cert_pq $TLSDIR/nonexistent-pq.crt" \
+    "tls_key_pq $TLSDIR/pq.key" \
+    "root $TLSROOT/alpha"
+write_tls_conf "$TLS_TMP/bad/pqmissingkey.conf" \
+    "tls_listen 127.0.0.1:18191" \
+    "tls_cert $TLSDIR/alpha.crt" \
+    "tls_key $TLSDIR/alpha.key" \
+    "tls_cert_pq $TLSDIR/pq.crt" \
+    "tls_key_pq $TLSDIR/nonexistent-pq.key" \
+    "root $TLSROOT/alpha"
+write_tls_conf "$TLS_TMP/bad/pq.conf" \
+    "tls_listen 127.0.0.1:18191" \
+    "tls_cert $TLSDIR/alpha.crt" \
+    "tls_key $TLSDIR/alpha.key" \
+    "tls_cert_pq $TLSDIR/pq.crt" \
+    "tls_key_pq $TLSDIR/pq.key" \
+    "root $TLSROOT/alpha"
+write_tls_conf "$TLS_TMP/bad/pqbadcert.conf" \
+    "tls_listen 127.0.0.1:18191" \
+    "tls_cert $TLSDIR/alpha.crt" \
+    "tls_key $TLSDIR/alpha.key" \
+    "tls_cert_pq $TLSDIR/alpha.crt" \
+    "tls_key_pq $TLSDIR/pq.key" \
+    "root $TLSROOT/alpha"
+write_tls_conf "$TLS_TMP/bad/pqbadkey.conf" \
+    "tls_listen 127.0.0.1:18191" \
+    "tls_cert $TLSDIR/alpha.crt" \
+    "tls_key $TLSDIR/alpha.key" \
+    "tls_cert_pq $TLSDIR/pq.crt" \
+    "tls_key_pq $TLSDIR/alpha.key" \
+    "root $TLSROOT/alpha"
+write_tls_conf "$TLS_TMP/bad/pqmismatch.conf" \
+    "tls_listen 127.0.0.1:18191" \
+    "tls_cert $TLSDIR/alpha.crt" \
+    "tls_key $TLSDIR/alpha.key" \
+    "tls_cert_pq $TLSDIR/pq.crt" \
+    "tls_key_pq $TLSDIR/pq2.key" \
+    "root $TLSROOT/alpha"
+write_tls_conf "$TLS_TMP/bad/pqenckey.conf" \
+    "tls_listen 127.0.0.1:18191" \
+    "tls_cert $TLSDIR/alpha.crt" \
+    "tls_key $TLSDIR/alpha.key" \
+    "tls_cert_pq $TLSDIR/pq.crt" \
+    "tls_key_pq $TLSDIR/pq-enc.key" \
+    "root $TLSROOT/alpha"
+write_tls_conf "$TLS_TMP/bad/pqbadparse.conf" \
+    "tls_listen 127.0.0.1:18191" \
+    "tls_cert $TLSDIR/alpha.crt" \
+    "tls_key $TLSDIR/alpha.key" \
+    "tls_cert_pq $TLSDIR/bad.crl" \
+    "tls_key_pq $TLSDIR/pq.key" \
+    "root $TLSROOT/alpha"
 
 expect_tls_reject "missing tls_key file fails closed" \
     "$TLS_TMP/bad/nokey.conf" "/nokey.conf:15: tls_key:"
@@ -754,6 +873,286 @@ expect_tls_reject "cert/key mismatch fails closed" \
     "$TLS_TMP/bad/mismatch.conf" "certificate and private key do not match"
 expect_tls_reject "malformed CRL fails closed" \
     "$TLS_TMP/bad/badcrl.conf" "failed to parse CRL"
+expect_tls_reject "tls_cert_pq without tls_key_pq fails closed" \
+    "$TLS_TMP/bad/pqcertonly.conf" "/pqcertonly.conf:16: tls_cert_pq and tls_key_pq must be specified together"
+expect_tls_reject "tls_key_pq without tls_cert_pq fails closed" \
+    "$TLS_TMP/bad/pqkeyonly.conf" "/pqkeyonly.conf:16: tls_cert_pq and tls_key_pq must be specified together"
+expect_tls_reject "PQ TLS directives without tls_listen fail closed" \
+    "$TLS_TMP/bad/pqnolisten.conf" "/pqnolisten.conf:14: TLS directives require tls_listen"
+expect_tls_reject "missing tls_cert_pq file fails closed" \
+    "$TLS_TMP/bad/pqmissingcert.conf" "/pqmissingcert.conf:16: tls_cert_pq:"
+expect_tls_reject "missing tls_key_pq file fails closed" \
+    "$TLS_TMP/bad/pqmissingkey.conf" "/pqmissingkey.conf:17: tls_key_pq:"
+
+# --- Post-quantum TLS: capability gating, groups, dual-cert ML-DSA --------
+if [ "$TLS_PQ_AUTH" = 0 ]; then
+    if [ "$TLS_BACKEND_NAME" = mbedtls ]; then
+        expect_tls_reject "mbedTLS rejects ML-DSA dual-cert config at startup" \
+            "$TLS_TMP/bad/pq.conf" \
+            "config line 16): tls_cert_pq/tls_key_pq (ML-DSA) are not supported by mbedTLS 3.6.5"
+        expect_tls_reject "relative PQ paths resolve before mbedTLS rejects ML-DSA" \
+            "$TLS_TMP/rel/pq.conf" \
+            "config line 21): tls_cert_pq/tls_key_pq (ML-DSA) are not supported by mbedTLS 3.6.5"
+    else
+        expect_tls_reject "OpenSSL without ML-DSA rejects dual-cert config at startup" \
+            "$TLS_TMP/bad/pq.conf" \
+            "config line 16): tls_cert_pq/tls_key_pq (ML-DSA) are not supported by OpenSSL"
+        expect_tls_reject "relative PQ paths resolve before OpenSSL rejects ML-DSA" \
+            "$TLS_TMP/rel/pq.conf" \
+            "config line 21): tls_cert_pq/tls_key_pq (ML-DSA) are not supported by OpenSSL"
+    fi
+else
+    expect_tls_reject "non-ML-DSA tls_cert_pq fails closed" \
+        "$TLS_TMP/bad/pqbadcert.conf" "is not an ML-DSA certificate"
+    expect_tls_reject "non-ML-DSA tls_key_pq fails closed" \
+        "$TLS_TMP/bad/pqbadkey.conf" "is not an ML-DSA key"
+    expect_tls_reject "mismatched tls_cert_pq/tls_key_pq fails closed" \
+        "$TLS_TMP/bad/pqmismatch.conf" \
+        "tls_cert_pq certificate and tls_key_pq private key do not match"
+    expect_tls_reject "encrypted tls_key_pq fails closed" \
+        "$TLS_TMP/bad/pqenckey.conf" "failed to parse tls_key_pq private key"
+    expect_tls_reject "malformed tls_cert_pq fails closed" \
+        "$TLS_TMP/bad/pqbadparse.conf" "failed to parse tls_cert_pq certificate"
+fi
+
+if [ "$TLS_PQ_KEX" = 1 ]; then
+    if [ -n "$PQ_OPENSSL" ]; then
+        pq_out=$(echo | timeout 5 "$PQ_OPENSSL" s_client \
+            -connect 127.0.0.1:18095 -servername alpha.local -tls1_3 2>&1) || true
+        if printf '%s' "$pq_out" | grep -qF "Negotiated TLS1.3 group: X25519MLKEM768" \
+           && printf '%s' "$pq_out" | grep -qF "New, TLSv1.3, Cipher is TLS_AES_256_GCM_SHA384"; then
+            ok "PQ default prefers X25519MLKEM768 hybrid group"
+        else
+            bad "PQ default prefers X25519MLKEM768 hybrid group"
+        fi
+        for group in X25519MLKEM768 SecP256r1MLKEM768 SecP384r1MLKEM1024 \
+                     MLKEM512 MLKEM768 MLKEM1024; do
+            pq_out=$(echo | timeout 5 "$PQ_OPENSSL" s_client \
+                -connect 127.0.0.1:18095 -servername alpha.local -tls1_3 \
+                -groups "$group" 2>&1) || true
+            if printf '%s' "$pq_out" | grep -qF "Negotiated TLS1.3 group: $group" \
+               && printf '%s' "$pq_out" | grep -qF "New, TLSv1.3"; then
+                ok "PQ group $group handshake"
+            else
+                bad "PQ group $group handshake"
+            fi
+        done
+        for group in X25519 P-256 P-384; do
+            case "$group" in
+                X25519) marker="Peer Temp Key: X25519" ;;
+                P-256)  marker="Peer Temp Key: ECDH, prime256v1" ;;
+                P-384)  marker="Peer Temp Key: ECDH, secp384r1" ;;
+            esac
+            pq_out=$(echo | timeout 5 "$PQ_OPENSSL" s_client \
+                -connect 127.0.0.1:18095 -servername alpha.local -tls1_3 \
+                -groups "$group" 2>&1) || true
+            if printf '%s' "$pq_out" | grep -qF "$marker" \
+               && printf '%s' "$pq_out" | grep -qF "New, TLSv1.3"; then
+                ok "classical group $group retained"
+            else
+                bad "classical group $group retained"
+            fi
+        done
+        for pair in "P-521:X25519MLKEM768=X25519MLKEM768" \
+                    "P-521:MLKEM768=MLKEM768"; do
+            offered=${pair%%=*}
+            want=${pair##*=}
+            hrr_out=$(echo | timeout 5 "$PQ_OPENSSL" s_client \
+                -connect 127.0.0.1:18095 -servername alpha.local -tls1_3 \
+                -groups "$offered" -msg 2>&1) || true
+            hellos=$(printf '%s\n' "$hrr_out" | grep -c 'Handshake.*ClientHello' || true)
+            if [ "$hellos" -ge 2 ] \
+               && printf '%s' "$hrr_out" | grep -qF "Negotiated TLS1.3 group: $want" \
+               && printf '%s' "$hrr_out" | grep -qF "New, TLSv1.3"; then
+                ok "HRR retries into $want group"
+            else
+                bad "HRR retries into $want group (ClientHellos=$hellos)"
+            fi
+        done
+        unsupported_group=X448
+        if "$PQ_OPENSSL" list -tls1_3 -tls-groups 2>/dev/null \
+           | grep -q 'curveSM2MLKEM768'; then
+            unsupported_group=curveSM2MLKEM768
+        fi
+        pq_out=$(echo | timeout 5 "$PQ_OPENSSL" s_client \
+            -connect 127.0.0.1:18095 -servername alpha.local -tls1_3 \
+            -groups "$unsupported_group" 2>&1) || true
+        if printf '%s' "$pq_out" | grep -qF "New, (NONE)" \
+           && ! printf '%s' "$pq_out" | grep -qF "New, TLSv1.3"; then
+            ok "unsupported group-only client ($unsupported_group) fails closed"
+        else
+            bad "unsupported group-only client ($unsupported_group) fails closed"
+        fi
+        pq_out=$(echo | timeout 5 "$PQ_OPENSSL" s_client \
+            -connect 127.0.0.1:18095 -servername alpha.local -tls1_2 \
+            -groups X25519MLKEM768 2>&1) || true
+        if printf '%s' "$pq_out" | grep -qF "New, (NONE)" \
+           && ! printf '%s' "$pq_out" | grep -qF "New, TLSv1.2"; then
+            ok "TLS 1.2 rejects PQ-only group"
+        else
+            bad "TLS 1.2 rejects PQ-only group"
+        fi
+        PQ_PROBE_OUT=$TMP/pq_probe.out
+        if python3 - 127.0.0.1 18095 >"$PQ_PROBE_OUT" 2>&1 <<'PYEOF'
+import socket, struct, sys
+host, port = sys.argv[1], int(sys.argv[2])
+cases = [
+    ("hybrid-x25519-wrong-len", 0x11EC, 1215, 0xAB),
+    ("hybrid-p256-wrong-len", 0x11EB, 1248, 0xAB),
+    ("hybrid-p384-wrong-len", 0x11ED, 1664, 0xAB),
+    ("raw-512-wrong-len", 0x0200, 799, 0xAB),
+    ("raw-768-wrong-len", 0x0201, 1183, 0xAB),
+    ("raw-1024-wrong-len", 0x0202, 1567, 0xAB),
+    ("hybrid-x25519-bad-ek", 0x11EC, 1216, 0xFF),
+    ("hybrid-p256-bad-ek", 0x11EB, 1249, 0xFF),
+    ("raw-768-bad-ek", 0x0201, 1184, 0xFF),
+]
+def ext(t, d):
+    return struct.pack('>HH', t, len(d)) + d
+def vec8(b):
+    return bytes([len(b)]) + b
+def vec16(b):
+    return struct.pack('>H', len(b)) + b
+def vec24(b):
+    return len(b).to_bytes(3, 'big') + b
+def probe(group, share_len, fill):
+    share = bytes([fill]) * share_len
+    exts = (ext(0x002b, vec8(b'\x03\x04')) +
+            ext(0x000a, vec16(struct.pack('>H', group))) +
+            ext(0x0033, vec16(struct.pack('>H', group) + vec16(share))) +
+            ext(0x000d, vec16(struct.pack('>HH', 0x0403, 0x0804))))
+    body = (b'\x03\x03' + bytes(32) + vec8(b'') +
+            struct.pack('>HH', 2, 0x1301) + b'\x01\x00' + vec16(exts))
+    hs = b'\x01' + vec24(body)
+    s = socket.create_connection((host, port), timeout=3)
+    s.sendall(b'\x16\x03\x01' + struct.pack('>H', len(hs)) + hs)
+    s.settimeout(2)
+    data = b''
+    alert = None
+    try:
+        while len(data) < 4096:
+            chunk = s.recv(4096)
+            if not chunk:
+                break
+            data += chunk
+            i = 0
+            while i + 5 <= len(data):
+                typ = data[i]
+                ln = struct.unpack('>H', data[i+3:i+5])[0]
+                if i + 5 + ln > len(data):
+                    break
+                if typ == 0x15 and ln >= 2:
+                    alert = (data[i+5], data[i+6])
+                    break
+                i += 5 + ln
+            if alert:
+                break
+    except socket.timeout:
+        pass
+    s.close()
+    return alert
+bad = 0
+for name, group, share_len, fill in cases:
+    alert = probe(group, share_len, fill)
+    if alert == (2, 47):
+        print("PASS", name)
+    else:
+        print("FAIL", name, "alert=", alert)
+        bad += 1
+sys.exit(1 if bad else 0)
+PYEOF
+        then
+            ok "malformed PQ key shares rejected with illegal_parameter ($(grep -c '^PASS' "$PQ_PROBE_OUT") probes)"
+        else
+            bad "malformed PQ key shares rejected: $(grep '^FAIL' "$PQ_PROBE_OUT" | head -1)"
+        fi
+    else
+        echo "skip - PQ group tests need an OpenSSL 3.5+ s_client"
+    fi
+elif [ -n "$PQ_OPENSSL" ]; then
+    pq_out=$(echo | timeout 5 "$PQ_OPENSSL" s_client \
+        -connect 127.0.0.1:18095 -servername alpha.local -tls1_3 2>&1) || true
+    if printf '%s' "$pq_out" | grep -qF "New, TLSv1.3, Cipher is TLS_AES_256_GCM_SHA384"; then
+        ok "PQ-capable client falls back to classical group on non-PQ backend"
+    else
+        bad "PQ-capable client falls back to classical group on non-PQ backend"
+    fi
+    pq_out=$(echo | timeout 5 "$PQ_OPENSSL" s_client \
+        -connect 127.0.0.1:18095 -servername alpha.local -tls1_3 \
+        -groups X25519MLKEM768 2>&1) || true
+    if printf '%s' "$pq_out" | grep -qF "New, (NONE)" \
+       && ! printf '%s' "$pq_out" | grep -qF "New, TLSv1.3"; then
+        ok "non-PQ backend rejects forced hybrid group"
+    else
+        bad "non-PQ backend rejects forced hybrid group"
+    fi
+fi
+
+if [ "$TLS_PQ_AUTH" = 1 ]; then
+    if [ -n "$PQ_OPENSSL" ]; then
+        tls_start "$TLS_TMP/rel/pq.conf" "$TMP/ws_tls_pq.log"
+        for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+            curl -sk -o /dev/null https://127.0.0.1:18102/whoami.txt 2>/dev/null && break
+            sleep 0.2
+        done
+        check "dual-cert listener with relative PQ paths serves HTTPS" "tls-alpha" \
+            "$(curl -sk --resolve alpha.local:18102:127.0.0.1 https://alpha.local:18102/whoami.txt 2>/dev/null || true)"
+        pq_out=$(echo | timeout 5 "$PQ_OPENSSL" s_client \
+            -connect 127.0.0.1:18102 -servername alpha.local -tls1_3 2>&1) || true
+        if printf '%s' "$pq_out" | grep -qF "Peer signature type: mldsa65" \
+           && printf '%s' "$pq_out" | grep -qF "Negotiated TLS1.3 group: X25519MLKEM768" \
+           && printf '%s' "$pq_out" | grep -qF "New, TLSv1.3"; then
+            ok "dual-cert default selects ML-DSA-65 certificate"
+        else
+            bad "dual-cert default selects ML-DSA-65 certificate"
+        fi
+        pq_out=$(echo | timeout 5 "$PQ_OPENSSL" s_client \
+            -connect 127.0.0.1:18102 -servername alpha.local -tls1_3 \
+            -sigalgs mldsa65 2>&1) || true
+        if printf '%s' "$pq_out" | grep -qF "Peer signature type: mldsa65" \
+           && printf '%s' "$pq_out" | grep -qF "New, TLSv1.3"; then
+            ok "dual-cert serves ML-DSA-65 for ML-DSA-only client"
+        else
+            bad "dual-cert serves ML-DSA-65 for ML-DSA-only client"
+        fi
+        pq_out=$(echo | timeout 5 "$PQ_OPENSSL" s_client \
+            -connect 127.0.0.1:18102 -servername alpha.local -tls1_3 \
+            -sigalgs ecdsa_secp256r1_sha256 2>&1) || true
+        if printf '%s' "$pq_out" | grep -qF "Peer signature type: ecdsa_secp256r1_sha256" \
+           && printf '%s' "$pq_out" | grep -qF "New, TLSv1.3"; then
+            ok "dual-cert serves classical ECDSA cert for ECDSA-only client"
+        else
+            bad "dual-cert serves classical ECDSA cert for ECDSA-only client"
+        fi
+        pq_out=$(echo | timeout 5 "$PQ_OPENSSL" s_client \
+            -connect 127.0.0.1:18102 -servername alpha.local -tls1_2 2>&1) || true
+        if printf '%s' "$pq_out" | grep -qF "Peer signature type: ecdsa_secp256r1_sha256" \
+           && printf '%s' "$pq_out" | grep -qF "New, TLSv1.2"; then
+            ok "dual-cert TLS 1.2 uses classical cert"
+        else
+            bad "dual-cert TLS 1.2 uses classical cert"
+        fi
+        pq_out=$(echo | timeout 5 "$PQ_OPENSSL" s_client \
+            -connect 127.0.0.1:18102 -servername beta.local -tls1_3 2>&1) || true
+        if printf '%s' "$pq_out" | grep -qF "Peer signature type: rsa_pss_rsae_sha256" \
+           && printf '%s' "$pq_out" | grep -qF "New, TLSv1.3"; then
+            ok "classical-only SNI site keeps RSA certificate alongside PQ default site"
+        else
+            bad "classical-only SNI site keeps RSA certificate alongside PQ default site"
+        fi
+        pq_out=$(echo | timeout 5 "$PQ_OPENSSL" s_client \
+            -connect 127.0.0.1:18102 -servername beta.local -tls1_3 \
+            -sigalgs mldsa65 2>&1) || true
+        if printf '%s' "$pq_out" | grep -qF "New, (NONE)" \
+           && ! printf '%s' "$pq_out" | grep -qF "New, TLSv1.3"; then
+            ok "classical-only SNI site does not offer inherited ML-DSA cert"
+        else
+            bad "classical-only SNI site does not offer inherited ML-DSA cert"
+        fi
+    else
+        echo "skip - ML-DSA dual-cert tests need an OpenSSL 3.5+ s_client"
+    fi
+fi
 
 # --- ML-KEM known-answer tests (NIST ACVP vector subset) --------------------
 echo
