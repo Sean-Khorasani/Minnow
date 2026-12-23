@@ -13,8 +13,15 @@ HTML docs: <https://mbed-tls.readthedocs.io>.
 
 The top-level `Makefile` builds this automatically (`make` at repo root)
 and links `libmbed.a` into `webserver`. To extend the profile, add the
-upstream `.c` file(s) to `library/` and to `SRCS` in this Makefile
+upstream `.c` file(s) to `library/` and to `LIB_SRCS` in this Makefile
 (objs are only pulled by the linker when referenced).
+
+The vendored upstream files stay pristine. `patches/*.patch` are applied at
+build time to a staged copy under `objs/src/`; the staged `library/*.c` and
+headers are what gets compiled (with `-I../../src`, so the patch can call the
+transport-free ML-KEM/Keccak primitives in `../../src/crypto/`). Rebuilding
+since the staged copy is generated from `include/` + `library/` + the patches
+is deterministic; `make clean` removes `objs/` including the staged tree.
 
 ## Profile (deliberately narrow)
 
@@ -42,8 +49,12 @@ rejected.
 ## Known leftovers
 
 `dhm.o`/`sha3.o`/`asn1write.o` are still pulled by small references from
-the SSL/PSA layer; harmless (tens of KB). ML-KEM/ML-DSA are **not** part of
-Mbed TLS 3.6.5.
+the SSL/PSA layer; harmless (tens of KB). Upstream Mbed TLS 3.6.5 has no
+ML-KEM/ML-DSA. The build-time patch `patches/0001-tls13-mlkem.patch` adds
+TLS 1.3 hybrid (RFC 10024) and raw ML-KEM (draft-ietf-tls-mlkem) key shares
+to `ssl_tls13_{generic,server,keys}.c`, calling `src/crypto/kem_ml.c`;
+ML-DSA authentication is still absent and fails closed at startup on this
+backend.
 
 ## Certificates, keys, revocation (what is on/off and why)
 
