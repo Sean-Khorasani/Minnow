@@ -755,6 +755,15 @@ expect_tls_reject "cert/key mismatch fails closed" \
 expect_tls_reject "malformed CRL fails closed" \
     "$TLS_TMP/bad/badcrl.conf" "failed to parse CRL"
 
+# --- ML-KEM known-answer tests (NIST ACVP vector subset) --------------------
+echo
+echo "--- ML-KEM KAT ---"
+if make -s test-pq; then
+    ok "ML-KEM KAT (keygen/encap/decap/valid checks, all 3 parameter sets)"
+else
+    bad "ML-KEM KAT"
+fi
+
 echo
 echo "passed: $PASS  failed: $FAIL"
 [ "$FAIL" -eq 0 ]
