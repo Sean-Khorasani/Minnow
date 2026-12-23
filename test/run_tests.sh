@@ -702,7 +702,7 @@ write_tls_conf "$TLS_TMP/bad/badalpn.conf" \
     "tls_listen 127.0.0.1:18191" \
     "tls_cert $TLSDIR/alpha.crt" \
     "tls_key $TLSDIR/alpha.key" \
-    "tls_alpn h2" \
+    "tls_alpn h3" \
     "root $TLSROOT/alpha"
 write_tls_conf "$TLS_TMP/bad/badtickets.conf" \
     "tls_listen 127.0.0.1:18191" \
@@ -856,7 +856,7 @@ expect_tls_reject "tls_listen without tls_key fails closed" \
 expect_tls_reject "tls_min_version 1.1 fails closed with line number" \
     "$TLS_TMP/bad/badmin.conf" "/badmin.conf:16: tls_min_version must be 1.2 or 1.3"
 expect_tls_reject "unsupported tls_alpn protocol fails closed" \
-    "$TLS_TMP/bad/badalpn.conf" '/badalpn.conf:16: unsupported ALPN protocol "h2"'
+    "$TLS_TMP/bad/badalpn.conf" '/badalpn.conf:16: unsupported ALPN protocol "h3"'
 expect_tls_reject "invalid tls_tickets value fails closed" \
     "$TLS_TMP/bad/badtickets.conf" "/badtickets.conf:16: tls_tickets expects 0 or 1"
 expect_tls_reject "missing tls_crl file fails closed" \
