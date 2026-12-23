@@ -1737,12 +1737,29 @@ static int setup_tls(void) {
     for (i = 0; i < cfg.site_count; i++) {
         Site *s = &cfg.sites[i];
         if (!s->tls_listen_count) continue;
+        if ((s->tls_cert_pq[0] || s->tls_key_pq[0]) &&
+            (!tls_cap || !tls_cap->mldsa)) {
+            int line = s->tls_cert_pq[0] ? s->tls_cert_pq_line
+                                         : s->tls_key_pq_line;
+            if (!line) line = s->tls_listen_line[0];
+            fprintf(stderr,
+                    "tls: site %u (config line %d): tls_cert_pq/tls_key_pq "
+                    "(ML-DSA) are not supported by %s %s\n",
+                    i, line,
+                    (tls_cap && tls_cap->name) ? tls_cap->name : "backend",
+                    (tls_cap && tls_cap->version) ? tls_cap->version : "?");
+            goto fail;
+        }
         {
             MfTlsCertSource src;
             memset(&src, 0, sizeof(src));
             src.site_index = i;
             snprintf(src.cert_path, sizeof(src.cert_path), "%s", s->tls_cert);
             snprintf(src.key_path, sizeof(src.key_path), "%s", s->tls_key);
+            snprintf(src.pq_cert_path, sizeof(src.pq_cert_path), "%s",
+                     s->tls_cert_pq);
+            snprintf(src.pq_key_path, sizeof(src.pq_key_path), "%s",
+                     s->tls_key_pq);
             for (j = 0; j < s->name_count && j < MF_MAX_NAMES; j++) {
                 src.names[j] = s->names[j];
                 if (s->names[j].is_default) src.is_default = 1;
@@ -1794,12 +1811,15 @@ static int setup_tls(void) {
         fprintf(stderr, "tls: %s\n", err);
         goto fail;
     }
-    fprintf(stderr, "tls: %s %s (TLS 1.2-1.3, tickets=%d, ocsp=%d, crl=%d)\n",
+    fprintf(stderr, "tls: %s %s (TLS 1.2-1.3, tickets=%d, ocsp=%d, crl=%d, "
+            "pq_kex=%d, pq_auth=%d)\n",
             (tls_cap && tls_cap->name) ? tls_cap->name : "backend",
             (tls_cap && tls_cap->version) ? tls_cap->version : "?",
             tls_cap ? tls_cap->tickets : 0,
             tls_cap ? tls_cap->ocsp_stapling : 0,
-            tls_cap ? tls_cap->crl : 0);
+            tls_cap ? tls_cap->crl : 0,
+            tls_cap ? tls_cap->mlkem : 0,
+            tls_cap ? tls_cap->mldsa : 0);
     return 0;
 
 fail:
