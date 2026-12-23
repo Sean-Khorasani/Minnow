@@ -78,6 +78,15 @@ typedef struct {
     int tls_cert_pq_line, tls_key_pq_line;
     int tls_min_line, tls_alpn_line, tls_tickets_line;
     int tls_first_line;          /* first explicit TLS directive in scope */
+    /* HTTP/2 (Phase 4): toggles h2/h2c serving on this site and its limits. */
+    int http2;                   /* 1 = serve HTTP/2 */
+    unsigned http2_max_streams;  /* concurrent stream cap, 0 = unset */
+    size_t http2_max_header_list;/* header-list cap in octets, 0 = unset */
+    int http2_prior_knowledge;   /* 1 = h2c prior-knowledge (no Upgrade sniffing) */
+    int http2_line;              /* line of the `http2` directive */
+    int http2_prior_knowledge_line;
+    int http2_max_streams_line;
+    int http2_max_header_list_line;
     size_t cache_bytes;
     size_t cache_file_max;
     unsigned cache_entries;
