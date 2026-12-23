@@ -1,0 +1,485 @@
+--- a/library/ssl_misc.h
++++ b/library/ssl_misc.h
+@@ -21,6 +21,10 @@
+ 
+ #include "mbedtls/cipher.h"
+ 
++#if defined(MBEDTLS_SSL_PROTO_TLS1_3)
++#include "crypto/kem_ml.h"
++#endif
++
+ #if defined(MBEDTLS_USE_PSA_CRYPTO) || defined(MBEDTLS_SSL_PROTO_TLS1_3)
+ #include "psa/crypto.h"
+ #include "psa_util_internal.h"
+@@ -949,6 +953,10 @@
+                                 * On the client: Defaults to the first
+                                 * entry in the client's group list,
+                                 * but can be overwritten by the HRR. */
++    unsigned char pq_ek[MF_MLKEM1024_ECBYTES]; /* client ML-KEM ek */
++    size_t pq_ek_len;
++    unsigned char pq_ss[MF_MLKEM512_SHAREDBYTES]; /* server ML-KEM ss */
++    size_t pq_ss_len;
+ #endif /* MBEDTLS_SSL_PROTO_TLS1_3 */
+ 
+ #if defined(MBEDTLS_SSL_CLI_C)
+@@ -2223,6 +2231,23 @@
+     size_t *out_len);
+ #endif /* PSA_WANT_ALG_ECDH || PSA_WANT_ALG_FFDH */
+ 
++#if defined(MBEDTLS_SSL_PROTO_TLS1_3) && \
++    defined(MBEDTLS_SSL_TLS1_3_KEY_EXCHANGE_MODE_SOME_EPHEMERAL_ENABLED)
++MBEDTLS_CHECK_RETURN_CRITICAL
++int mbedtls_ssl_tls13_pq_parse_key_share(mbedtls_ssl_context *ssl,
++                                         uint16_t named_group,
++                                         const unsigned char *key_exchange,
++                                         size_t key_exchange_len);
++
++MBEDTLS_CHECK_RETURN_CRITICAL
++int mbedtls_ssl_tls13_pq_generate_and_write_key_share(
++    mbedtls_ssl_context *ssl,
++    uint16_t named_group,
++    unsigned char *buf,
++    unsigned char *end,
++    size_t *out_len);
++#endif
++
+ #if defined(MBEDTLS_SSL_EARLY_DATA)
+ int mbedtls_ssl_tls13_write_early_data_ext(mbedtls_ssl_context *ssl,
+                                            int in_new_session_ticket,
+@@ -2374,6 +2399,28 @@
+            named_group <= MBEDTLS_SSL_IANA_TLS_GROUP_FFDHE8192;
+ }
+ 
++#if defined(MBEDTLS_SSL_PROTO_TLS1_3)
++static inline int mbedtls_ssl_tls13_named_group_is_pq_hybrid(uint16_t named_group)
++{
++    return named_group == MF_TLS_GROUP_X25519MLKEM768 ||
++           named_group == MF_TLS_GROUP_SECP256R1MLKEM768 ||
++           named_group == MF_TLS_GROUP_SECP384R1MLKEM1024;
++}
++
++static inline int mbedtls_ssl_tls13_named_group_is_pq_raw(uint16_t named_group)
++{
++    return named_group == MF_TLS_GROUP_MLKEM512 ||
++           named_group == MF_TLS_GROUP_MLKEM768 ||
++           named_group == MF_TLS_GROUP_MLKEM1024;
++}
++
++static inline int mbedtls_ssl_tls13_named_group_is_pq(uint16_t named_group)
++{
++    return mbedtls_ssl_tls13_named_group_is_pq_hybrid(named_group) ||
++           mbedtls_ssl_tls13_named_group_is_pq_raw(named_group);
++}
++#endif /* MBEDTLS_SSL_PROTO_TLS1_3 */
++
+ static inline int mbedtls_ssl_named_group_is_offered(
+     const mbedtls_ssl_context *ssl, uint16_t named_group)
+ {
+@@ -2394,6 +2441,11 @@
+ 
+ static inline int mbedtls_ssl_named_group_is_supported(uint16_t named_group)
+ {
++#if defined(MBEDTLS_SSL_PROTO_TLS1_3)
++    if (mbedtls_ssl_tls13_named_group_is_pq(named_group)) {
++        return 1;
++    }
++#endif
+ #if defined(PSA_WANT_ALG_ECDH)
+     if (mbedtls_ssl_tls13_named_group_is_ecdhe(named_group)) {
+         if (mbedtls_ssl_get_ecp_group_id_from_tls_id(named_group) !=
+--- a/library/ssl_msg.c
++++ b/library/ssl_msg.c
+@@ -5725,6 +5725,7 @@
+ MBEDTLS_CHECK_RETURN_CRITICAL
+ static int ssl_tls13_handle_hs_message_post_handshake(mbedtls_ssl_context *ssl)
+ {
++    (void) ssl;
+ 
+     MBEDTLS_SSL_DEBUG_MSG(3, ("received post-handshake message"));
+ 
+--- a/library/ssl_tls13_generic.c
++++ b/library/ssl_tls13_generic.c
+@@ -1607,6 +1607,238 @@
+ 
+     return 0;
+ }
++
++/*
++ * Post-quantum TLS 1.3 key shares (RFC 10024 hybrids + draft-ietf-tls-mlkem
++ * raw ML-KEM groups). The ML-KEM primitives live in src/crypto/kem_ml.c
++ * (transport-free); this glue only splits/assembles the wire key_share and
++ * validates the FIPS 203 ek before server encapsulation.
++ */
++int mbedtls_ssl_tls13_pq_parse_key_share(mbedtls_ssl_context *ssl,
++                                         uint16_t named_group,
++                                         const unsigned char *key_exchange,
++                                         size_t key_exchange_len)
++{
++    mbedtls_ssl_handshake_params *handshake = ssl->handshake;
++    const unsigned char *ek = NULL;
++    const unsigned char *ecdh = NULL;
++    size_t ek_len = 0, ecdh_len = 0;
++    int valid = 0;
++
++    handshake->pq_ek_len = 0;
++    switch (named_group) {
++        case MF_TLS_GROUP_X25519MLKEM768:
++            if (key_exchange_len != MF_MLKEM768_ECBYTES + 32) {
++                goto illegal_parameter;
++            }
++            ek = key_exchange;
++            ek_len = MF_MLKEM768_ECBYTES;
++            ecdh = key_exchange + MF_MLKEM768_ECBYTES;
++            ecdh_len = 32;
++            valid = mf_mlkem768_ek_valid(ek);
++            break;
++        case MF_TLS_GROUP_SECP256R1MLKEM768:
++            if (key_exchange_len != 65 + MF_MLKEM768_ECBYTES) {
++                goto illegal_parameter;
++            }
++            ecdh = key_exchange;
++            ecdh_len = 65;
++            ek = key_exchange + 65;
++            ek_len = MF_MLKEM768_ECBYTES;
++            valid = mf_mlkem768_ek_valid(ek);
++            break;
++        case MF_TLS_GROUP_SECP384R1MLKEM1024:
++            if (key_exchange_len != 97 + MF_MLKEM1024_ECBYTES) {
++                goto illegal_parameter;
++            }
++            ecdh = key_exchange;
++            ecdh_len = 97;
++            ek = key_exchange + 97;
++            ek_len = MF_MLKEM1024_ECBYTES;
++            valid = mf_mlkem1024_ek_valid(ek);
++            break;
++        case MF_TLS_GROUP_MLKEM512:
++            if (key_exchange_len != MF_MLKEM512_ECBYTES) {
++                goto illegal_parameter;
++            }
++            ek = key_exchange;
++            ek_len = MF_MLKEM512_ECBYTES;
++            valid = mf_mlkem512_ek_valid(ek);
++            break;
++        case MF_TLS_GROUP_MLKEM768:
++            if (key_exchange_len != MF_MLKEM768_ECBYTES) {
++                goto illegal_parameter;
++            }
++            ek = key_exchange;
++            ek_len = MF_MLKEM768_ECBYTES;
++            valid = mf_mlkem768_ek_valid(ek);
++            break;
++        case MF_TLS_GROUP_MLKEM1024:
++            if (key_exchange_len != MF_MLKEM1024_ECBYTES) {
++                goto illegal_parameter;
++            }
++            ek = key_exchange;
++            ek_len = MF_MLKEM1024_ECBYTES;
++            valid = mf_mlkem1024_ek_valid(ek);
++            break;
++        default:
++            return MBEDTLS_ERR_SSL_INTERNAL_ERROR;
++    }
++
++    if (!valid) {
++        goto illegal_parameter;
++    }
++    if (ecdh != NULL) {
++        if (ecdh_len > sizeof(handshake->xxdh_psa_peerkey)) {
++            goto illegal_parameter;
++        }
++        /* ECDH component: X25519 raw 32 bytes; NIST curves uncompressed
++         * point (0x04 prefix). */
++        if (ecdh_len != 32 && ecdh[0] != 0x04) {
++            goto illegal_parameter;
++        }
++        memcpy(handshake->xxdh_psa_peerkey, ecdh, ecdh_len);
++        handshake->xxdh_psa_peerkey_len = ecdh_len;
++    }
++    memcpy(handshake->pq_ek, ek, ek_len);
++    handshake->pq_ek_len = ek_len;
++    return 0;
++
++illegal_parameter:
++    MBEDTLS_SSL_PEND_FATAL_ALERT(MBEDTLS_SSL_ALERT_MSG_ILLEGAL_PARAMETER,
++                                 MBEDTLS_ERR_SSL_ILLEGAL_PARAMETER);
++    return MBEDTLS_ERR_SSL_ILLEGAL_PARAMETER;
++}
++
++int mbedtls_ssl_tls13_pq_generate_and_write_key_share(
++    mbedtls_ssl_context *ssl,
++    uint16_t named_group,
++    unsigned char *buf,
++    unsigned char *end,
++    size_t *out_len)
++{
++    int ret;
++    int rc;
++    mbedtls_ssl_handshake_params *handshake = ssl->handshake;
++    unsigned char m[MF_MLKEM512_SEEDBYTES];
++    unsigned char ct[MF_MLKEM1024_CTBYTES];
++    unsigned char ss[MF_MLKEM512_SHAREDBYTES];
++    size_t ct_len = 0, ct_off = 0, total_len = 0;
++    size_t ecdh_off = 0, ecdh_len = 0;
++    uint16_t ecdh_group = 0;
++
++    *out_len = 0;
++    switch (named_group) {
++        case MF_TLS_GROUP_X25519MLKEM768:
++            if (handshake->pq_ek_len != MF_MLKEM768_ECBYTES) {
++                return MBEDTLS_ERR_SSL_HANDSHAKE_FAILURE;
++            }
++            ct_len = MF_MLKEM768_CTBYTES;
++            total_len = ct_len + 32;
++            ct_off = 0;
++            ecdh_off = ct_len;
++            ecdh_len = 32;
++            ecdh_group = MBEDTLS_SSL_IANA_TLS_GROUP_X25519;
++            break;
++        case MF_TLS_GROUP_SECP256R1MLKEM768:
++            if (handshake->pq_ek_len != MF_MLKEM768_ECBYTES) {
++                return MBEDTLS_ERR_SSL_HANDSHAKE_FAILURE;
++            }
++            ct_len = MF_MLKEM768_CTBYTES;
++            ecdh_len = 65;
++            total_len = ecdh_len + ct_len;
++            ecdh_off = 0;
++            ct_off = ecdh_len;
++            ecdh_group = MBEDTLS_SSL_IANA_TLS_GROUP_SECP256R1;
++            break;
++        case MF_TLS_GROUP_SECP384R1MLKEM1024:
++            if (handshake->pq_ek_len != MF_MLKEM1024_ECBYTES) {
++                return MBEDTLS_ERR_SSL_HANDSHAKE_FAILURE;
++            }
++            ct_len = MF_MLKEM1024_CTBYTES;
++            ecdh_len = 97;
++            total_len = ecdh_len + ct_len;
++            ecdh_off = 0;
++            ct_off = ecdh_len;
++            ecdh_group = MBEDTLS_SSL_IANA_TLS_GROUP_SECP384R1;
++            break;
++        case MF_TLS_GROUP_MLKEM512:
++            if (handshake->pq_ek_len != MF_MLKEM512_ECBYTES) {
++                return MBEDTLS_ERR_SSL_HANDSHAKE_FAILURE;
++            }
++            ct_len = MF_MLKEM512_CTBYTES;
++            total_len = ct_len;
++            break;
++        case MF_TLS_GROUP_MLKEM768:
++            if (handshake->pq_ek_len != MF_MLKEM768_ECBYTES) {
++                return MBEDTLS_ERR_SSL_HANDSHAKE_FAILURE;
++            }
++            ct_len = MF_MLKEM768_CTBYTES;
++            total_len = ct_len;
++            break;
++        case MF_TLS_GROUP_MLKEM1024:
++            if (handshake->pq_ek_len != MF_MLKEM1024_ECBYTES) {
++                return MBEDTLS_ERR_SSL_HANDSHAKE_FAILURE;
++            }
++            ct_len = MF_MLKEM1024_CTBYTES;
++            total_len = ct_len;
++            break;
++        default:
++            return MBEDTLS_ERR_SSL_INTERNAL_ERROR;
++    }
++
++    if ((size_t) (end - buf) < total_len) {
++        return MBEDTLS_ERR_SSL_BUFFER_TOO_SMALL;
++    }
++    ret = ssl->conf->f_rng(ssl->conf->p_rng, m, sizeof(m));
++    if (ret != 0) {
++        return ret;
++    }
++
++    switch (named_group) {
++        case MF_TLS_GROUP_X25519MLKEM768:
++        case MF_TLS_GROUP_SECP256R1MLKEM768:
++            rc = mf_mlkem768_encaps(handshake->pq_ek, m, ct, ss);
++            break;
++        case MF_TLS_GROUP_SECP384R1MLKEM1024:
++        case MF_TLS_GROUP_MLKEM1024:
++            rc = mf_mlkem1024_encaps(handshake->pq_ek, m, ct, ss);
++            break;
++        case MF_TLS_GROUP_MLKEM512:
++            rc = mf_mlkem512_encaps(handshake->pq_ek, m, ct, ss);
++            break;
++        default: /* MLKEM768 */
++            rc = mf_mlkem768_encaps(handshake->pq_ek, m, ct, ss);
++            break;
++    }
++    if (rc != 0) {
++        ret = MBEDTLS_ERR_SSL_INTERNAL_ERROR;
++        goto cleanup;
++    }
++
++    if (ecdh_group != 0) {
++        size_t actual_len = 0;
++        ret = mbedtls_ssl_tls13_generate_and_write_xxdh_key_exchange(
++            ssl, ecdh_group, buf + ecdh_off, end, &actual_len);
++        if (ret != 0) {
++            goto cleanup;
++        }
++        if (actual_len != ecdh_len) {
++            ret = MBEDTLS_ERR_SSL_INTERNAL_ERROR;
++            goto cleanup;
++        }
++    }
++    memcpy(buf + ct_off, ct, ct_len);
++    memcpy(handshake->pq_ss, ss, sizeof(ss));
++    handshake->pq_ss_len = sizeof(ss);
++    *out_len = total_len;
++    ret = 0;
++
++cleanup:
++    mbedtls_platform_zeroize(m, sizeof(m));
++    mbedtls_platform_zeroize(ss, sizeof(ss));
++    return ret;
++}
+ #endif /* MBEDTLS_SSL_TLS1_3_KEY_EXCHANGE_MODE_SOME_EPHEMERAL_ENABLED */
+ 
+ /* RFC 8446 section 4.2
+--- a/library/ssl_tls13_server.c
++++ b/library/ssl_tls13_server.c
+@@ -971,6 +971,16 @@
+                 return ret;
+             }
+ 
++        } else if (mbedtls_ssl_tls13_named_group_is_pq(group)) {
++            MBEDTLS_SSL_DEBUG_MSG(2, ("PQ group: %s (%04x)",
++                                      mbedtls_ssl_named_group_to_str(group),
++                                      group));
++            ret = mbedtls_ssl_tls13_pq_parse_key_share(
++                ssl, group, key_exchange, key_exchange_len);
++            if (ret != 0) {
++                return ret;
++            }
++
+         } else {
+             MBEDTLS_SSL_DEBUG_MSG(4, ("Unrecognized NamedGroup %u",
+                                       (unsigned) group));
+@@ -2103,6 +2113,14 @@
+                 ret);
+             return ret;
+         }
++    } else if (mbedtls_ssl_tls13_named_group_is_pq(named_group)) {
++        ret = mbedtls_ssl_tls13_pq_generate_and_write_key_share(
++            ssl, named_group, buf, end, out_len);
++        if (ret != 0) {
++            MBEDTLS_SSL_DEBUG_RET(
++                1, "mbedtls_ssl_tls13_pq_generate_and_write_key_share", ret);
++            return ret;
++        }
+     } else
+ #endif /* MBEDTLS_SSL_TLS1_3_KEY_EXCHANGE_MODE_SOME_EPHEMERAL_ENABLED */
+     if (0 /* Other kinds of KEMs */) {
+--- a/library/ssl_tls13_keys.c
++++ b/library/ssl_tls13_keys.c
+@@ -1479,38 +1479,84 @@
+      * are derived in the handshake secret derivation stage.
+      */
+     if (mbedtls_ssl_tls13_key_exchange_mode_with_ephemeral(ssl)) {
+-        if (mbedtls_ssl_tls13_named_group_is_ecdhe(handshake->offered_group_id) ||
+-            mbedtls_ssl_tls13_named_group_is_ffdh(handshake->offered_group_id)) {
++        uint16_t group = handshake->offered_group_id;
++        int is_hybrid = mbedtls_ssl_tls13_named_group_is_pq_hybrid(group);
++        int is_raw_pq = mbedtls_ssl_tls13_named_group_is_pq_raw(group);
++
++        if (is_raw_pq) {
++            /* Raw ML-KEM groups (draft-ietf-tls-mlkem): the server has
++             * already encapsulated in ssl_tls13_generate_and_write_key_share. */
++            shared_secret_len = handshake->pq_ss_len;
++            if (shared_secret_len != 32) {
++                return MBEDTLS_ERR_SSL_INTERNAL_ERROR;
++            }
++            shared_secret = mbedtls_calloc(1, shared_secret_len);
++            if (shared_secret == NULL) {
++                return MBEDTLS_ERR_SSL_ALLOC_FAILED;
++            }
++            memcpy(shared_secret, handshake->pq_ss, shared_secret_len);
++        } else if (mbedtls_ssl_tls13_named_group_is_ecdhe(group) ||
++                   mbedtls_ssl_tls13_named_group_is_ffdh(group) ||
++                   is_hybrid) {
+ #if defined(PSA_WANT_ALG_ECDH) || defined(PSA_WANT_ALG_FFDH)
+             psa_algorithm_t alg =
+-                mbedtls_ssl_tls13_named_group_is_ecdhe(handshake->offered_group_id) ?
+-                PSA_ALG_ECDH : PSA_ALG_FFDH;
++                mbedtls_ssl_tls13_named_group_is_ffdh(group) ?
++                PSA_ALG_FFDH : PSA_ALG_ECDH;
+ 
+             /* Compute ECDH shared secret. */
+             psa_status_t status = PSA_ERROR_GENERIC_ERROR;
+             psa_key_attributes_t key_attributes = PSA_KEY_ATTRIBUTES_INIT;
++            size_t ecdh_len, ecdh_off = 0;
+ 
+             status = psa_get_key_attributes(handshake->xxdh_psa_privkey,
+                                             &key_attributes);
+             if (status != PSA_SUCCESS) {
+                 ret = PSA_TO_MBEDTLS_ERR(status);
++                goto cleanup;
+             }
+ 
+-            shared_secret_len = PSA_BITS_TO_BYTES(
+-                psa_get_key_bits(&key_attributes));
++            ecdh_len = PSA_BITS_TO_BYTES(psa_get_key_bits(&key_attributes));
++            shared_secret_len = ecdh_len;
++            if (is_hybrid) {
++                if (handshake->pq_ss_len != 32) {
++                    ret = MBEDTLS_ERR_SSL_INTERNAL_ERROR;
++                    goto cleanup;
++                }
++                shared_secret_len += handshake->pq_ss_len;
++            }
+             shared_secret = mbedtls_calloc(1, shared_secret_len);
+             if (shared_secret == NULL) {
+                 return MBEDTLS_ERR_SSL_ALLOC_FAILED;
+             }
++            if (is_hybrid) {
++                if (group == MF_TLS_GROUP_X25519MLKEM768) {
++                    /* RFC 10024: ML-KEM ss || X25519 ss */
++                    memcpy(shared_secret, handshake->pq_ss,
++                           handshake->pq_ss_len);
++                    ecdh_off = handshake->pq_ss_len;
++                } else {
++                    /* RFC 10024: ECDH ss || ML-KEM ss */
++                    memcpy(shared_secret + ecdh_len, handshake->pq_ss,
++                           handshake->pq_ss_len);
++                }
++            }
+ 
+-            status = psa_raw_key_agreement(
+-                alg, handshake->xxdh_psa_privkey,
+-                handshake->xxdh_psa_peerkey, handshake->xxdh_psa_peerkey_len,
+-                shared_secret, shared_secret_len, &shared_secret_len);
+-            if (status != PSA_SUCCESS) {
+-                ret = PSA_TO_MBEDTLS_ERR(status);
+-                MBEDTLS_SSL_DEBUG_RET(1, "psa_raw_key_agreement", ret);
+-                goto cleanup;
++            {
++                size_t out_len = 0;
++                status = psa_raw_key_agreement(
++                    alg, handshake->xxdh_psa_privkey,
++                    handshake->xxdh_psa_peerkey,
++                    handshake->xxdh_psa_peerkey_len,
++                    shared_secret + ecdh_off, ecdh_len, &out_len);
++                if (status != PSA_SUCCESS) {
++                    ret = PSA_TO_MBEDTLS_ERR(status);
++                    MBEDTLS_SSL_DEBUG_RET(1, "psa_raw_key_agreement", ret);
++                    goto cleanup;
++                }
++                if (out_len != ecdh_len) {
++                    ret = MBEDTLS_ERR_SSL_INTERNAL_ERROR;
++                    goto cleanup;
++                }
+             }
+ 
+             status = psa_destroy_key(handshake->xxdh_psa_privkey);
+@@ -1521,6 +1567,9 @@
+             }
+ 
+             handshake->xxdh_psa_privkey = MBEDTLS_SVC_KEY_ID_INIT;
++#else /* PSA_WANT_ALG_ECDH || PSA_WANT_ALG_FFDH */
++            ret = MBEDTLS_ERR_SSL_FEATURE_UNAVAILABLE;
++            goto cleanup;
+ #endif /* PSA_WANT_ALG_ECDH || PSA_WANT_ALG_FFDH */
+         } else {
+             MBEDTLS_SSL_DEBUG_MSG(1, ("Group not supported."));
