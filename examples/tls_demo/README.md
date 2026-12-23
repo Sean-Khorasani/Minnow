@@ -57,8 +57,11 @@ make                        # vendored mbedTLS 3.6.5 (default, static)
 make TLS_BACKEND=openssl    # system OpenSSL shared libs
 ```
 
-The only capability difference is OCSP stapling: the OpenSSL build supports
-`tls_ocsp_staple <der-file>`; the vendored mbedTLS profile does not expose a
-server stapling API, so `tls_ocsp_staple` fails closed at startup there.
-See the main [README](../../README.md#https--tls) for every TLS directive,
-defaults, fail-closed rules and the suite/matrix coverage.
+Capabilities differ by backend and are reported in the startup line
+(`pq_kex=`, `pq_auth=`): OpenSSL ≥ 3.5 adds native hybrid/raw ML-KEM groups
+and ML-DSA dual-certificate selection, while the vendored mbedTLS 3.6.5 build
+negotiates ML-KEM groups but fails closed on `tls_cert_pq`/`tls_key_pq`.
+OCSP stapling is supported only on OpenSSL. See the main
+[README](../../README.md#https--tls) and
+[Post-quantum TLS](../../README.md#post-quantum-tls) for every TLS directive,
+defaults, fail-closed rules, the capability matrix and suite coverage.
