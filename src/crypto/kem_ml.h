@@ -46,6 +46,16 @@
 #define MF_MLKEM1024_CTBYTES        1568    /* ciphertext 32(du*k+dv), k=4 */
 #define MF_MLKEM1024_SHAREDBYTES    32
 
+/* IANA TLS NamedGroup wire code points for the ML-KEM groups: RFC 10024
+ * hybrids plus draft-ietf-tls-mlkem raw ML-KEM groups. Shared by both TLS
+ * backends; the crypto primitives above stay transport-free. */
+#define MF_TLS_GROUP_MLKEM512            0x0200
+#define MF_TLS_GROUP_MLKEM768            0x0201
+#define MF_TLS_GROUP_MLKEM1024           0x0202
+#define MF_TLS_GROUP_SECP256R1MLKEM768   0x11EB
+#define MF_TLS_GROUP_X25519MLKEM768      0x11EC
+#define MF_TLS_GROUP_SECP384R1MLKEM1024  0x11ED
+
 /* ML-KEM-512 */
 int mf_mlkem512_keypair(unsigned char ek[static MF_MLKEM512_ECBYTES],
                          unsigned char dk[static MF_MLKEM512_DCBYTES],
