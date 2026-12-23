@@ -1,9 +1,11 @@
 # Vendored Mbed TLS 3.6.5 (minimal server profile) - builds libmbed.a.
 # See README.md in this directory for provenance and the profile summary.
+# Upstream sources stay pristine; patches under patches/ are applied at build
+# time to a staged copy under objs/src (which is build output / gitignored).
 CC      ?= gcc
 CFLAGS  ?= -O2 -Wall -Wextra -Iinclude
 
-SRCS := library/aes.c \
+LIB_SRCS := library/aes.c \
     library/aesni.c \
     library/asn1parse.c \
     library/asn1write.c \
@@ -68,20 +70,30 @@ SRCS := library/aes.c \
     library/version_features.c \
     library/x509.c \
     library/x509_crt.c \
-    library/x509_crl.c \
-    entropy_alt.c
-OBJS := $(foreach f,$(SRCS),objs/$(notdir $(f:.c=.o)))
+    library/x509_crl.c
+SRCS := $(LIB_SRCS) entropy_alt.c
+STAGE := objs/src
+PATCHES := $(sort $(wildcard patches/*.patch))
+STAGE_MARK := $(STAGE)/.patched
+OBJS := $(foreach f,$(LIB_SRCS),objs/$(notdir $(f:.c=.o))) objs/entropy_alt.o
 
 all: libmbed.a
 
 libmbed.a: $(OBJS)
 	ar rcs $@ $^
 
-objs/%.o: library/%.c | objs
-	$(CC) $(CFLAGS) -c $< -o $@
+$(STAGE_MARK): $(PATCHES) $(wildcard library/*.c library/*.h include/mbedtls/*.h include/psa/*.h)
+	rm -rf $(STAGE)
+	mkdir -p $(STAGE)
+	cp -R include library $(STAGE)/
+	for p in $(PATCHES); do patch -p1 -s -d $(STAGE) < $$p || exit 1; done
+	touch $@
 
-objs/entropy_alt.o: entropy_alt.c | objs
-	$(CC) $(CFLAGS) -c $< -o $@
+objs/%.o: $(STAGE_MARK) | objs
+	$(CC) $(CFLAGS) -I../../src -c $(STAGE)/library/$*.c -o $@
+
+objs/entropy_alt.o: entropy_alt.c $(STAGE_MARK) | objs
+	$(CC) $(CFLAGS) -I../../src -c $< -o $@
 
 objs:
 	mkdir -p objs
