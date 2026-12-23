@@ -764,6 +764,15 @@ else
     bad "ML-KEM KAT"
 fi
 
+# --- ML-DSA known-answer tests (NIST ACVP vector subset) --------------------
+echo
+echo "--- ML-DSA KAT ---"
+if make -s test-dsa; then
+    ok "ML-DSA KAT (keygen/sign/verify/format checks, all 3 parameter sets)"
+else
+    bad "ML-DSA KAT"
+fi
+
 echo
 echo "passed: $PASS  failed: $FAIL"
 [ "$FAIL" -eq 0 ]
