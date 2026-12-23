@@ -47,7 +47,8 @@ typedef struct {
     int tickets;                  /* stateless session tickets supported */
     int ocsp_stapling;            /* OCSP stapling supported */
     int crl;                      /* CRL parsing supported */
-    int mlkem;                    /* hybrid post-quantum groups */
+    int mlkem;                    /* PQ key exchange groups (hybrid + raw ML-KEM) */
+    int mldsa;                    /* ML-DSA dual-cert authentication supported */
     int alpn;                     /* ALPN negotiation */
     int resumption;               /* resumption supported (tickets or cache) */
 } MfTlsCapability;
@@ -58,6 +59,8 @@ typedef struct {
     unsigned site_index;
     char cert_path[MF_PATH_LEN];
     char key_path[MF_PATH_LEN];
+    char pq_cert_path[MF_PATH_LEN]; /* optional ML-DSA dual-cert ("" = none) */
+    char pq_key_path[MF_PATH_LEN];
     SiteName names[MF_MAX_NAMES];
     unsigned name_count;
     int is_default;               /* default_server on this site */
