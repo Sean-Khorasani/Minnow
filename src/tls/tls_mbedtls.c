@@ -18,6 +18,7 @@
 #include "tls_api.h"
 #include "common.h"
 #include "util.h"
+#include "crypto/kem_ml.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -264,12 +265,21 @@ const MfTlsCapability *mf_tls_context_create(MfTlsContext **ctx_out,
     }
     ctx->suite_ids[n] = 0;
     mbedtls_ssl_conf_ciphersuites(&ctx->conf, ctx->suite_ids);
-    /* Groups: X25519, P-256, P-384 (ffdhe2048 OFF by default). */
+    /* Groups: RFC 10024 hybrids first, then the classical required groups
+     * (never dropped), then the draft raw ML-KEM groups. Same order as the
+     * OpenSSL backend. TLS 1.2 filters these through its ECP curve table and
+     * therefore keeps using only the classical groups. */
     {
         static const uint16_t groups[] = {
+            MF_TLS_GROUP_X25519MLKEM768,
+            MF_TLS_GROUP_SECP256R1MLKEM768,
+            MF_TLS_GROUP_SECP384R1MLKEM1024,
             MBEDTLS_SSL_IANA_TLS_GROUP_X25519,
             MBEDTLS_SSL_IANA_TLS_GROUP_SECP256R1,
             MBEDTLS_SSL_IANA_TLS_GROUP_SECP384R1,
+            MF_TLS_GROUP_MLKEM768,
+            MF_TLS_GROUP_MLKEM512,
+            MF_TLS_GROUP_MLKEM1024,
             0
         };
         mbedtls_ssl_conf_groups(&ctx->conf, groups);
@@ -296,7 +306,8 @@ const MfTlsCapability *mf_tls_context_create(MfTlsContext **ctx_out,
     cap.tickets = ctx->ticket_ready;
     cap.ocsp_stapling = 0; /* mbedTLS 3.6.5 profile has no server stapling API */
     cap.crl = 1;
-    cap.mlkem = 0;          /* no post-quantum groups */
+    cap.mlkem = 1;          /* patched TLS 1.3 groups: hybrid + raw ML-KEM */
+    cap.mldsa = 0;          /* Mbed TLS 3.6.5 has no ML-DSA authentication */
     cap.alpn = 1;
     cap.resumption = ctx->ticket_ready;
     *ctx_out = ctx;
@@ -324,6 +335,13 @@ int mf_tls_context_add_cert(MfTlsContext *ctx, const MfTlsCertSource *source,
     }
     if (!source->cert_path[0] || !source->key_path[0]) {
         if (error && error_len) snprintf(error, error_len, "missing cert or key path");
+        return -1;
+    }
+    if (source->pq_cert_path[0] || source->pq_key_path[0]) {
+        if (error && error_len)
+            snprintf(error, error_len,
+                     "tls_cert_pq/tls_key_pq (ML-DSA) require an OpenSSL backend; "
+                     "Mbed TLS 3.6.5 has no ML-DSA support");
         return -1;
     }
     mat = &ctx->site_mat[source->site_index];
