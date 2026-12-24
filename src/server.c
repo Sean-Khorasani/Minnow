@@ -11,6 +11,7 @@
 #include "cache.h"
 #include "common.h"
 #include "http.h"
+#include "http2.h"
 #include "runtime.h"
 #include "tls_api.h"
 #include "util.h"
@@ -89,6 +90,8 @@ struct Conn {
     int sock_eof;           /* raw socket reached EOF */
     const Site *site;       /* resolved at accept / SNI / Host */
     Cache *cache;           /* the site's cache instance */
+    int is_h2;              /* 1 = HTTP/2 connection (ALPN h2 or prior-knowledge) */
+    H2Conn *h2;             /* h2 connection state (non-NULL when is_h2) */
     int listener;           /* index into listeners[]; -1 until accept */
     int be_fd;             /* backend socket; -1 when none */
     int be_ep_done;        /* be_fd registered with epoll? */
@@ -728,6 +731,16 @@ static void tls_select_site(Conn *c) {
             mf_conn_set_site(c->ctl_slot, (unsigned)idx);
         dl_set(c, now_ms() + (uint64_t)c->site->header_timeout * 1000u);
     }
+    /* Detect h2 via ALPN: if the negotiated ALPN is "h2", switch to h2 mode
+     * and create h2 connection state for stream multiplexing. */
+    if (!c->is_h2 && c->site->http2) {
+        const char *alpn = mf_tls_alpn(c->tls);
+        if (alpn && strcmp(alpn, "h2") == 0) {
+            c->is_h2 = 1;
+            c->h2 = http2_conn_create(c->site->http2_max_streams,
+                                      c->site->http2_max_header_list);
+        }
+    }
 }
 
 /* ---------- read pump ---------- */
@@ -1322,6 +1335,8 @@ static void accept_connections(int listener_index) {
             c->site = &cfg.sites[initial];
             c->cache = &caches[initial];
         }
+        c->is_h2 = 0;
+        c->h2 = NULL;
         if (ln->tls) {
             if (!tls_ctx) {
                 free(c);
