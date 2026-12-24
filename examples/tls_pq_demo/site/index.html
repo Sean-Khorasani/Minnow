@@ -1,0 +1,15 @@
+<!DOCTYPE html>
+<html>
+<head><title>Minnow TLS/PQC demo</title></head>
+<body>
+<h1>Minnow TLS / post-quantum TLS demo</h1>
+<p>This page is served over HTTPS on 127.0.0.1:8444. Pick a virtual host by
+SNI (<code>ecdsa.local</code>, <code>ec384.local</code>, <code>rsa.local</code>,
+<code>rsa3072.local</code>, and with <code>webserver-pq.conf</code>:
+<code>mldsa44.local</code>, <code>mldsa65.local</code>,
+<code>mldsa87.local</code>). Plain HTTP on :8094 answers with a 301 redirect
+to <code>https://127.0.0.1:8444</code>.</p>
+<p>Inspect the selected certificate/signature with <code>openssl s_client</code>
+and the negotiated hybrid/ML-KEM group with <code>-groups</code>.</p>
+</body>
+</html>
