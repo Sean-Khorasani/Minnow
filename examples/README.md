@@ -1,9 +1,10 @@
 # Examples
 
-Ten self-contained sample projects that exercise `Minnow`:
-seven backend-driven web apps, one static multi-page showcase, one HTTPS/SNI
-demo, and one all-in-one config that hosts every front door from a single
-process. Each folder has its own README, config and run scripts; nothing
+Thirteen self-contained sample projects that exercise `Minnow`: seven
+backend-driven web apps, one static multi-page showcase, two HTTPS/SNI demos
+(classical and post-quantum TLS), a microservices API gateway, a zero-downtime
+reload demo, and one all-in-one config that hosts the app front doors from a
+single process. Each folder has its own README, config and run scripts; nothing
 depends on npm packages being installed (prebuilt frontend assets are
 included).
 
@@ -16,7 +17,10 @@ sh examples/<example>/start-backend.sh   # web apps only
 sh examples/<example>/start-frontend.sh  # web apps only
 sh examples/static-gallery/start.sh      # static site (single script)
 sh examples/tls_demo/start.sh            # HTTPS + SNI demo on :8443
-sh examples/all-in-one/start.sh          # all front doors, one process
+sh examples/tls_pq_demo/start.sh         # redirect + classical TLS/PQC on :8094/:8444
+sh examples/microservices_gateway/start.sh  # gateway + two microservices
+sh examples/zero_downtime_reload/start.sh   # reload demo on :8092
+sh examples/all-in-one/start.sh          # app front doors, one process
 ```
 
 | Example | Type | Front door | Backend | Scripts |
@@ -30,14 +34,41 @@ sh examples/all-in-one/start.sh          # all front doors, one process
 | [`sinatra-linkloom/`](sinatra-linkloom/README.md) | Web app | C server `:8087` | Ruby 3.2 Sinatra + WEBrick (SQLite) `:4003` | `start-backend.sh`, `start-frontend.sh` |
 | [`static-gallery/`](static-gallery/README.md) | Static site | C server `:8085` | none | `start.sh` |
 | [`tls_demo/`](tls_demo/README.md) | HTTPS + SNI demo | C server `:8443` (TLS) | none | `start.sh` |
-| [`all-in-one/`](all-in-one/README.md) | Multi-site demo | C server `:8080`-`:8087`, `:8090`, `:8091` | all of the above backends | `start.sh` |
+| [`tls_pq_demo/`](tls_pq_demo/README.md) | HTTP→HTTPS + classical/PQC TLS | C server `:8094` → redirect, `:8444` (TLS) | none | `start.sh`, `probe.sh`, `gen-certs.sh` |
+| [`microservices_gateway/`](microservices_gateway/README.md) | API gateway + canary | C server `:8095` → redirect, `:8445` (TLS) | two Python JSON microservices `:9101`, `:9102` | `start.sh` |
+| [`zero_downtime_reload/`](zero_downtime_reload/README.md) | Zero-downtime reload | C server `:8092` | none | `start.sh`, `reload.sh`, `reload-demo.sh` |
+| [`all-in-one/`](all-in-one/README.md) | Multi-site demo | C server `:8080`-`:8087`, `:8090`, `:8091` | all app backends above | `start.sh` |
 
-Each script frees only the port it owns (via `fuser -k <port>/tcp`), starts
-its process detached with `setsid nohup`, waits until the port answers, and
-is safe to re-run. Runtime logs go to `/tmp/minnow/`.
+Each script frees only the ports it owns (via `fuser -k <port>/tcp`), starts
+its process detached with `setsid nohup`, waits until the port answers, and is
+safe to re-run. Runtime logs go to `/tmp/minnow/`.
+
+Logging is inspectable in every example, both from config and at runtime:
+
+- `tls_pq_demo` and `microservices_gateway` configure per-site logging
+  (`log_format json` on one vhost, Common Log Format on the rest); edit
+  `log_level` / `log_format` globally or inside a `server { }` block and
+  restart or `reload`.
+- `microservices_gateway`, `tls_pq_demo` and `zero_downtime_reload` expose an
+  admin socket; use `MFWS_ADMIN=<socket> ./webserver log_level ...` and
+  `./webserver log_format ...` to change request logging across all workers
+  at runtime (overrides per-site config until restart). `./webserver status
+  <site>` prints the resolved per-site config.
+- `zero_downtime_reload` switches `log_format common` → `json` via config
+  reload (`webserver-reloaded.conf`).
+
+Run `sh examples/tls_pq_demo/start.sh pq` only with a webserver built against
+OpenSSL ≥ 3.5 (`make clean && make TLS_BACKEND=openssl
+OPENSSL_PREFIX=$HOME/.local/openssl-4.1.1`); the default `start.sh` mode uses
+classical certificates and works on either TLS backend. `tls_pq_demo` and
+`microservices_gateway` generate or ship self-signed certificates for local
+demos; use `--cacert` or `-k` with curl.
 
 Stop one example by its ports, for example:
 
 ```sh
-fuser -k 8083/tcp 4000/tcp   # ws-chat frontend + backend
+fuser -k 8083/tcp 4000/tcp                  # ws-chat frontend + backend
+fuser -k 8095/tcp 8445/tcp 9101/tcp 9102/tcp # gateway + microservices
+fuser -k 8094/tcp 8444/tcp                  # tls_pq_demo
+fuser -k 8092/tcp                           # zero_downtime_reload
 ```
