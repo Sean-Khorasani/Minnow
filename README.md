@@ -71,7 +71,7 @@ directory.
     max_body 1m               # request bodies are bounded and buffered
 
     log_level info            # default verbosity: silent|error|warn|info|debug
-    log_format common         # default format: common (CLF) or json
+    log_format common         # default format: common or json
                               # (both also allowed per server { } block)
 
 ### Logging
@@ -86,30 +86,44 @@ addresses:
 Every completed request produces one log line unless filtered by the
 site's `log_level`. Global `log_level` / `log_format` are defaults every
 `server { }` block inherits; either directive may also appear inside a
-block to override one vhost. `log_format common` (the default) emits
-Combined Log Format with a trailing request-id field; `log_format json`
-switches that site's lines to one JSON object per line:
+block to override one vhost. `log_format common` (the default) emits one
+compact request line; `log_format json` switches that site's lines to one
+JSON object per line:
 
-    127.0.0.1 - - [24/Dec/2026:12:00:00 -0700] "GET / HTTP/1.1" 200 4375 "https://example.test/" "curl/8.5.0" req_id=3f2a9c01
+    127.0.0.1 [24/Dec/2026:12:00:00 -0700] "GET / HTTP/1.1" 200 4375 "https://example.test/" "curl/8.5.0" req_id=3f2a9c01
     {"ts":"[24/Dec/2026:12:00:00 -0700]","level":"info","req_id":"3f2a9c01","client":"127.0.0.1","method":"GET","target":"/","proto":"HTTP/1.1","status":200,"bytes":4375,"referer":"https://example.test/","ua":"curl/8.5.0"}
 
-The Common line carries the client address, the two standard `-`
-placeholders for RFC 1413 ident and authenticated user (Minnow runs
-neither ident nor HTTP auth), the quoted request line, status, body bytes,
-the actual `Referer` and `User-Agent` request headers (`-` when absent),
-and `req_id=`. Timestamps use local time with the numeric offset; quoted
-header and request fields are escaped and bounded so arbitrary header
-bytes cannot break or forge log lines. JSON logs the same fields by name.
+The `common` line layout is
+`client [local-time offset] "METHOD target proto" status bytes "referer" "user-agent" req_id=<id>`.
+There are **no `-` placeholder columns** (no legacy RFC 1413 ident/authuser
+fields). `Referer` and `User-Agent` carry the actual request header values;
+when a header is absent (for example a direct browser address-bar visit has
+no `Referer`), both formats write `""` (an empty value) instead of `"-"`.
+The only `-` left in timestamps like `-0700` is
+the timezone's numeric UTC offset. Quoted header and request fields are
+escaped and bounded so header bytes cannot forge log lines.
+
 Request IDs are 16 hex characters. A client may supply its own via the
 `X-Request-Id` request header (values longer than 16 characters are
 ignored); the same ID is echoed back in the `X-Request-Id` response
 header. Runtime logging commands (`log_level` and `log_format`) update
 shared-memory state seen immediately by every worker; once set, a runtime
 override takes precedence over per-site config (and over reloaded config)
-until the server restarts. `./webserver log_level` / `./webserver
-log_format` report the current runtime values; `./webserver status <site>`
-shows that site's resolved config values. For example,
-`./webserver log_level debug` or `./webserver log_format json`.
+until the server restarts. The CLI client talks to `MFWS_ADMIN` or, if
+`--admin` (`-a`) is given, to that explicit admin socket; without either it
+tries `/tmp/mfws-admin-<uid>.sock`, **not** a custom `admin_listen` path.
+Always pass the server's admin socket when `admin_listen` is customized:
+
+    ./webserver --admin /tmp/minnow-tls-pq-admin.sock log_level debug
+    ./webserver --admin /tmp/minnow-tls-pq-admin.sock log_level
+    ./webserver --admin /tmp/minnow-tls-pq-admin.sock log_format json
+    MFWS_ADMIN=/tmp/minnow-tls-pq-admin.sock ./webserver status rsa3072.local
+
+`./webserver log_level` / `./webserver log_format` report the current
+runtime values; `./webserver status <site>` shows resolved per-site
+config. On connect failure (e.g. `Connection refused` from a stale default
+socket file), the CLI prints the socket path it tried and hints at
+`--admin` / `MFWS_ADMIN`.
 
 ### Multi-site hosting (`server { }` blocks)
 
@@ -358,9 +372,13 @@ path or turn runtime control off in the global section:
     admin_listen none                     # disable runtime control
 
 The same binary is also the CLI client (the first argument is an admin verb
-when it is not a readable config path):
+when it is not a readable config path). Socket selection: `--admin <path>`
+(or `-a <path>`) overrides `MFWS_ADMIN`, which overrides the default
+`/tmp/mfws-admin-<uid>.sock`:
 
-    ./webserver ping                 # PONG when the control plane is up
+    ./webserver --admin /tmp/minnow-tls-pq-admin.sock ping   # explicit socket
+    MFWS_ADMIN=/tmp/minnow-tls-pq-admin.sock ./webserver ping # via environment
+    ./webserver ping                 # default /tmp/mfws-admin-<uid>.sock
     ./webserver list                 # per-site state, counters, listen addrs
     ./webserver status <site>        # full resolved settings for one site
     ./webserver stats                # workers, connections, requests, bytes
@@ -430,8 +448,8 @@ against a server on `127.0.0.1:18091`.
 
 ## Testing
 
-`make test` runs `test/run_tests.sh` (136 checks with the default mbedTLS
-backend, 125 with `TLS_BACKEND=openssl` on OpenSSL 3.0.13, 149 on OpenSSL
+`make test` runs `test/run_tests.sh` (141 checks with the default mbedTLS
+backend, 130 with `TLS_BACKEND=openssl` on OpenSSL 3.0.13, 154 on OpenSSL
 4.1.1 when a PQ-capable OpenSSL 3.5+ CLI is available; the extra checks are
 backend-aware): it starts a Node proxy backend, a
 Python FastCGI responder, the Node WebSocket chat backend and a Python SSE
@@ -446,10 +464,11 @@ presence/rename, leave) plus 426/400/502 handshake edges, live SSE
 de-chunking/passthrough (`test/sse_probe.py`) plus an abrupt-disconnect
 storm regression (`test/sse_backend.py`), and name-based vhosts with
 strict_host 421 semantics on 18090/18092. Logging coverage checks
-X-Request-Id echo/log IDs, Combined Log Format and JSON request lines
-(client address, real `Referer`/`User-Agent`, quote/backslash escaping,
-proxied backend response status/body-byte logging), config
-`log_format json`,
+X-Request-Id echo/log IDs, `common` and JSON request lines
+(client address, real `Referer`/`User-Agent`, `""` for absent headers with
+no dash placeholders, quote/backslash escaping, proxied backend response
+status/body-byte logging), config `log_format json`, `--admin` CLI socket
+selection and error diagnostics,
 per-site `log_level`/`log_format` (common, JSON and suppressed sites), and
 runtime `log_level`/`log_format` propagation across two workers (override
 bits, silent suppression, per-site override precedence), plus the HTTP
@@ -514,7 +533,7 @@ front door from ONE webserver process via `server { }` blocks.
 | 8085 | `examples/static-gallery/` | Seven static showcase pages served from cache: Canvas game, WebGL shader, Web Audio synth, SVG/SMIL orrery, 827-byte Wasm Mandelbrot kernel, offline-first encrypted PWA vault, retro 1996 homepage |
 | 8086 | `examples/fastapi-inventory/` | Parts Bin stock inventory: Python 3.12 FastAPI + Uvicorn + SQLite (WAL) backend on 4002, C server proxies `/api`, transactional stock adjustments |
 | 8087 | `examples/sinatra-linkloom/` | Linkloom link shortener: Ruby 3.2 Sinatra + WEBrick + SQLite backend on 4003, C server proxies `/api` + `/r`, redirect audit trail |
-| 8092 | `examples/zero_downtime_reload/` | Zero-downtime reload demo: `reload` swaps `site-a/` → `site-b/` and CLF → JSON request logs without dropping requests; `reload-demo.sh` streams traffic through a live reload |
+| 8092 | `examples/zero_downtime_reload/` | Zero-downtime reload demo: `reload` swaps `site-a/` → `site-b/` and `common` → JSON request logs without dropping requests; `reload-demo.sh` streams traffic through a live reload |
 | 8094, 8444 | `examples/tls_pq_demo/` | HTTP→HTTPS redirect 8094 → HTTPS 8444; SNI vhosts for ECDSA P-256/P-384 and RSA-2048/3072; hybrid/raw ML-KEM groups; with an OpenSSL ≥ 3.5 build + `webserver-pq.conf`, `mldsa44.local` is the default (and `localhost`) dual-cert vhost plus ML-DSA-65/87 vhosts (ML-DSA cert needs client ML-DSA signature support; otherwise classical fallback); per-site JSON logging, runtime logging control and `probe.sh` |
 | 8095, 8445 | `examples/microservices_gateway/` | HTTP→HTTPS redirect 8095 → 8445; one TLS API gateway with SNI vhosts `stable.local`/`canary.local` proxying two Python JSON microservices on 9101/9102; per-site logs, runtime logging; zero-downtime `reload` promotes `canary-v2/` |
 | 8443 | `examples/tls_demo/` | HTTPS + SNI demo: one process, alpha.local (ECDSA P-256, TLS 1.2+) and beta.local (RSA-2048, tls_min_version 1.3), ALPN, self-signed cert generator |
