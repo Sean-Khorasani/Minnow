@@ -46,6 +46,7 @@ typedef struct {
 #define MF_TLS_EXP_OCSP     (1u << 6)
 #define MF_TLS_EXP_CERT_PQ  (1u << 7)
 #define MF_TLS_EXP_KEY_PQ   (1u << 8)
+#define MF_TLS_EXP_CERT_COMP (1u << 9)
 
 /* One server block. A flat config file is exactly one
  * implicit Site built from the global defaults. Per-site overrides live
@@ -81,6 +82,8 @@ typedef struct {
     char tls_alpn[256];          /* comma-separated ALPN protocols */
     unsigned tls_min_minor;      /* 2 = TLS 1.2, 3 = TLS 1.3 */
     unsigned tls_tickets;        /* 1 = session tickets enabled */
+    int tls_cert_compression;    /* RFC 8879 TLS 1.3 zlib cert compression */
+    int tls_cert_compression_line;
     unsigned tls_explicit;       /* MF_TLS_EXP_* directives in this scope */
     int tls_cert_line, tls_key_line, tls_crl_line, tls_ocsp_line;
     int tls_cert_pq_line, tls_key_pq_line;
