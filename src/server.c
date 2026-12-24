@@ -232,16 +232,10 @@ static void conn_close(Conn *c) {
      * (e.g. WebSocket tunnel, aborted connection, timeout). Log at INFO
      * level; gated inside mf_log_request by the site log_level. */
     if (c->req_id[0] && !c->ctl_status) {
-        char mbuf[64], tbuf[1024];
-        const char *method = req_slice_cstr(mbuf, sizeof mbuf,
-                                             &c->req.method);
-        const char *target = req_slice_cstr(tbuf, sizeof tbuf,
-                                             &c->req.target);
         const char *proto = c->req.minor ? "HTTP/1.1" : "HTTP/1.0";
         mf_log_request(c->req_id, c->client,
-                       method ? method : "-",
-                       target ? target : "-",
-                       proto, 0, 0, "-", "-",
+                       c->req.method, c->req.target, proto, 0, 0,
+                       c->req.referer, c->req.user_agent,
                        c->site ? c->site->log_level : (unsigned)MF_LOG_INFO,
                        c->site ? c->site->log_format
                                : (unsigned)MF_LOG_FORMAT_COMMON);
@@ -1043,6 +1037,12 @@ int h2_process_input(Conn *c) {
                         c->req.host.n = strlen(val);
                     } else if (strcmp(nm, ":scheme") == 0) {
                         c->req.minor = (strcmp(val, "https") == 0);
+                    } else if (strcmp(nm, "referer") == 0) {
+                        c->req.referer.p = val;
+                        c->req.referer.n = strlen(val);
+                    } else if (strcmp(nm, "user-agent") == 0) {
+                        c->req.user_agent.p = val;
+                        c->req.user_agent.n = strlen(val);
                     }
                 }
                 c->req.keep_alive = 1;
@@ -1162,22 +1162,14 @@ static void finish_request(Conn *c) {
 
     /* Request/response log: emit at the site's configured verbosity/format.
      * Always logged at INFO level (controlled by site log_level gate inside
-     * mf_log_request). Referer/User-Agent are "-" unless we parse them
-     * separately (future enhancement). This must run before the stats
-     * block below clears ctl_status/ctl_bytes. */
+     * mf_log_request). This must run before the stats block below clears
+     * ctl_status/ctl_bytes. */
     if (c->req_id[0]) {
-        char mbuf[64], tbuf[1024];
-        const char *method = req_slice_cstr(mbuf, sizeof mbuf,
-                                             &c->req.method);
-        const char *target = req_slice_cstr(tbuf, sizeof tbuf,
-                                             &c->req.target);
         const char *proto = c->req.minor ? "HTTP/1.1" : "HTTP/1.0";
         mf_log_request(c->req_id, c->client,
-                       method ? method : "-",
-                       target ? target : "-",
-                       proto,
+                       c->req.method, c->req.target, proto,
                        c->ctl_status, c->ctl_bytes,
-                       "-", "-",
+                       c->req.referer, c->req.user_agent,
                        c->site ? c->site->log_level : (unsigned)MF_LOG_INFO,
                        c->site ? c->site->log_format
                                : (unsigned)MF_LOG_FORMAT_COMMON);
