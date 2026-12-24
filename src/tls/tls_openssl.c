@@ -776,8 +776,10 @@ int mf_tls_context_set_alpn(MfTlsContext *ctx, const char *protocols,
             return -1;
         }
     }
-    /* Build the OpenSSL wire format: [len][bytes] per protocol, in order. */
-    wire = malloc(len + count);
+    /* Build the OpenSSL wire format: [len][bytes] per protocol, in order.
+     * Each comma separator is replaced 1-for-1 by a length octet, so wire
+     * size is count + sum(tl) = count + (len - (count - 1)) = len + 1. */
+    wire = malloc(len + 1);
     if (!wire) {
         if (error && error_len) snprintf(error, error_len, "out of memory");
         return -1;
@@ -794,7 +796,7 @@ int mf_tls_context_set_alpn(MfTlsContext *ctx, const char *protocols,
             w += tl;
             p = comma ? comma + 1 : end;
         }
-        if (w != len + count) {
+        if (w != len + 1) {
             free(wire);
             if (error && error_len) snprintf(error, error_len, "ALPN wire build failed");
             return -1;
@@ -802,7 +804,7 @@ int mf_tls_context_set_alpn(MfTlsContext *ctx, const char *protocols,
     }
     free(ctx->alpn_wire);
     ctx->alpn_wire = wire;
-    ctx->alpn_wire_len = len + count;
+    ctx->alpn_wire_len = len + 1;
     SSL_CTX_set_alpn_select_cb(ctx->ssl_ctx, alpn_select_cb, ctx);
     return 0;
 }
