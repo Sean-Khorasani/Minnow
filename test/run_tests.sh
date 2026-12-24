@@ -60,7 +60,7 @@ setsid nohup "$WS" "$TMPCONF" >$TMP/ws.log 2>&1 </dev/null &
 WS_PID=$!
 
 cleanup() {
-    kill $WS_PID $NODE_PID $FCGI_PID $WS_BE_PID $SSE_BE_PID ${VHOST_PID:-} ${TLS_PIDS:-} ${REDIR_PID:-} ${RELOAD_PID:-} ${LOG_PID:-} ${LOGSITE_PID:-} ${EH_PID:-} ${H2_PID:-} ${UC_PID:-} 2>/dev/null || true
+    kill $WS_PID $NODE_PID $FCGI_PID $WS_BE_PID $SSE_BE_PID ${VHOST_PID:-} ${TLS_PIDS:-} ${REDIR_PID:-} ${RELOAD_PID:-} ${LOG_PID:-} ${LOGSITE_PID:-} ${EH_PID:-} ${H2_PID:-} ${UC_PID:-} ${GZ_PID:-} 2>/dev/null || true
     wait 2>/dev/null || true
     rm -rf static/alpha static/wild static/gamma "${TLSROOT:-$DIR/static/tls}/alpha/big.bin" static/big.bin static/reval.txt
 }
@@ -1449,6 +1449,26 @@ else
     for grp in 1 2 3 4 5 6 7 8; do bad "codec unit group #$grp (build failed)"; done
 fi
 
+# Hand-rolled DEFLATE / zlib / gzip unit groups (independent inflate decoder).
+if "${CC:-cc}" -O2 -Wall -Wextra -Isrc \
+    test/test_deflate.c src/deflate.c src/util.c \
+    -o "$TMP/test_deflate" >$TMP/test_deflate_build.log 2>&1; then
+    ok "DEFLATE compressor unit test compiles warning-free"
+    DEF_OUT=$("$TMP/test_deflate" 2>$TMP/test_deflate.err || true)
+    for grp in deflate-checksums deflate-stored-blocks deflate-fixed-blocks \
+               deflate-dynamic-blocks deflate-zlib-framing deflate-gzip-framing \
+               deflate-window-wrap deflate-boundary-sizes \
+               deflate-deep-huffman-limit deflate-append-determinism; do
+        case "$DEF_OUT" in
+            *"UNIT-PASS $grp"*) ok "deflate unit group $grp" ;;
+            *) bad "deflate unit group $grp ($(cat $TMP/test_deflate.err | head -3))" ;;
+        esac
+    done
+else
+    bad "DEFLATE compressor unit test compiles warning-free ($(cat $TMP/test_deflate_build.log | head -3))"
+    for grp in 1 2 3 4 5 6 7 8 9 10; do bad "deflate unit group #$grp (build failed)"; done
+fi
+
 # Config validation + 103 Early Hints regression tests (RFC 9113 §10 / 103).
 echo
 echo "--- HTTP config validation & 103 Early Hints ---"
@@ -1723,6 +1743,84 @@ for grp in expect-100-interim-before-body expect-100-curl-libcurl-post expect-10
     esac
 done
 fuser -k 18140/tcp 18141/tcp >/dev/null 2>&1 || true
+
+# --- Phase 5 compression: gzip, negotiation, sidecars & upstream gzip ------
+echo
+echo "--- Compression (gzip, precompressed sidecars, upstream gzip) ---"
+GZROOT=$TMP/gzroot
+mkdir -p "$GZROOT"
+cp "$DIR/static/index.html" "$GZROOT/index.html"
+GZCONF=$TMP/gzserver.conf
+cat > "$GZCONF" <<EOF
+workers 1
+admin_listen none
+server {
+    listen 127.0.0.1:18130
+    root $GZROOT
+    index index.html
+    http2 1
+    http2_prior_knowledge 1
+    gzip 1
+    gzip_min_size 128
+    gzip_max_size 512k
+    precompressed 1
+    prefer_precompressed 1
+    cache_file_max 64k
+    cache_revalidate 1
+    proxy /node 127.0.0.1:3000
+    fastcgi /php 127.0.0.1:9000 /index.php
+    proxy /up 127.0.0.1:18132
+}
+server {
+    listen 127.0.0.1:18131
+    root $GZROOT
+    index index.html
+    gzip 1
+    gzip_min_size 128
+    gzip_max_size 512k
+    precompressed 1
+    prefer_precompressed 0
+    cache_file_max 64k
+}
+server {
+    listen 127.0.0.1:18133
+    root $GZROOT
+    index index.html
+    gzip 0
+    precompressed 0
+}
+server {
+    tls_listen 127.0.0.1:18134
+    server_name localhost
+    root $GZROOT
+    index index.html
+    tls_cert $DIR/test/tls/alpha.crt
+    tls_key $DIR/test/tls/alpha.key
+    http2 1
+    tls_alpn h2,http/1.1
+    gzip 1
+    gzip_min_size 128
+    gzip_max_size 512k
+    precompressed 1
+    cache_file_max 64k
+    proxy /up 127.0.0.1:18132
+}
+EOF
+setsid nohup "$WS" "$GZCONF" >$TMP/gzserver.log 2>&1 </dev/null &
+GZ_PID=$!
+for i in 1 2 3 4 5 6 7 8 9 10 11 12; do
+    curl -s -o /dev/null -m 1 http://127.0.0.1:18130/ && \
+    curl -sk -o /dev/null -m 1 https://127.0.0.1:18134/ && break
+    sleep 0.25
+done
+GZ_OUT=$(python3 test/gzip_probe.py "$GZROOT" 18130 18131 18133 18134 2>$TMP/gzprobe.err || true)
+for grp in static-gzip-encoding-vary-length-zlib-decode static-no-accept-encoding-identity-vary static-accept-encoding-case-and-x-gzip static-qvalue-zero-rejects-coding-and-fallback static-empty-accept-encoding-only-identity static-wildcard-identity-zero-and-406-matrix static-explicit-identity-overrides-star-q0 static-mime-filter-skips-image-png static-gzip-min-size-threshold static-incompressible-falls-back-identity-twice static-gzip-max-size-bound static-head-gzip-headers-match-get-no-body static-range-over-identity-with-accept-encoding static-gzip-etag-304-carries-encoding-vary static-variant-etag-no-cross-representation-304 static-if-match-selected-variant-strict static-gzip-cache-refreshes-on-file-change static-gzip-0-precompressed-0-disabled sidecar-br-preferred-real-brotli-decode-mime-preserved sidecar-zstd-decode-and-client-q-priority sidecar-distinct-etags-and-conditional-304 sidecar-q-zero-not-served prefer-precompressed-1-sidecar-vs-0-dynamic precompressed-0-ignores-br-zst-gz-sidecars sidecar-large-streaming-http1-sendfile h2c-prior-knowledge-dynamic-gzip h2c-prior-knowledge-br-sidecar h2c-large-sidecar-pread-streaming tls-h2-alpn-dynamic-gzip tls-http11-large-sidecar-pread-stream curl-libcurl-compressed-interop proxy-node-json-dynamic-gzip proxy-gzip-etag-suffix-vary-merge-length proxy-cache-control-no-transform-skips-gzip proxy-already-encoded-pass-through-no-double-gzip proxy-non200-small-binary-mime-not-compressed fastcgi-dynamic-gzip-decoded-body-intact proxy-no-accept-encoding-upstream-identity-preserved h2c-proxy-dynamic-gzip raw-gzip-trailer-crc32-and-zlib-wbits31; do
+    case "$GZ_OUT" in
+        *"GZ-PASS $grp"*) ok "compression: $grp" ;;
+        *) bad "compression: $grp ($(printf '%s' "$GZ_OUT" | grep 'GZ-FAIL' | head -4 | tr '\n' ';') $(cat $TMP/gzprobe.err 2>/dev/null | head -2))" ;;
+    esac
+done
+fuser -k 18130/tcp 18131/tcp 18132/tcp 18133/tcp 18134/tcp >/dev/null 2>&1 || true
 
 # --- HTTP->HTTPS redirect (config directive 'redirect') ------------------
 echo
