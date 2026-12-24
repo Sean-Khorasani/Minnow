@@ -117,6 +117,7 @@ struct H2Conn {
     uint32_t peer_header_table_size;
     uint32_t peer_max_header_list_size; /* 0 = not specified by peer */
     int peer_enable_connect_protocol;
+    int peer_enable_push;        /* client willingness to receive push */
 
     /* Connection-level flow-control windows. */
     uint32_t connection_window;    /* outbound connection send window */
