@@ -56,6 +56,7 @@ extern MfCtl *mf_ctl; /* the shared control block (defined in runtime.c) */
 static Cache *caches;        /* one per site: no cross-vhost content bleed */
 static Listener listeners[64];
 static unsigned listener_count;
+static uint64_t cfg_reload_gen_seen = 0; /* SHM config generation already applied */
 static MfTlsContext *tls_ctx;
 static const MfTlsCapability *tls_cap;
 static int admin_fd = -1;    /* unix admin control socket listener */
@@ -1831,6 +1832,20 @@ static void worker_loop(void) {
     while (!stopping) {
         int timeout = -1;
         int n, i;
+        /* Zero-downtime config reload: pick up config path/generation
+         * published in the SHM control block by the admin `reload`
+         * command. Each process swaps its own cfg copy and re-points
+         * its live connections' Site and Cache pointers (same site
+         * index). */
+        if (mf_ctl && mf_ctl->config_gen != cfg_reload_gen_seen) {
+            char err[256];
+            cfg_reload_gen_seen = mf_ctl->config_gen;
+            if (mf_ctl->config_path[0]) {
+                if (mf_cfg_reload(mf_ctl->config_path, err, sizeof(err))) {
+                    mf_log(MF_LOG_ERROR, "reload: %s", err);
+                }
+            }
+        }
         if (dl_head) {
             int64_t ms = (int64_t)dl_head->deadline - (int64_t)now_ms();
             timeout = ms > 0 ? (int)(ms > 60000 ? 60000 : ms) : 0;
