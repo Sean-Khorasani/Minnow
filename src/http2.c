@@ -16,20 +16,7 @@
 #define MAX_FRAME_SIZE 16384
 
 /* ----- h2 connection state (opaque) ----- */
-
-struct H2Conn {
-    unsigned max_streams;       /* concurrent stream cap from site config */
-    size_t max_header_list;     /* header-list cap from site config */
-    uint32_t connection_window; /* connection-level flow-control window */
-    uint32_t last_error;        /* last H2 connection error code */
-    uint32_t last_stream_id_by_peer;
-    unsigned open_streams;
-    int goaway_sent;
-    int goaway_received;
-    int settings_ack_pending;
-    Hpack hpack;                /* per-connection header table for decoding */
-};
-
+/* Struct defined in http2.h. */
 /* ----- helpers ----- */
 
 /* Read 24-bit length from data[0..2] */
@@ -168,7 +155,7 @@ static int parse_rst_stream(const char *payload, size_t plen,
  * The ACK flag (bit 0) indicates that the frame is an acknowledgment.
  * If ACK is set, payload must be empty. */
 static int parse_settings(const char *payload, size_t plen,
-                          uint8_t flags, H2Conn *h2, H2Frame *out)
+                          uint8_t flags, struct H2Conn *h2, H2Frame *out)
 {
     out->ack = head_bool(flags, H2_FLAG_ACK);
     if (out->ack) {
@@ -198,7 +185,7 @@ static int parse_settings(const char *payload, size_t plen,
 
 /* --- PUSH_PROMISE (0x5) --- never sent server-side; ignore. */
 static int parse_push_promise(const char *payload, size_t plen,
-                              uint8_t flags, H2Conn *h2, H2Frame *out)
+                              uint8_t flags, struct H2Conn *h2, H2Frame *out)
 {
     (void)payload; (void)plen; (void)flags; (void)h2;
     /* stub */
@@ -216,7 +203,7 @@ static int parse_push_promise(const char *payload, size_t plen,
  * If ACK is not set, payload may be 8 bytes and the receiver should
  * respond with an ACK immediately. */
 static int parse_ping(const char *payload, size_t plen,
-                      uint8_t flags, H2Conn *h2, H2Frame *out)
+                      uint8_t flags, struct H2Conn *h2, H2Frame *out)
 {
     out->ack = head_bool(flags, H2_FLAG_ACK);
     if (!out->ack && plen != 8) {
@@ -239,7 +226,7 @@ static int parse_ping(const char *payload, size_t plen,
  *          optional debug data (variable length).
  * Stream ID in GOAWAY frame must be 0. */
 static int parse_goaway(const char *payload, size_t plen,
-                        uint8_t flags, H2Conn *h2, H2Frame *out)
+                        uint8_t flags, struct H2Conn *h2, H2Frame *out)
 {
     if (plen < 8) return -1; /* last_stream_id(4) + error_code(4) */
     out->goaway_last_stream = ((uint32_t)(unsigned char)payload[0] << 24) |
@@ -263,7 +250,7 @@ static int parse_goaway(const char *payload, size_t plen,
  * The first bit of the first byte is reserved and ignored.
  * The remaining 31 bits encode the window size increment (must be > 0). */
 static int parse_window_update(const char *payload, size_t plen,
-                               uint8_t flags, H2Conn *h2, H2Frame *out)
+                               uint8_t flags, struct H2Conn *h2, H2Frame *out)
 {
     if (plen != 4) return -1;
     uint32_t incr = ((uint32_t)(unsigned char)payload[0] & 0x7F) << 24 |
@@ -284,7 +271,7 @@ static int parse_window_update(const char *payload, size_t plen,
  * The stream's END_HEADERS flag must not have been set on the preceding
  * frame. If it has, PROTOCOL_ERROR. */
 static int parse_continuation(const char *payload, size_t plen,
-                              uint8_t flags, const Hpack *hpack, H2Conn *h2, H2Frame *out)
+                              uint8_t flags, const Hpack *hpack, struct H2Conn *h2, H2Frame *out)
 {
     out->end_headers = head_bool(flags, H2_FLAG_END_HEADERS);
     out->hdr_block = payload;
@@ -299,7 +286,7 @@ static int parse_continuation(const char *payload, size_t plen,
 
 /* ----- main frame parser entry point ----- */
 
-int http2_frame_parse(H2Conn *h2, const char *data, size_t len,
+int http2_frame_parse(struct H2Conn *h2, const char *data, size_t len,
                       size_t *consumed, H2Frame *out)
 {
     *consumed = 0;
@@ -426,8 +413,8 @@ int http2_preface_partial(const char *data, size_t len) {
 
 /* ----- h2 connection creation/destruction ----- */
 
-H2Conn *http2_conn_create(unsigned max_streams, size_t max_header_list) {
-    H2Conn *h2 = (H2Conn *)calloc(1, sizeof(*h2));
+struct H2Conn *http2_conn_create(unsigned max_streams, size_t max_header_list) {
+    struct H2Conn *h2 = calloc(1, sizeof(*h2));
     if (!h2) return NULL;
     h2->max_streams = max_streams;
     h2->max_header_list = max_header_list;
@@ -435,12 +422,12 @@ H2Conn *http2_conn_create(unsigned max_streams, size_t max_header_list) {
     return h2;
 }
 
-void http2_conn_destroy(H2Conn *h2) {
+void http2_conn_destroy(struct H2Conn *h2) {
     if (h2) free(h2);
 }
 
 /* ----- last error ----- */
 
-unsigned http2_last_error(const H2Conn *h2) {
+unsigned http2_last_error(const struct H2Conn *h2) {
     return h2 ? h2->last_error : 0;
 }
