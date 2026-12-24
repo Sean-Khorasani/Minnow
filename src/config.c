@@ -337,6 +337,19 @@ static int site_add_tls_listen(Site *site, const char *text, int line) {
  * "http/1.1" keeps existing behaviour. Duplicate detection is protocol-
  * specific (no two "h2", no two "http/1.1"). If both are present the order
  * "h2,http/1.1" is preferred but "http/1.1,h2" is also accepted. */
+static int alpn_list_has(const char *list, const char *proto) {
+    size_t plen = strlen(proto);
+    const char *p = list;
+    while (*p) {
+        const char *comma = strchr(p, ',');
+        size_t n = comma ? (size_t)(comma - p) : strlen(p);
+        if (n == plen && memcmp(p, proto, plen) == 0) return 1;
+        if (!comma) break;
+        p = comma + 1;
+    }
+    return 0;
+}
+
 static int tls_alpn_validate(const char *list, char *bad, size_t bad_cap) {
     const char *p = list;
     int have_h2 = 0;
@@ -577,9 +590,20 @@ static int apply_directive(Parser *ps, char **words, int n) {
         if (n != 2 || (strcmp(words[1], "0") && strcmp(words[1], "1")))
             return parser_fail_at(ps, ps->line_no,
                                   "early-hints expects 0 or 1");
-        if (!strcmp(words[1], "1")) {
-            site->early_hints = 1;
+        site->early_hints = !strcmp(words[1], "1");
+    } else if (!strcmp(words[0], "early_hint")) {
+        size_t k;
+        if (!site) site = &cfg->sites[0];
+        REQUIRE(2);
+        if (!words[1][0] || strlen(words[1]) >= sizeof(site->early_hint[0]) ||
+            site->early_hint_count >= 8) BAD_VALUE();
+        for (k = 0; words[1][k]; k++) {
+            unsigned char c = (unsigned char)words[1][k];
+            if (c < 0x20 || c == 0x7f) BAD_VALUE();
         }
+        strcpy(site->early_hint[site->early_hint_count], words[1]);
+        site->early_hint_count++;
+        site->early_hint_line = ps->line_no;
     } else if (!strcmp(words[0], "redirect")) {
         if (!site) site = &cfg->sites[0]; /* flat file: implicit site */
         if (n != 2 || !words[1][0])
@@ -852,6 +876,21 @@ static int validate(Parser *ps) {
                       "http2_prior_knowledge requires http2 1");
             return -1;
         }
+        /* Advertising h2 over ALPN without HTTP/2 enabled would negotiate
+         * h2 on the wire and then parse HTTP/1.1. Fail closed. */
+        if (site->tls_listen_count && site->tls_alpn[0] &&
+            alpn_list_has(site->tls_alpn, "h2") && !site->http2) {
+            set_error(ps->error, ps->error_len, ps->path,
+                      site->tls_alpn_line ? site->tls_alpn_line : 1,
+                      "tls_alpn with h2 requires http2 1");
+            return -1;
+        }
+        if (site->early_hint_count && !site->early_hints) {
+            set_error(ps->error, ps->error_len, ps->path,
+                      site->early_hint_line ? site->early_hint_line : 1,
+                      "early_hint requires early-hints 1");
+            return -1;
+        }
     }
 
     /* Plaintext and TLS must never share one address: two SO_REUSEPORT
@@ -1008,6 +1047,12 @@ int config_load(const char *path, Config *cfg, char *error, size_t error_len) {
                 cfg->sites[cfg->site_count].listen_count = 0;
                 cfg->sites[cfg->site_count].tls_listen_count = 0;
                 cfg->sites[cfg->site_count].route_count = 0;
+                cfg->sites[cfg->site_count].early_hint_count = 0;
+                cfg->sites[cfg->site_count].early_hint_line = 0;
+                /* Own-scope line markers (not inherited from global). */
+                cfg->sites[cfg->site_count].http2_max_streams_line = 0;
+                cfg->sites[cfg->site_count].http2_max_header_list_line = 0;
+                cfg->sites[cfg->site_count].http2_prior_knowledge_line = 0;
                 /* TLS material/policy values are inherited from global
                  * defaults, but listen/TLS-explicit markers belong to the
                  * block's own scope only. */
