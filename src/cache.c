@@ -7,6 +7,7 @@
  * when the last reference is released.
  */
 #include "cache.h"
+#include "deflate.h"
 #include "http.h"
 
 #include <errno.h>
@@ -101,12 +102,28 @@ static void entry_push_free(Cache *cache, CacheEntry *entry) {
     cache->free_stack[cache->free_count++] = (unsigned)(entry - cache->entries);
 }
 
-static void entry_destroy(Cache *cache, CacheEntry *entry) {
+static size_t entry_mem_bytes(const CacheEntry *entry) {
+    return (entry->data ? entry->stat.size : 0) + (entry->gz_data ? entry->gz_len : 0);
+}
+
+/* Release owned resources without touching pool/byte counters. */
+static void entry_free_fields(CacheEntry *entry) {
     mf_close_file(entry->file);
+    entry->file = MF_FILE_INVALID;
     free(entry->path);
     free(entry->data);
+    free(entry->gz_data);
     free(entry->header);
-    cache->used--;
+    entry->path = NULL;
+    entry->data = NULL;
+    entry->gz_data = NULL;
+    entry->gz_len = 0;
+    entry->header = NULL;
+    entry->header_len = 0;
+}
+
+static void entry_destroy(Cache *cache, CacheEntry *entry) {
+    entry_free_fields(entry);
     entry_push_free(cache, entry);
 }
 
@@ -140,12 +157,14 @@ static void lru_push_head(Cache *cache, CacheEntry *entry) {
 static void entry_retire(Cache *cache, CacheEntry *entry) {
     if (!entry->orphan) {
         entry->orphan = 1;
+        cache->used--;
+        cache->bytes -= entry_mem_bytes(entry);
         unlink_hash(cache, entry);
         lru_unlink(cache, entry);
     }
     if (!entry->refs) {
-        cache->bytes -= entry->data ? entry->stat.size : 0;
-        entry_destroy(cache, entry);
+        entry_free_fields(entry);
+        entry_push_free(cache, entry);
     }
 }
 
@@ -155,7 +174,8 @@ static void evict_lru(Cache *cache, size_t need) {
             cache->bytes + need > cache->max_bytes) && entry) {
         CacheEntry *next = entry->prev;
         if (!entry->refs) {
-            cache->bytes -= entry->data ? entry->stat.size : 0;
+            cache->bytes -= entry_mem_bytes(entry);
+            cache->used--;
             entry_destroy(cache, entry);
         }
         entry = next;
@@ -203,6 +223,13 @@ static int entry_refresh(Cache *cache, CacheEntry *entry) {
         next.mtime_nsec == entry->stat.mtime_nsec)
         return 1; /* unchanged */
     /* Path was replaced (new inode) or modified in place: re-read it. */
+    if (entry->gz_data) {
+        if (!entry->orphan) cache->bytes -= entry->gz_len;
+        free(entry->gz_data);
+    }
+    entry->gz_data = NULL;
+    entry->gz_len = 0;
+    entry->gz_valid = 0;
     file = mf_open_read(entry->path);
     if (file == MF_FILE_INVALID) return 0;
     mf_close_file(entry->file);
@@ -254,6 +281,7 @@ void cache_destroy(Cache *cache) {
         mf_close_file(entry->file);
         free(entry->path);
         free(entry->data);
+        free(entry->gz_data);
         free(entry->header);
     }
     free(cache->entries);
@@ -367,10 +395,7 @@ void cache_release(Cache *cache, CacheEntry *entry) {
     if (!entry || !entry->refs) return;
     if (--entry->refs) return;
     if (entry->orphan) {
-        mf_close_file(entry->file);
-        free(entry->path);
-        free(entry->data);
-        free(entry->header);
+        entry_free_fields(entry);
         /* Pool-allocated orphans go back on the free stack; heap ones are
          * distinguished by not being inside the entries array. */
         if (entry >= cache->entries && entry < cache->entries + cache->capacity)
@@ -378,4 +403,69 @@ void cache_release(Cache *cache, CacheEntry *entry) {
         else
             free(entry);
     }
+}
+int cache_gzip_variant(Cache *cache, CacheEntry *entry, const Site *site,
+                       const unsigned char **out_data, size_t *out_len) {
+    Buffer gz = {0};
+    unsigned char *tmp = NULL;
+    const unsigned char *src;
+
+    if (!entry || !site || !out_data || !out_len) return -1;
+    if (entry->gz_valid && entry->gz_level == site->gzip_level) {
+        if (!entry->gz_data) return 1; /* known non-beneficial encoding */
+        *out_data = entry->gz_data;
+        *out_len = entry->gz_len;
+        return 0;
+    }
+    if (!entry->stat.size || entry->stat.size < site->gzip_min_size ||
+        entry->stat.size > site->gzip_max_size)
+        return -1;
+
+    src = entry->data;
+    if (!src) {
+        size_t done = 0;
+        if (entry->file == MF_FILE_INVALID) return -1;
+        tmp = (unsigned char *)malloc((size_t)entry->stat.size);
+        if (!tmp) return -1;
+        while (done < entry->stat.size) {
+            ssize_t n = pread((int)entry->file, tmp + done,
+                              (size_t)(entry->stat.size - done), (off_t)done);
+            if (n > 0) done += (size_t)n;
+            else if (n < 0 && errno == EINTR) continue;
+            else { free(tmp); return -1; }
+        }
+        src = tmp;
+    }
+
+    if (mf_gzip_compress(src, (size_t)entry->stat.size, &gz,
+                         (int)site->gzip_level) != 0) {
+        free(tmp);
+        free(gz.data);
+        return -1;
+    }
+    free(tmp);
+
+    entry->gz_valid = 1;
+    entry->gz_level = site->gzip_level;
+    if (!gz.len || gz.len >= entry->stat.size) {
+        /* Compression not beneficial: remember decision without holding RAM. */
+        free(gz.data);
+        if (!entry->orphan && entry->gz_data) cache->bytes -= entry->gz_len;
+        entry->gz_data = NULL;
+        entry->gz_len = 0;
+        return 1;
+    }
+
+    if (entry->gz_data && !entry->orphan) cache->bytes -= entry->gz_len;
+    free(entry->gz_data);
+    entry->gz_data = (unsigned char *)gz.data;
+    entry->gz_len = gz.len;
+    if (!entry->orphan) {
+        cache->bytes += gz.len;
+        if (cache->max_bytes && cache->bytes > cache->max_bytes)
+            evict_lru(cache, 0);
+    }
+    *out_data = entry->gz_data;
+    *out_len = entry->gz_len;
+    return 0;
 }
