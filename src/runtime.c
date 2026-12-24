@@ -80,6 +80,8 @@ int mf_ctl_init(void) {
                          MF_CTL_MAX_CONNS - 1 - i, __ATOMIC_RELAXED);
     __atomic_store_n(&ctl->conn_free_head, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&ctl->conn_count, 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(&ctl->log_level, (uint32_t)mf_log_level, __ATOMIC_RELAXED);
+    __atomic_store_n(&ctl->log_format, (uint32_t)mf_log_format, __ATOMIC_RELAXED);
     mf_ctl = ctl;
     return 0;
 }
@@ -459,6 +461,9 @@ int mf_admin_command(const char *line, int argc, char **argv, Buffer *out) {
                           "strict_host=%d\n",
                           site->listen_count, site->name_count,
                           site->route_count, site->strict_host);
+            buffer_printf(out, "log_level=%s log_format=%s\n",
+                          mf_log_level_name((MfLogLevel)site->log_level),
+                          mf_log_format_name((MfLogFormat)site->log_format));
             for (k = 0; k < site->listen_count; k++) {
                 char tmp[80];
                 fmt_addr(&site->listen[k], tmp, sizeof(tmp));
@@ -552,7 +557,7 @@ int mf_admin_command(const char *line, int argc, char **argv, Buffer *out) {
         }
         buffer_printf(out, "OK stopping %u worker(s)\n", sent);
     } else if (!strcmp(word, "log_level")) {
-        MfLogLevel cur = __atomic_load_n(&mf_log_level, __ATOMIC_ACQUIRE);
+        MfLogLevel cur = mf_log_get_level();
         if (!arg) {
             buffer_printf(out, "OK log_level=%s", mf_log_level_name(cur));
         } else {
@@ -561,8 +566,23 @@ int mf_admin_command(const char *line, int argc, char **argv, Buffer *out) {
                 buffer_printf(out, "ERR unknown log level: %s "
                                  "(silent|error|warn|info|debug)", arg);
             } else {
-                __atomic_store_n(&mf_log_level, lvl, __ATOMIC_RELEASE);
+                mf_log_set_runtime_level(lvl);
                 buffer_printf(out, "OK log_level=%s", mf_log_level_name(lvl));
+            }
+        }
+    } else if (!strcmp(word, "log_format")) {
+        MfLogFormat cur = mf_log_get_format();
+        if (!arg) {
+            buffer_printf(out, "OK log_format=%s", mf_log_format_name(cur));
+        } else {
+            MfLogFormat fmt;
+            if (mf_log_format_parse(arg, &fmt)) {
+                buffer_printf(out, "ERR unknown log format: %s "
+                                 "(common|json)", arg);
+            } else {
+                mf_log_set_runtime_format(fmt);
+                buffer_printf(out, "OK log_format=%s",
+                              mf_log_format_name(fmt));
             }
         }
     } else if (!strcmp(word, "reload")) {
@@ -581,7 +601,7 @@ int mf_admin_command(const char *line, int argc, char **argv, Buffer *out) {
                         "pause <site> resume <site> enable <site> "
                         "drain <site> undrain <site> quit "
                         "log_level [silent|error|warn|info|debug] "
-                        "reload [path]");
+                        "log_format [common|json] reload [path]");
     } else {
         buffer_printf(out, "ERR unknown command: %s (try: help)", word);
     }
