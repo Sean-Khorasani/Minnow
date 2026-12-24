@@ -14,6 +14,7 @@
  */
 #define _GNU_SOURCE
 #include "runtime.h"
+#include "logging.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -535,10 +536,25 @@ int mf_admin_command(const char *line, int argc, char **argv, Buffer *out) {
             if (pid > 0 && kill(pid, SIGUSR1) == 0) sent++;
         }
         buffer_printf(out, "OK stopping %u worker(s)\n", sent);
+    } else if (!strcmp(word, "log_level")) {
+        MfLogLevel cur = __atomic_load_n(&mf_log_level, __ATOMIC_ACQUIRE);
+        if (!arg) {
+            buffer_printf(out, "OK log_level=%s", mf_log_level_name(cur));
+        } else {
+            MfLogLevel lvl;
+            if (mf_log_level_parse(arg, &lvl)) {
+                buffer_printf(out, "ERR unknown log level: %s "
+                                 "(silent|error|warn|info|debug)", arg);
+            } else {
+                __atomic_store_n(&mf_log_level, lvl, __ATOMIC_RELEASE);
+                buffer_printf(out, "OK log_level=%s", mf_log_level_name(lvl));
+            }
+        }
     } else if (!strcmp(word, "help")) {
         buffer_puts(out, "commands: ping list status <site> stats conns "
                         "pause <site> resume <site> enable <site> "
-                        "drain <site> undrain <site> quit");
+                        "drain <site> undrain <site> quit "
+                        "log_level [silent|error|warn|info|debug]");
     } else {
         buffer_printf(out, "ERR unknown command: %s (try: help)", word);
     }
