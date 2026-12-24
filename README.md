@@ -433,7 +433,11 @@ at these rates. Idle keep-alive connections are reaped after
   to backends); `Transfer-Encoding` requests are rejected 501.
 - One upstream connection per client request (no upstream connection pool).
 - Backend addresses must be literal IPs; no DNS resolution.
-- HTTP/1.x only (no HTTP/2 or HTTP/3); built-in TLS 1.2/1.3 uses the fixed
+- HTTP/2 (RFC 9113) is served on the same port via ALPN `h2` (config
+  `http2 1`), plus h2c prior-knowledge and Upgrade; request bodies on
+  h2 streams are not yet wired (HEADERS with END_STREAM only), and
+  Extended CONNECT/`RST_STREAM`/trailer parsing is partial. HTTP/3
+  (QUIC) is not implemented. Built-in TLS 1.2/1.3 uses the fixed
   AES-256/128-GCM and ChaCha20-Poly1305 suites. TLS 1.3 key exchange uses the
   fixed group order above (hybrid/raw ML-KEM plus X25519/P-256/P-384,
   capability-gated); TLS 1.2 keeps the classical groups only.
