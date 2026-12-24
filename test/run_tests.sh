@@ -60,7 +60,7 @@ setsid nohup "$WS" "$TMPCONF" >$TMP/ws.log 2>&1 </dev/null &
 WS_PID=$!
 
 cleanup() {
-    kill $WS_PID $NODE_PID $FCGI_PID $WS_BE_PID $SSE_BE_PID ${VHOST_PID:-} ${TLS_PIDS:-} ${REDIR_PID:-} ${RELOAD_PID:-} ${LOG_PID:-} ${LOGSITE_PID:-} ${EH_PID:-} ${H2_PID:-} ${UC_PID:-} ${GZ_PID:-} 2>/dev/null || true
+    kill $WS_PID $NODE_PID $FCGI_PID $WS_BE_PID $SSE_BE_PID ${VHOST_PID:-} ${TLS_PIDS:-} ${REDIR_PID:-} ${RELOAD_PID:-} ${LOG_PID:-} ${LOGSITE_PID:-} ${EH_PID:-} ${H2_PID:-} ${UC_PID:-} ${GZ_PID:-} ${DICT_PID:-} 2>/dev/null || true
     wait 2>/dev/null || true
     rm -rf static/alpha static/wild static/gamma "${TLSROOT:-$DIR/static/tls}/alpha/big.bin" static/big.bin static/reval.txt
 }
@@ -1492,6 +1492,34 @@ else
     fi
 fi
 
+# RFC 9842 use_as_dictionary validation: regex metachars, non-local URL, >4 rules.
+for kind in regex badurl toomany; do
+    CFILE="$TMP/dict_bad_$kind.conf"
+    {
+        echo "listen 127.0.0.1:18138"
+        if [ "$kind" = regex ]; then
+            echo 'use_as_dictionary /dicts/a.js "/app/(.*)"'
+        elif [ "$kind" = badurl ]; then
+            echo 'use_as_dictionary dicts/a.js "/app/*.js"'
+        else
+            echo 'use_as_dictionary /dicts/a.js "/a/*"'
+            echo 'use_as_dictionary /dicts/b.js "/b/*"'
+            echo 'use_as_dictionary /dicts/c.js "/c/*"'
+            echo 'use_as_dictionary /dicts/d.js "/d/*"'
+            echo 'use_as_dictionary /dicts/e.js "/e/*"'
+        fi
+    } > "$CFILE"
+    if timeout 3 "$WS" "$CFILE" >/dev/null 2>"$TMP/dict_bad_$kind.err"; then
+        bad "use_as_dictionary invalid config $kind rejected at startup"
+    else
+        if grep -Eq ':[0-9]+: ' "$TMP/dict_bad_$kind.err" && grep -q 'use_as_dictionary' "$TMP/dict_bad_$kind.err"; then
+            ok "use_as_dictionary invalid config $kind fails closed with line number"
+        else
+            bad "use_as_dictionary invalid config $kind error message ($(cat "$TMP/dict_bad_$kind.err" | head -2))"
+        fi
+    fi
+done
+
 # h2c Upgrade header without http2 1 must not switch protocol (ordinary 200).
 curl -s -o /dev/null -w '' "$BASE/" >/dev/null
 H2UP_CODE=$(curl -s -o /dev/null -w '%{http_code}' \
@@ -1821,6 +1849,75 @@ for grp in static-gzip-encoding-vary-length-zlib-decode static-no-accept-encodin
     esac
 done
 fuser -k 18130/tcp 18131/tcp 18132/tcp 18133/tcp 18134/tcp >/dev/null 2>&1 || true
+
+# --- RFC 9842 Compression Dictionary Transport (dcb, dcz, Use-As-Dictionary) ---
+echo
+echo "--- RFC 9842 compression dictionary transport ---"
+DROOT=$TMP/dictroot
+mkdir -p "$DROOT"
+cat > "$DROOT/index.html" <<EOF
+<html><body>dict root</body></html>
+EOF
+DCONF=$TMP/dictserver.conf
+cat > "$DCONF" <<EOF
+workers 1
+admin_listen none
+server {
+    listen 127.0.0.1:18135
+    root $DROOT
+    index index.html
+    http2 1
+    http2_prior_knowledge 1
+    gzip 1
+    gzip_min_size 128
+    precompressed 1
+    cache_file_max 64k
+    use_as_dictionary /dicts/app-v1.js /app/*.js dict-v1-abc
+    use_as_dictionary /dicts/noid-v1.txt /plain/*.txt
+    use_as_dictionary /dicts/esc-v1.bin /esc/* "id-\"q\"-back\\\\slash"
+    use_as_dictionary /dicts/exact-v1.txt /exact-only.txt
+}
+server {
+    tls_listen 127.0.0.1:18136
+    server_name localhost
+    root $DROOT
+    tls_cert $DIR/test/tls/alpha.crt
+    tls_key $DIR/test/tls/alpha.key
+    http2 1
+    tls_alpn h2,http/1.1
+    gzip 1
+    gzip_min_size 128
+    precompressed 1
+    cache_file_max 64k
+    use_as_dictionary /dicts/app-v1.js /app/*.js dict-v1-abc
+    use_as_dictionary /dicts/noid-v1.txt /plain/*.txt
+    use_as_dictionary /dicts/esc-v1.bin /esc/* "id-\"q\"-back\\\\slash"
+    use_as_dictionary /dicts/exact-v1.txt /exact-only.txt
+}
+server {
+    listen 127.0.0.1:18137
+    root $DROOT
+    gzip 1
+    gzip_min_size 128
+    precompressed 1
+    cache_file_max 64k
+}
+EOF
+setsid nohup "$WS" "$DCONF" >$TMP/dictserver.log 2>&1 </dev/null &
+DICT_PID=$!
+for i in 1 2 3 4 5 6 7 8 9 10 11 12; do
+    curl -s -o /dev/null -m 1 http://127.0.0.1:18135/ && \
+    curl -sk -o /dev/null -m 1 https://127.0.0.1:18136/ && break
+    sleep 0.25
+done
+DICT_OUT=$(python3 test/dict_probe.py "$DROOT" 18135 18136 18137 2>$TMP/dictprobe.err || true)
+for grp in dict-resource-use-as-dictionary-header-and-fresh-cache target-link-rel-and-vary-available-dictionary dcb-equal-q-preferred-decodes-with-libbrotli-and-sha-header dcz-preferred-and-decodes-with-libzstd-skippable-header-intact rfc-9842-example-available-dictionary-base64-parses-exact-32-bytes dictionary-id-required-when-rule-has-id-and-matching-id-accepted dictionary-id-mismatch-malformed-escapes-and-quotes-rejected sf-string-escaped-id-use-as-dictionary-and-dictionary-id-roundtrip dictionary-hash-mismatch-or-missing-never-serves-wrong-delta malformed-available-dictionary-byte-sequences-all-ignored dictionary-codings-respect-client-q-values rogue-sidecar-outside-dictionary-match-never-served exact-url-pattern-match-boundaries-respected dcb-304-carries-encoding-vary-link-and-no-cross-304 mismatched-dictionary-id-cannot-reuse-304-from-other-dictionary-id dictionary-target-range-over-identity-and-head-metadata http2-h2c-dcb-and-dcz-sidecars-negotiated-and-decode tls-h2-alpn-dcb-and-tls-http11-dcz-decode large-dcb-sidecar-streamed-from-fd-over-http11 site-without-dictionary-rules-never-serves-delta-or-uad; do
+    case "$DICT_OUT" in
+        *"DICT-PASS $grp"*) ok "dictionary: $grp" ;;
+        *) bad "dictionary: $grp ($(printf '%s' "$DICT_OUT" | grep 'DICT-FAIL' | head -4 | tr '\n' ';') $(cat $TMP/dictprobe.err 2>/dev/null | head -2))" ;;
+    esac
+done
+fuser -k 18135/tcp 18136/tcp 18137/tcp 18138/tcp >/dev/null 2>&1 || true
 
 # --- HTTP->HTTPS redirect (config directive 'redirect') ------------------
 echo
