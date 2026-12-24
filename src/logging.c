@@ -12,6 +12,7 @@
  */
 #define _GNU_SOURCE
 #include "logging.h"
+#include "runtime.h"
 
 #include <errno.h>
 #include <stdarg.h>
@@ -67,6 +68,48 @@ int mf_log_format_parse(const char *name, MfLogFormat *out) {
     if (!strcmp(name, "common")) { *out = MF_LOG_FORMAT_COMMON; return 0; }
     if (!strcmp(name, "json"))   { *out = MF_LOG_FORMAT_JSON;   return 0; }
     return -1;
+}
+
+const char *mf_log_format_name(MfLogFormat format) {
+    switch (format) {
+    case MF_LOG_FORMAT_COMMON: return "common";
+    case MF_LOG_FORMAT_JSON:   return "json";
+    default:                   return "?";
+    }
+}
+
+MfLogLevel mf_log_get_level(void) {
+    if (mf_ctl)
+        return (MfLogLevel)__atomic_load_n(&mf_ctl->log_level,
+                                          __ATOMIC_ACQUIRE);
+    return __atomic_load_n(&mf_log_level, __ATOMIC_ACQUIRE);
+}
+
+MfLogFormat mf_log_get_format(void) {
+    if (mf_ctl)
+        return (MfLogFormat)__atomic_load_n(&mf_ctl->log_format,
+                                           __ATOMIC_ACQUIRE);
+    return __atomic_load_n(&mf_log_format, __ATOMIC_ACQUIRE);
+}
+
+void mf_log_set_runtime_level(MfLogLevel level) {
+    if (mf_ctl) {
+        __atomic_store_n(&mf_ctl->log_level, (uint32_t)level,
+                         __ATOMIC_RELEASE);
+        __atomic_fetch_or(&mf_ctl->log_override, MF_LOG_OVERRIDE_LEVEL,
+                          __ATOMIC_ACQ_REL);
+    }
+    __atomic_store_n(&mf_log_level, level, __ATOMIC_RELEASE);
+}
+
+void mf_log_set_runtime_format(MfLogFormat format) {
+    if (mf_ctl) {
+        __atomic_store_n(&mf_ctl->log_format, (uint32_t)format,
+                         __ATOMIC_RELEASE);
+        __atomic_fetch_or(&mf_ctl->log_override, MF_LOG_OVERRIDE_FORMAT,
+                          __ATOMIC_ACQ_REL);
+    }
+    __atomic_store_n(&mf_log_format, format, __ATOMIC_RELEASE);
 }
 
 /* Current wall-clock time as [dd/Mon/yyyy:HH:mm:ss +/-ZZZZ]. */
@@ -158,7 +201,7 @@ const char *mf_req_id(char out[17]) {
 }
 
 void mf_log(MfLogLevel level, const char *fmt, ...) {
-    MfLogLevel cur = __atomic_load_n(&mf_log_level, __ATOMIC_ACQUIRE);
+    MfLogLevel cur = mf_log_get_level();
     if (level > cur) return;
 
     char buf[2048];
@@ -175,11 +218,29 @@ void mf_log(MfLogLevel level, const char *fmt, ...) {
 void mf_log_request(const char *req_id, const char *client,
                     const char *method, const char *target, const char *proto,
                     int status, uint64_t bytes,
-                    const char *referer, const char *ua) {
-    MfLogLevel cur = __atomic_load_n(&mf_log_level, __ATOMIC_ACQUIRE);
-    if (cur < MF_LOG_INFO) return;
+                    const char *referer, const char *ua,
+                    unsigned site_level, unsigned site_format) {
+    MfLogLevel cur;
+    MfLogFormat fmt;
+    uint32_t override;
 
-    MfLogFormat fmt = __atomic_load_n(&mf_log_format, __ATOMIC_ACQUIRE);
+    if (mf_ctl) {
+        override = __atomic_load_n(&mf_ctl->log_override, __ATOMIC_ACQUIRE);
+        if (override & MF_LOG_OVERRIDE_LEVEL)
+            cur = (MfLogLevel)__atomic_load_n(&mf_ctl->log_level,
+                                              __ATOMIC_ACQUIRE);
+        else
+            cur = (MfLogLevel)site_level;
+        if (override & MF_LOG_OVERRIDE_FORMAT)
+            fmt = (MfLogFormat)__atomic_load_n(&mf_ctl->log_format,
+                                               __ATOMIC_ACQUIRE);
+        else
+            fmt = (MfLogFormat)site_format;
+    } else {
+        cur = (MfLogLevel)site_level;
+        fmt = (MfLogFormat)site_format;
+    }
+    if (cur < MF_LOG_INFO) return;
 
     if (fmt == MF_LOG_FORMAT_JSON) {
         char buf[2048];
