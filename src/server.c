@@ -241,7 +241,10 @@ static void conn_close(Conn *c) {
         mf_log_request(c->req_id, c->client,
                        method ? method : "-",
                        target ? target : "-",
-                       proto, 0, 0, "-", "-");
+                       proto, 0, 0, "-", "-",
+                       c->site ? c->site->log_level : (unsigned)MF_LOG_INFO,
+                       c->site ? c->site->log_format
+                               : (unsigned)MF_LOG_FORMAT_COMMON);
     }
     if (c->entry) { cache_release(c->cache, c->entry); c->entry = NULL; }
     if (c->backend) { backend_destroy(c->backend); c->backend = NULL; }
@@ -1174,7 +1177,10 @@ static void finish_request(Conn *c) {
                        target ? target : "-",
                        proto,
                        c->ctl_status, c->ctl_bytes,
-                       "-", "-");
+                       "-", "-",
+                       c->site ? c->site->log_level : (unsigned)MF_LOG_INFO,
+                       c->site ? c->site->log_format
+                               : (unsigned)MF_LOG_FORMAT_COMMON);
         c->req_id[0] = 0; /* request is complete; a new one gets a new ID */
     }
 
@@ -1227,6 +1233,37 @@ static void finish_request(Conn *c) {
     }
 }
 
+/* Completed buffered backend responses carry a full HTTP response (status
+ * line + headers + body). Extract the status code and body byte count for
+ * stats/request logging; fall back to 502 if the response is malformed. */
+static int response_status_body(const Buffer *response, uint64_t *body_bytes) {
+    const char *p = response->data;
+    size_t n = response->len;
+    size_t i, sep = 0;
+    int status = 502;
+    int have_sep = 0;
+
+    if (n >= 12 && !memcmp(p, "HTTP/", 5)) {
+        const char *sp = memchr(p, ' ', n);
+        if (sp && (size_t)(sp - p) + 4 <= n &&
+            sp[1] >= '0' && sp[1] <= '9' &&
+            sp[2] >= '0' && sp[2] <= '9' &&
+            sp[3] >= '0' && sp[3] <= '9') {
+            status = (sp[1] - '0') * 100 + (sp[2] - '0') * 10 + (sp[3] - '0');
+        }
+    }
+    for (i = 0; i + 3 < n; i++) {
+        if (p[i] == '\r' && p[i + 1] == '\n' &&
+            p[i + 2] == '\r' && p[i + 3] == '\n') {
+            sep = i + 4;
+            have_sep = 1;
+            break;
+        }
+    }
+    if (body_bytes) *body_bytes = have_sep ? (uint64_t)(n - sep) : 0;
+    return status;
+}
+
 static void handle_backend_done(Conn *c) {
     if (c->backend && backend_streams(c->backend)) {
         /* Streaming backend: the body already went straight to the client
@@ -1242,8 +1279,9 @@ static void handle_backend_done(Conn *c) {
         return;
     }
     const Buffer *response = backend_response(c->backend);
-    int status = backend_status(c->backend);
     if (response) {
+        uint64_t body_bytes = 0;
+        int resp_status = response_status_body(response, &body_bytes);
         buffer_free(&c->out);
         buffer_append(&c->out, response->data ? response->data : "",
                       response->len);
@@ -1282,9 +1320,10 @@ static void handle_backend_done(Conn *c) {
                 }
             }
         }
-        c->ctl_status = status;
-        c->ctl_bytes = response->len;
+        c->ctl_status = resp_status;
+        c->ctl_bytes = body_bytes;
     } else {
+        int status = backend_status(c->backend);
         send_error(c, status ? status : 502);
     }
     c->state = 2;
@@ -2161,7 +2200,7 @@ static int is_admin_verb(const char *s) {
     static const char *verbs[] = {
         "ping", "list", "status", "stats", "conns",
         "pause", "resume", "enable", "drain", "undrain", "quit", "help",
-        "log_level", "reload",
+        "log_level", "log_format", "reload",
         NULL
     };
     int i;
