@@ -23,7 +23,7 @@ compression (Phase 5), QUIC/HTTP/3 (Phase 6) and hardening/ECH (Phase 7).
     make test                   # full suite (needs node + python3 + openssl CLI)
     make test-pq                # ML-KEM known-answer tests (NIST ACVP subset)
     make test-dsa               # ML-DSA known-answer tests (NIST ACVP subset)
-    make test-codecs            # RFC 7541 HPACK + RFC 9113 frame codec unit tests
+    make test-codecs            # HPACK, HTTP/2 frame + DEFLATE/gzip unit tests
     make run                    # build and run with ./webserver.conf
     make clean
 
@@ -68,6 +68,16 @@ directory.
     cache_revalidate 1        # restat freshness; 0 serves cached until evicted
                               # (request Cache-Control: no-cache still refreshes)
     cache_max_age 0           # Cache-Control max-age to emit (0 = none)
+
+    gzip 1                    # dynamic gzip for compressible responses (0|1)
+    gzip_level 6              # DEFLATE effort 1..9 (chain depth + lazy match)
+    gzip_min_size 256         # min uncompressed size for dynamic gzip
+    gzip_max_size 4m          # max uncompressed size for dynamic gzip
+    gzip_types text/plain text/html application/json ...  # space-separated MIME types
+                              # (alias: mime_gzip_types)
+    precompressed 1           # serve .br/.zst/.gz sidecars via Accept-Encoding
+                              # (alias: gzip_static)
+    prefer_precompressed 1    # prefer .gz sidecar over dynamic gzip for coding gzip
 
     max_connections 1024      # per worker
     header_timeout 15         # seconds to receive a full request head
@@ -225,6 +235,100 @@ clients force freshness from disk:
 - Refreshed entries update body bytes, `Content-Length`, `ETag`,
   `Last-Modified` and `304` validators; static cache is per worker process
   (each SO_REUSEPORT worker owns its own cache instance).
+
+### Content compression and precompressed sidecars (Phase 5)
+
+Minnow includes a self-contained DEFLATE / zlib / gzip compressor in
+`src/deflate.c` (RFC 1950, RFC 1951, RFC 1952) with **no external compression
+library linked into `webserver`**:
+
+- Per-64 KiB-block choice among **stored (BTYPE=0)**, **fixed-Huffman (BTYPE=1)**
+  and **dynamic-Huffman (BTYPE=2)** blocks by exact bit cost, so incompressible
+  data uses stored blocks while HTML/JSON/text get Huffman coding within a few
+  percent of `zlib -6` size.
+- 32 KiB-window LZ77 hash-chain matcher with lazy matching (`level` 1..9 scales
+  chain depth and nice-match length), length-limited canonical Huffman codes
+  (≤15 bits for literal/length and distance alphabets, ≤7 bits for the code-length
+  alphabet), RFC 1951 §3.2.7 RLE code lengths (symbols 16/17/18), Adler-32 and
+  CRC-32/ISIZE trailers.
+
+Configuration directives (`gzip`, `gzip_level`, `gzip_min_size`, `gzip_max_size`,
+`gzip_types`, `precompressed`, `prefer_precompressed`) are per-site and inherit
+from global defaults into `server { }` blocks.
+
+**Dynamic `gzip` negotiation and HTTP semantics**
+
+- `Accept-Encoding` is parsed per RFC 9110 §12.5.3: case-insensitive tokens,
+  `;q=` weights (`0`..`1`, up to 3 decimals, quoted tolerated, malformed `q`
+  treated as 0), `x-gzip` alias, `*` wildcard for unlisted codings, `identity`
+  acceptable unless `identity;q=0` or `*;q=0` (without explicit `identity`).
+  Absent `Accept-Encoding` serves identity; an **empty** `Accept-Encoding`
+  field value serves identity only; `q=0` codings are never chosen. Candidate
+  codings are ordered by client `q` descending (ties broken server order
+  `zstd` → `br` → `gzip`); if the client forbids `identity` and accepts none of
+  the available representations Minnow answers **`406 Not Acceptable`**.
+- Dynamic gzip applies when `gzip 1` and the `Content-Type` base MIME (before
+  `;charset=...`) is listed in `gzip_types` and the uncompressed size is in
+  `[gzip_min_size, gzip_max_size]`. Compression that is not strictly smaller
+  than identity is not used (and the negative decision is cached on the
+  `CacheEntry` so incompressible `.txt` files are not re-compressed per hit).
+- Cached gzip variants live in `CacheEntry` (`cache->bytes` accounts for both
+  identity and compressed memory; `entry_refresh` invalidates and frees the
+  cached gzip body whenever the identity file changes, so `Cache-Control:
+  no-cache` revalidation also refreshes the compressed bytes). Cache and gzip
+  variants are per worker process.
+- **Variant `ETag` and preconditions**: encoded representations get a distinct
+  strong ETag (`"<base>-gzip"`, `"<base>-br"`, `"<base>-zstd"`, inserted before
+  the closing quote). `If-Match`, `If-Unmodified-Since`, `If-None-Match` and
+  `If-Modified-Since` are evaluated against the **selected** representation;
+  `304 Not Modified` includes the matching `ETag`, `Content-Encoding` (when
+  encoded), `Vary: Accept-Encoding` and no body.
+- **`Vary: Accept-Encoding`** is emitted on static `200`, `206`, `304` and `416`
+  responses whenever compression or sidecars are enabled (even when identity
+  is served) so shared caches never mix codings.
+- **Byte ranges and HEAD**: requests carrying `Range` are served over the
+  **identity** representation (`206` with `Content-Range` in identity octets,
+  `If-Range` compared to the identity ETag) so byte offsets never refer to a
+  compressed stream. `HEAD` with `Accept-Encoding: gzip` returns the exact
+  `Content-Encoding` and compressed `Content-Length` headers of `GET` with no
+  body bytes.
+- Works identically on HTTP/1.1, HTTPS (HTTP/1.1), cleartext HTTP/2 (h2c prior
+  knowledge and Upgrade) and HTTP/2 over TLS ALPN `h2`.
+
+**Precompressed sidecars (`.br`, `.zst`, `.gz`)**
+
+When `precompressed 1` (default), Minnow looks for `<file>.zst` (`Content-Encoding:
+zstd`), `<file>.br` (`Content-Encoding: br`) and `<file>.gz` (`Content-Encoding:
+gzip`) next to the requested file, choosing among sidecars/dynamic gzip using
+the negotiated `Accept-Encoding` priority above. Serving sidecars is pure file
+I/O — Minnow does **not** link Brotli or Zstandard libraries; operators create
+sidecars ahead of time (`gzip -k file`, `brotli -k file`, `zstd -19 -k file`).
+
+- `Content-Type` is always the **original file's MIME type** (never `application/gzip`
+  or `application/octet-stream` from the `.gz`/`.br` extension), plus
+  `Content-Encoding` and `Vary: Accept-Encoding`.
+- Sidecar files are loaded through the bounded static `CacheEntry` machinery:
+  sidecars `<= cache_file_max` serve from RAM and larger sidecars stream via
+  `sendfile()` (plaintext HTTP/1), `pread()` (TLS HTTP/1) or the HTTP/2 DATA
+  flow-controlled `pread()` pump, with full keep-alive and cache revalidation.
+- `prefer_precompressed 1` (default) prefers `<file>.gz` over dynamic gzip when
+  `gzip` coding is selected; `prefer_precompressed 0` tries dynamic gzip first
+  and falls back to the `.gz` sidecar if dynamic gzip is ineligible or not smaller.
+  `precompressed 0` (alias `gzip_static 0`) disables all sidecar lookup.
+
+**Dynamic gzip on proxied and FastCGI responses**
+
+Fully buffered (non-SSE) HTTP proxy and FastCGI responses are compressed on the
+fly before entering the client write buffer (HTTP/1.1, TLS and HTTP/2 all share
+this path). Only `200` responses with a `gzip_types` MIME type, body size in
+`[gzip_min_size, gzip_max_size]`, client `gzip` `q > 0`, and no `Range` request
+header are compressed. Upstream `Content-Encoding` (already encoded upstream),
+`Transfer-Encoding`, upstream `Cache-Control: no-transform` and non-`200` statuses
+are left untouched. When compressed, `Content-Length` is rewritten, `Content-Encoding:
+gzip` and `Vary: Accept-Encoding` (merged with an existing `Vary` unless it already
+covers `Accept-Encoding` or `*`) are added, and a strong `ETag` gets a `-gzip`
+suffix. Streaming SSE (`text/event-stream`) and WebSocket tunnels are never
+buffered or compressed.
 
 ### Multi-site hosting (`server { }` blocks)
 
@@ -587,7 +691,11 @@ against a server on `127.0.0.1:18091`.
 - HTTP/2 (`src/http2.c`, `src/hpack.c` + `src/server.c`): RFC 9113 frame
   codec/builders, RFC 7541 HPACK (Huffman + dynamic table) and a stream
   multiplexer with flow control mapping onto static/proxy/FastCGI/SSE
-  dispatch; Extended CONNECT WS and priority weighting still to come.
+  dispatch; RFC 8441 Extended CONNECT WebSocket tunnels and RFC 9218
+  urgency ordering included.
+- DEFLATE/zlib/gzip (`src/deflate.c`): dependency-free stored, fixed-Huffman
+  and dynamic-Huffman compressor shared by cached static gzip and buffered
+  upstream gzip.
 - Closed connections are reaped after the whole epoll batch: one batch can
   carry events for both the client and backend fd of the same connection.
 - The header-block end search uses an SSE2 SIMD scan on x86-64 with a
@@ -595,8 +703,8 @@ against a server on `127.0.0.1:18091`.
 
 ## Testing
 
-`make test` runs `test/run_tests.sh` (258 checks with the default mbedTLS
-backend, 247 with `TLS_BACKEND=openssl` on OpenSSL 3.0.13, 271 on OpenSSL
+`make test` runs `test/run_tests.sh` (309 checks with the default mbedTLS
+backend, 298 with `TLS_BACKEND=openssl` on OpenSSL 3.0.13, 322 on OpenSSL
 4.1.1 when a PQ-capable OpenSSL 3.5+ CLI is available; the extra checks are
 backend-aware): it starts a Node proxy backend, a
 Python FastCGI responder, the Node WebSocket chat backend and a Python SSE
@@ -650,6 +758,23 @@ request after chunk trailer wire offset, TCP-fragmented chunk/100/trailers,
 `Cache-Control` `no-cache`/`max-age=0`/`no-store`/`Pragma` freshness and
 quote-safety checks on `cache_revalidate 0`). The PHP `php-guestbook` sample is
 also exercised with chunked and `Expect: 100-continue` form POSTs end-to-end.
+`test/test_deflate.c` adds 10 DEFLATE unit groups (checksums, stored/fixed/
+dynamic blocks decoded by an independent RFC 1951 canonical-Huffman inflate
+decoder, zlib FCHECK/Adler-32 framing, gzip CRC-32/ISIZE framing, 32 KiB window
+wraparound, block/match boundary sizes, deep 15-bit Huffman length limiting,
+append/determinism) and is part of `make test-codecs`.
+`test/gzip_probe.py` adds 40 compression end-to-end checks covering q-value
+negotiation (`*`, `identity;q=0`, `*;q=0` explicit override, empty field, `x-gzip`,
+406 matrix), MIME and min/max size thresholds, incompressible fallback with
+negative caching, `HEAD`, `Range` over identity, variant `ETag` preconditions
+and `304` headers, cache refresh, `.br`/`.zst`/`.gz` sidecars decoded by real
+`libbrotlidec`/`libzstd`/`gzip` (and client `q` priority over server order),
+`prefer_precompressed` / `precompressed` knobs, large sidecar streaming
+(`sendfile`, TLS `pread` and h2 `pread`), h2c/ALPN-h2 compression, libcurl
+`--compressed` interop, and dynamic gzip of Node proxy JSON, custom upstream
+`ETag`/`Vary`/`no-transform`/already-encoded/404/binary cases, FastCGI bodies
+and h2 proxied responses. The `http2_demo` and `php-guestbook` sample apps are
+also exercised with real compressed responses.
 
 The TLS section runs `test/tls_probe.py` against name-vhost HTTPS listeners
 using the fixtures in `test/tls/` (ECDSA alpha, RSA beta, wildcard, encrypted
@@ -712,7 +837,7 @@ front door from ONE webserver process via `server { }` blocks.
 | 8087 | `examples/sinatra-linkloom/` | Linkloom link shortener: Ruby 3.2 Sinatra + WEBrick + SQLite backend on 4003, C server proxies `/api` + `/r`, redirect audit trail |
 | 8092 | `examples/zero_downtime_reload/` | Zero-downtime reload demo: `reload` swaps `site-a/` → `site-b/` and `common` → JSON request logs without dropping requests; `reload-demo.sh` streams traffic through a live reload |
 | 8094, 8444 | `examples/tls_pq_demo/` | HTTP→HTTPS redirect 8094 → HTTPS 8444; SNI vhosts for ECDSA P-256/P-384 and RSA-2048/3072; hybrid/raw ML-KEM groups; with an OpenSSL ≥ 3.5 build + `webserver-pq.conf`, `mldsa44.local` is the default (and `localhost`) dual-cert vhost plus ML-DSA-65/87 vhosts (ML-DSA cert needs client ML-DSA signature support; otherwise classical fallback); per-site JSON logging, runtime logging control and `probe.sh` |
-| 8096, 8446 | `examples/http2_demo/` | HTTP/2 (`http2 1`, RFC 7541 HPACK) over h2c prior knowledge + `Upgrade: h2c` on 8096 and TLS ALPN `h2` on 8446 with HTTP/1.1 fallback; parallel fetch timing UI, `start.sh` |
+| 8096, 8446 | `examples/http2_demo/` | HTTP/2 (`http2 1`, RFC 7541 HPACK) over h2c prior knowledge + `Upgrade: h2c` on 8096 and TLS ALPN `h2` on 8446 with HTTP/1.1 fallback; parallel fetch timing UI; dynamic gzip (`style.css`) and precompressed `.gz` sidecar (`app.js`) demo, `start.sh` |
 | 8095, 8445 | `examples/microservices_gateway/` | HTTP→HTTPS redirect 8095 → 8445; one TLS API gateway with SNI vhosts `stable.local`/`canary.local` proxying two Python JSON microservices on 9101/9102; per-site logs, runtime logging; zero-downtime `reload` promotes `canary-v2/` |
 | 8443 | `examples/tls_demo/` | HTTPS + SNI demo: one process, alpha.local (ECDSA P-256, TLS 1.2+) and beta.local (RSA-2048, tls_min_version 1.3), ALPN, self-signed cert generator |
 | 8080-8087, 8090-8091 | `examples/all-in-one/` | Multi-site demo: ONE config, ONE process, ten front doors — all app front doors 8080-8087 plus name vhosts on 8090 (a.local/b.local/*.local) and `strict_host 421` on 8091 |
@@ -771,10 +896,17 @@ at these rates. Idle keep-alive connections are reaped after
   is per worker process.
 - One upstream connection per client request (no upstream connection pool).
 - Backend addresses must be literal IPs; no DNS resolution.
-- HTTP/2 (`http2 1`) multiplexes streams with HPACK and flow control and
-  runs through static/proxy/FastCGI/SSE dispatch; Extended CONNECT WebSocket
-  over h2 (RFC 8441) and RFC 9218 priority weighting are not implemented yet.
-  HTTP/3 (QUIC) is not implemented yet.
+- HTTP/2 (`http2 1`) multiplexes streams with HPACK and flow control, runs
+  through static/proxy/FastCGI/SSE dispatch, supports RFC 8441 Extended
+  CONNECT WebSocket tunnels and RFC 9218 urgency ordering; server push is
+  intentionally not implemented and `Upgrade: h2c` is retained for
+  compatibility. HTTP/3 (QUIC) is not implemented yet.
+- Dynamic compression supports `gzip` only (Brotli/Zstandard content codings
+  are served from precompressed `.br`/`.zst` sidecars; `dcb`/`dcz` dictionary
+  transport and TLS certificate compression land next in Phase 5). Dynamic
+  `gzip` is whole-body on cached/compressible static files and buffered non-SSE
+  upstream bodies (not streaming uploads or SSE). Byte ranges are served over
+  identity representations.
 - Built-in TLS 1.2/1.3 uses the fixed AES-256/128-GCM and ChaCha20-Poly1305
   suites. TLS 1.3 key exchange uses the fixed group order above
   (hybrid/raw ML-KEM plus X25519/P-256/P-384, capability-gated); TLS 1.2
