@@ -463,6 +463,7 @@ webserver process via `server { }` blocks.
 | 8085 | `examples/static-gallery/` | Seven static showcase pages served from cache: Canvas game, WebGL shader, Web Audio synth, SVG/SMIL orrery, 827-byte Wasm Mandelbrot kernel, offline-first encrypted PWA vault, retro 1996 homepage |
 | 8443 | `examples/tls_demo/` | HTTPS + SNI demo: one process, alpha.local (ECDSA P-256, TLS 1.2+) and beta.local (RSA-2048, tls_min_version 1.3), ALPN, self-signed cert generator |
 | 8444 | `examples/tls_pq_demo/` | Post-quantum TLS demo: ML-KEM groups and ML-DSA dual-cert authentication with OpenSSL ≥ 3.5 |
+| 8095, 8445 | `examples/microservices_gateway/` | HTTP→HTTPS redirect on 8095; one HTTPS front door with name-based vhosts (stable.local / canary.local) on 8445 |
 | 8086 | `examples/fastapi-inventory/` | Parts Bin stock inventory: Python 3.12 FastAPI + Uvicorn + SQLite (WAL) backend on 4002, C server proxies `/api`, transactional stock adjustments |
 | 8087 | `examples/sinatra-linkloom/` | Linkloom link shortener: Ruby 3.2 Sinatra + WEBrick + SQLite backend on 4003, C server proxies `/api` + `/r`, redirect audit trail |
 | 8080-8087, 8090, 8091, 8443-8444 | `examples/all-in-one/` | Multi-site demo: ONE config, ONE process, ten front doors — name vhosts (a.local/b.local/*.local), strict_host 421, and every app above behind one front door |
