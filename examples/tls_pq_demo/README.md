@@ -130,8 +130,16 @@ sh examples/tls_pq_demo/probe.sh pq          # + ML-DSA dual certs & all groups
 
 Both configs set `log_level info` and `log_format common` globally.
 `rsa3072.local` overrides `log_format json` per site, so requests to it emit
-one JSON object per line while other vhosts emit Combined Log Format
-(client IP, actual `Referer`/`User-Agent`, trailing `req_id=`):
+one JSON object per line while other vhosts emit `common` request lines
+(client IP, local timestamp, request, status, bytes, actual
+`Referer`/`User-Agent`, trailing `req_id=`, no `-` placeholder columns):
+
+    127.0.0.1 [24/Dec/2026:13:09:12 -0700] "GET /favicon.ico HTTP/1.1" 404 9 "https://127.0.0.1:8444/" "Mozilla/5.0 ..." req_id=00066366c6c86ec7
+
+Absent headers (e.g. no `Referer` on a direct address-bar visit) are `""`,
+not `"-"`:
+
+    127.0.0.1 [24/Dec/2026:13:09:12 -0700] "GET / HTTP/1.1" 200 1639 "" "Mozilla/5.0 ..." req_id=00066366c6c86e
 
 ```sh
 tail -f /tmp/minnow/tls_pq_demo.log
@@ -139,12 +147,14 @@ tail -f /tmp/minnow/tls_pq_demo.log
 
 Change logging in the config by editing `log_level`/`log_format` globally or
 inside a `server { }` block and restarting (or reload the same config with
-the runtime CLI); `./webserver status <site>` shows the resolved per-site
-`log_level=` / `log_format=` values:
+the runtime CLI). **Always target this demo's admin socket**: it uses
+`admin_listen /tmp/minnow-tls-pq-admin.sock`, not the default
+`/tmp/mfws-admin-<uid>.sock`. Running `./webserver log_level debug` without
+`--admin` or `MFWS_ADMIN` can fail with `Connection refused` on a stale
+default socket file:
 
 ```sh
-export MFWS_ADMIN=/tmp/minnow-tls-pq-admin.sock
-./webserver status rsa3072.local | grep -E 'log_|root='
+./webserver --admin /tmp/minnow-tls-pq-admin.sock status rsa3072.local | grep -E 'log_|root='
 ```
 
 Runtime logging changes are shared across both workers through the control
@@ -152,13 +162,18 @@ block and override per-site config for request logs until the server is
 restarted:
 
 ```sh
-./webserver log_level                 # current runtime level (info)
-./webserver log_level silent          # silence request logs on all workers
-./webserver log_level info            # restore request logs
-./webserver log_format                # current runtime format (common)
-./webserver log_format json           # all vhosts log JSON (overrides per-site)
-./webserver log_format common         # all vhosts log CLF (overrides per-site)
-./webserver ping                      # PONG
+./webserver --admin /tmp/minnow-tls-pq-admin.sock log_level          # current runtime level
+./webserver --admin /tmp/minnow-tls-pq-admin.sock log_level debug    # enable verbose request logging
+./webserver --admin /tmp/minnow-tls-pq-admin.sock log_level silent   # silence request logs
+./webserver --admin /tmp/minnow-tls-pq-admin.sock log_level info     # restore info request logs
+./webserver --admin /tmp/minnow-tls-pq-admin.sock log_format         # current runtime format
+./webserver --admin /tmp/minnow-tls-pq-admin.sock log_format json    # all vhosts log JSON
+./webserver --admin /tmp/minnow-tls-pq-admin.sock log_format common  # all vhosts log common format
+./webserver --admin /tmp/minnow-tls-pq-admin.sock ping               # PONG
+
+# Equivalent via environment (must be exported or set on the same command):
+export MFWS_ADMIN=/tmp/minnow-tls-pq-admin.sock
+./webserver log_level debug
 ```
 
 Reloading a changed config applies per-site `log_level`/`log_format`, root
@@ -167,7 +182,7 @@ workers/max_connections/admin, listener set, cache/timing and TLS policy
 must stay unchanged):
 
 ```sh
-./webserver reload "$PWD/examples/tls_pq_demo/webserver-pq.conf"   # PQ config
+./webserver --admin /tmp/minnow-tls-pq-admin.sock reload "$PWD/examples/tls_pq_demo/webserver-pq.conf"   # PQ config
 # (in classical mode reload webserver.conf instead; site count/listeners must match)
 ```
 
