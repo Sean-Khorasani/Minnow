@@ -431,7 +431,7 @@ against a server on `127.0.0.1:18091`.
 ## Testing
 
 `make test` runs `test/run_tests.sh` (136 checks with the default mbedTLS
-backend, 125 with `TLS_BACKEND=openssl` on OpenSSL 3.0.13, 148 on OpenSSL
+backend, 125 with `TLS_BACKEND=openssl` on OpenSSL 3.0.13, 149 on OpenSSL
 4.1.1 when a PQ-capable OpenSSL 3.5+ CLI is available; the extra checks are
 backend-aware): it starts a Node proxy backend, a
 Python FastCGI responder, the Node WebSocket chat backend and a Python SSE
@@ -475,7 +475,7 @@ OpenSSL 4.1.1 KEM+ML-DSA, 3.0.13 fail-closed), all six hybrid/raw ML-KEM
 groups plus retained classical groups, default hybrid preference, HRR,
 unsupported-group rejection, malformed key-share `illegal_parameter` probes,
 TLS 1.2 rejection of PQ-only groups, dual-cert ML-DSA vs classical selection
-with SNI isolation, relative PQ path resolution, and fail-closed wrong-type/
+with and without SNI plus SNI isolation, relative PQ path resolution, and fail-closed wrong-type/
 mismatched/encrypted/malformed PQ material.
 
 **HTTP/2 testing** (Phase 4): Frame parser and HPACK compression have
@@ -515,7 +515,7 @@ front door from ONE webserver process via `server { }` blocks.
 | 8086 | `examples/fastapi-inventory/` | Parts Bin stock inventory: Python 3.12 FastAPI + Uvicorn + SQLite (WAL) backend on 4002, C server proxies `/api`, transactional stock adjustments |
 | 8087 | `examples/sinatra-linkloom/` | Linkloom link shortener: Ruby 3.2 Sinatra + WEBrick + SQLite backend on 4003, C server proxies `/api` + `/r`, redirect audit trail |
 | 8092 | `examples/zero_downtime_reload/` | Zero-downtime reload demo: `reload` swaps `site-a/` → `site-b/` and CLF → JSON request logs without dropping requests; `reload-demo.sh` streams traffic through a live reload |
-| 8094, 8444 | `examples/tls_pq_demo/` | HTTP→HTTPS redirect 8094 → HTTPS 8444; SNI vhosts for ECDSA P-256/P-384 and RSA-2048/3072; hybrid/raw ML-KEM groups; with an OpenSSL ≥ 3.5 build + `webserver-pq.conf`, all three ML-DSA-44/65/87 dual-certificate vhosts; per-site JSON logging, runtime logging control and `probe.sh` |
+| 8094, 8444 | `examples/tls_pq_demo/` | HTTP→HTTPS redirect 8094 → HTTPS 8444; SNI vhosts for ECDSA P-256/P-384 and RSA-2048/3072; hybrid/raw ML-KEM groups; with an OpenSSL ≥ 3.5 build + `webserver-pq.conf`, `mldsa44.local` is the default (and `localhost`) dual-cert vhost plus ML-DSA-65/87 vhosts (ML-DSA cert needs client ML-DSA signature support; otherwise classical fallback); per-site JSON logging, runtime logging control and `probe.sh` |
 | 8095, 8445 | `examples/microservices_gateway/` | HTTP→HTTPS redirect 8095 → 8445; one TLS API gateway with SNI vhosts `stable.local`/`canary.local` proxying two Python JSON microservices on 9101/9102; per-site logs, runtime logging; zero-downtime `reload` promotes `canary-v2/` |
 | 8443 | `examples/tls_demo/` | HTTPS + SNI demo: one process, alpha.local (ECDSA P-256, TLS 1.2+) and beta.local (RSA-2048, tls_min_version 1.3), ALPN, self-signed cert generator |
 | 8080-8087, 8090-8091 | `examples/all-in-one/` | Multi-site demo: ONE config, ONE process, ten front doors — all app front doors 8080-8087 plus name vhosts on 8090 (a.local/b.local/*.local) and `strict_host 421` on 8091 |
