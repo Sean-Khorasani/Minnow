@@ -248,6 +248,41 @@ WsTunnel *ws_create(const Route *route, const HttpRequest *request,
     return ws;
 }
 
+/* RFC 8441 Extended CONNECT WebSocket tunnel (over HTTP/2 DATA byte stream).
+ * Identical backend MFWS/1 preamble and raw WebSocket frame pipe as HTTP/1 ws
+ * routes, but ws->head stays empty: the HTTP/2 server emits :status 200 HEADERS
+ * once ws_ready() and treats END_STREAM / RST_STREAM(CANCEL) as tunnel close. */
+WsTunnel *ws_create_h2(const Route *route, Slice target,
+                       const char *client_addr, const MfClient *client,
+                       int *status) {
+    WsTunnel *ws;
+    if (!route || !target.p || !target.n || !client) {
+        *status = 400;
+        return NULL;
+    }
+    ws = calloc(1, sizeof(*ws));
+    if (!ws) {
+        *status = 500;
+        return NULL;
+    }
+    ws->client = client;
+    ws->bfd = connect_backend(&route->address);
+    if (ws->bfd < 0) {
+        free(ws);
+        *status = 502;
+        return NULL;
+    }
+    ws->connected = 0;
+    buffer_printf(&ws->preamble, "MFWS/1 %.*s %s\n",
+                  (int)target.n, target.p, client_addr ? client_addr : "-");
+    if (!ws->preamble.data) {
+        ws_destroy(ws);
+        *status = 500;
+        return NULL;
+    }
+    return ws;
+}
+
 void ws_destroy(WsTunnel *ws) {
     if (!ws) return;
     if (ws->bfd >= 0) close(ws->bfd);
