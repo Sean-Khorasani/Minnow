@@ -570,6 +570,7 @@ static int apply_directive(Parser *ps, char **words, int n) {
                                   "tls_early_data 1 is not supported "
                                   "(0-RTT is off by default)");
     } else if (!strcmp(words[0], "early-hints")) {
+        if (!site) site = &cfg->sites[0]; /* flat file: implicit site */
         if (n != 2 || (strcmp(words[1], "0") && strcmp(words[1], "1")))
             return parser_fail_at(ps, ps->line_no,
                                   "early-hints expects 0 or 1");
@@ -577,6 +578,7 @@ static int apply_directive(Parser *ps, char **words, int n) {
             site->early_hints = 1;
         }
     } else if (!strcmp(words[0], "redirect")) {
+        if (!site) site = &cfg->sites[0]; /* flat file: implicit site */
         if (n != 2 || !words[1][0])
             return parser_fail_at(ps, ps->line_no,
                                   "redirect expects a URL");
@@ -588,6 +590,7 @@ static int apply_directive(Parser *ps, char **words, int n) {
                               "%s (ECH) is not supported by this build",
                               words[0]);
     } else if (!strcmp(words[0], "http2")) {
+        if (!site) site = &cfg->sites[0]; /* flat file: implicit site */
         if (n != 2)
             return parser_fail_at(ps, ps->line_no,
                                   "http2 expects 1 or 0");
@@ -601,18 +604,21 @@ static int apply_directive(Parser *ps, char **words, int n) {
         }
         site->http2_line = ps->line_no;
     } else if (!strcmp(words[0], "http2_max_streams")) {
+        if (!site) site = &cfg->sites[0]; /* flat file: implicit site */
         REQUIRE(2);
         if (parse_uint(words[1], 8192, &site->http2_max_streams) || !site->http2_max_streams)
             return parser_fail_at(ps, ps->line_no,
                                   "http2_max_streams expects 1..8192");
         site->http2_max_streams_line = ps->line_no;
     } else if (!strcmp(words[0], "http2_max_header_list")) {
+        if (!site) site = &cfg->sites[0]; /* flat file: implicit site */
         REQUIRE(2);
         if (parse_size(words[1], &site->http2_max_header_list) || !site->http2_max_header_list)
             return parser_fail_at(ps, ps->line_no,
                                   "http2_max_header_list expects positive size");
         site->http2_max_header_list_line = ps->line_no;
     } else if (!strcmp(words[0], "http2_prior_knowledge")) {
+        if (!site) site = &cfg->sites[0]; /* flat file: implicit site */
         if (n != 2)
             return parser_fail_at(ps, ps->line_no,
                                   "http2_prior_knowledge expects 1 or 0");
