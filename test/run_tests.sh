@@ -1173,6 +1173,22 @@ if grep -q "^log-test-42 - - \[" "$TMP/ws.log"; then ok "request log uses client
 # Request/response log lines (Common Log Format) exist.
 if grep -qE '^[0-9a-f-]+ - - \[[^]]+\] "[A-Z]+ [^ "]+ HTTP/[0-9.]+" [0-9]+ [0-9]+' "$TMP/ws.log"; then ok "request log line (Common Log Format)"; else bad "request log line (Common Log Format)"; fi
 
+# --- HTTP->HTTPS redirect (config directive 'redirect') ------------------
+echo
+echo "--- HTTP->HTTPS redirect ---"
+REDIRCONF=$TMP/redir.conf
+printf 'listen 127.0.0.1:18083\nworkers 1\nredirect https://example.test/\n' > "$REDIRCONF"
+setsid nohup "$WS" "$REDIRCONF" >$TMP/redir_ws.log 2>&1 </dev/null &
+REDIR_PID=$!
+for i in 1 2 3 4 5 6 7 8 9 10; do curl -s -o /dev/null -m 1 "http://127.0.0.1:18083/" && break; sleep 0.2; done
+REDIRECT_HDR=$(curl -s -D - -o /dev/null -m 2 "http://127.0.0.1:18083/" | tr -d '\r')
+check "redirect status 301" "HTTP/1.1 301 Moved Permanently" "$(printf '%s\n' "$REDIRECT_HDR" | sed -n 1p)"
+case "$REDIRECT_HDR" in
+    *"Location: https://example.test/"*) ok "redirect Location header" ;;
+    *) bad "redirect Location header (got: $(printf '%s' "$REDIRECT_HDR" | grep -i '^location'))" ;;
+esac
+kill $REDIR_PID 2>/dev/null || true
+
 # --- ML-KEM known-answer tests (NIST ACVP vector subset) --------------------
 echo
 echo "--- ML-KEM KAT ---"
