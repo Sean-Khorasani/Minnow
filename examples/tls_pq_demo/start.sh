@@ -53,20 +53,32 @@ while [ "$i" -lt 40 ]; do
         echo "tls_pq_demo ($MODE) up:"
         echo "  HTTP  127.0.0.1:8094 -> 301 Location: https://127.0.0.1:8444"
         echo "  HTTPS 127.0.0.1:8444 (SNI virtual hosts):"
-        echo "    ecdsa.local   ECDSA P-256 (default, TLS 1.2+)"
-        echo "    ec384.local   ECDSA P-384 (TLS 1.3)"
-        echo "    rsa.local     RSA-2048    (TLS 1.2+)"
-        echo "    rsa3072.local RSA-3072    (TLS 1.3)"
         if [ "$MODE" = pq ]; then
-            echo "    mldsa44.local ECDSA P-256 + ML-DSA-44 dual cert"
+            echo "    mldsa44.local ECDSA P-256 + ML-DSA-44 dual cert (default, also SNI localhost)"
             echo "    mldsa65.local ECDSA P-384 + ML-DSA-65 dual cert"
             echo "    mldsa87.local RSA-3072    + ML-DSA-87 dual cert"
+            echo "    ecdsa.local   ECDSA P-256 (classical-only, TLS 1.2+)"
+            echo "    ec384.local   ECDSA P-384 (TLS 1.3), rsa.local RSA-2048, rsa3072.local RSA-3072 (JSON log)"
+        else
+            echo "    ecdsa.local   ECDSA P-256 (default, also SNI localhost, TLS 1.2+)"
+            echo "    ec384.local   ECDSA P-384 (TLS 1.3)"
+            echo "    rsa.local     RSA-2048    (TLS 1.2+)"
+            echo "    rsa3072.local RSA-3072    (TLS 1.3)"
         fi
         echo
         echo "  redirect: curl -s -D - -o /dev/null http://127.0.0.1:8094/"
         echo "  https:    curl -s --cacert $HERE/certs/ecdsa.crt \\"
         echo "              --resolve ecdsa.local:8444:127.0.0.1 https://ecdsa.local:8444/"
-        echo "  probe:    sh $HERE/probe.sh${MODE:+ $MODE}"
+        if [ "$MODE" = pq ]; then
+            echo "  browser:  open https://localhost:8444/ or https://127.0.0.1:8444/ (default mldsa44.local)"
+            echo "            ML-DSA cert requires a client advertising ML-DSA (signature_algorithms)."
+            echo "            Firefox 162 release: about:config -> security.tls.enable_mldsa = true, restart."
+            echo "            Clients without ML-DSA get the ECDSA fallback by design (ML-KEM key exchange still applies)."
+            echo "  verify:   LD_LIBRARY_PATH=$HOME/.local/openssl-4.1.1/lib \\"
+            echo "              $HOME/.local/openssl-4.1.1/bin/openssl s_client -connect 127.0.0.1:8444 -sigalgs mldsa44 </dev/null"
+            echo "              | openssl x509 -noout -subject -text | grep 'Public Key Algorithm'"
+        fi
+        echo "  probe:    sh $HERE/probe.sh $MODE"
         echo "  logs:     tail -f $LOG"
         echo "  runtime logging (workers=2, shared):"
         echo "    export MFWS_ADMIN=$SOCK"
