@@ -1,4 +1,5 @@
 #include "common.h"
+#include "logging.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -45,6 +46,8 @@ static void site_defaults(Site *site) {
     site->http2_prior_knowledge_line = 0;
     site->http2_max_streams_line = 0;
     site->http2_max_header_list_line = 0;
+    site->log_level = MF_LOG_INFO;      /* default verbosity */
+    site->log_format = MF_LOG_FORMAT_COMMON;
 }
 
 void config_defaults(Config *cfg) {
@@ -585,6 +588,26 @@ static int apply_directive(Parser *ps, char **words, int n) {
         if (copy_string(site->redirect_url, sizeof(site->redirect_url), words[1]))
             return parser_fail_at(ps, ps->line_no, "redirect URL is too long");
         site->redirect_line = ps->line_no;
+    } else if (!strcmp(words[0], "log_level")) {
+        if (!site) site = &cfg->sites[0];
+        if (n != 2)
+            return parser_fail_at(ps, ps->line_no,
+                                  "log_level expects silent|error|warn|info|debug");
+        MfLogLevel lvl;
+        if (mf_log_level_parse(words[1], &lvl))
+            return parser_fail_at(ps, ps->line_no,
+                                  "unknown log level: %s", words[1]);
+        site->log_level = (unsigned)lvl;
+    } else if (!strcmp(words[0], "log_format")) {
+        if (!site) site = &cfg->sites[0];
+        if (n != 2)
+            return parser_fail_at(ps, ps->line_no,
+                                  "log_format expects common|json");
+        MfLogFormat fmt;
+        if (mf_log_format_parse(words[1], &fmt))
+            return parser_fail_at(ps, ps->line_no,
+                                  "unknown log format: %s", words[1]);
+        site->log_format = (unsigned)fmt;
     } else if (!strcmp(words[0], "tls_ech_config") || !strcmp(words[0], "tls_ech_key")) {
         return parser_fail_at(ps, ps->line_no,
                               "%s (ECH) is not supported by this build",
