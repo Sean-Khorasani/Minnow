@@ -105,6 +105,7 @@ struct Conn {
     int be_ep_done;        /* be_fd registered with epoll? */
     uint64_t file_off;     /* file offset for streamed entries */
     uint64_t file_rem;     /* file body octets still to stream */
+    int sent_100_continue; /* interim 100 Continue already sent for request */
     uint64_t deadline;      /* ms, 0 = none */
     Conn *dl_next;
     int state; /* 0 = request, 1 = backend, 2 = sending */
@@ -848,13 +849,13 @@ static int serve_static(Conn *c) {
     memcpy(fs, site->root, root_len);
     strcpy(fs + root_len, c->path);
 
-    r = cache_lookup(c->cache, fs, now_ms(), &entry);
+    r = cache_lookup_ex(c->cache, fs, now_ms(), c->req.cache_no_cache, &entry);
     if (r == 403 && site->index[0]) {
         size_t len = strlen(fs);
         if (len + 1 + strlen(site->index) < sizeof(fs)) {
             fs[len] = '/';
             memcpy(fs + len + 1, site->index, strlen(site->index) + 1);
-            r = cache_lookup(c->cache, fs, now_ms(), &entry);
+            r = cache_lookup_ex(c->cache, fs, now_ms(), c->req.cache_no_cache, &entry);
         }
     }
     if (r) {
@@ -1223,7 +1224,8 @@ static void dispatch_request(Conn *c) {
     if (route->type == ROUTE_WS) {
         int status = 0;
         if (c->is_h2) { send_error(c, 400); conn_update(c); return; }
-        size_t consumed = c->req.header_len + c->req.body_len;
+        size_t consumed = c->req.wire_len ? c->req.wire_len
+                                            : (c->req.header_len + c->req.body_len);
         c->ws = ws_create(route, &c->req, c->in.data, c->client,
                           &c->client_io, &status);
         if (!c->ws) {
@@ -1411,6 +1413,33 @@ static void tls_select_site(Conn *c) {
 
 /* ---------- read pump ---------- */
 
+/* Send interim 100 Continue without changing request state; unsent tail (if
+ * socket backpressured) stays in c->early and is prepended to the final reply. */
+static void send_interim_100(Conn *c) {
+    static const char msg[] = "HTTP/1.1 100 Continue\r\n\r\n";
+    size_t off = 0, mlen = sizeof(msg) - 1;
+    c->sent_100_continue = 1;
+    if (buffer_append(&c->early, msg, mlen)) return;
+    while (off < c->early.len) {
+        if (c->tls) {
+            int w = mf_tls_write(c->tls, c->early.data + off, c->early.len - off);
+            if (w > 0) { off += (size_t)w; continue; }
+            if (w == 0) break;
+            return; /* leftover handled by response write pump */
+        } else {
+            ssize_t w = write(c->fd, c->early.data + off, c->early.len - off);
+            if (w > 0) { off += (size_t)w; continue; }
+            if (w < 0 && errno == EINTR) continue;
+            if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
+            return;
+        }
+    }
+    if (off) {
+        memmove(c->early.data, c->early.data + off, c->early.len - off);
+        c->early.len -= off;
+    }
+}
+
 static int parse_and_dispatch(Conn *c) {
     if (c->is_h2) {
         h2_feed_from_c_in(c);
@@ -1418,7 +1447,13 @@ static int parse_and_dispatch(Conn *c) {
     }
     int r = http_parse(&c->req, c->in.data, c->in.len, c->site->max_header,
                        c->site->max_body);
-    if (r == 1) return 1; /* need more data */
+    if (r == 1) { /* need more data: emit 100 Continue if headers complete */
+        if (c->req.expect_continue && !c->sent_100_continue &&
+            !c->is_h2 && c->req.header_len > 0) {
+            send_interim_100(c);
+        }
+        return 1;
+    }
     if (r == 421) {
         send_error(c, 421);
         conn_update(c);
@@ -3362,7 +3397,8 @@ static void finish_request(Conn *c) {
     CacheEntry *entry = c->entry;
     if (c->is_h2) return;
     Backend *backend = c->backend;
-    size_t consumed = c->req.header_len + c->req.body_len;
+    size_t consumed = c->req.wire_len ? c->req.wire_len
+                                        : (c->req.header_len + c->req.body_len);
     int keep = c->req.keep_alive && !stopping &&
                !(c->tls && (c->tls_eof || c->sock_eof));
 
@@ -3381,6 +3417,7 @@ static void finish_request(Conn *c) {
                                : (unsigned)MF_LOG_FORMAT_COMMON);
         c->req_id[0] = 0; /* request is complete; a new one gets a new ID */
     }
+    c->sent_100_continue = 0;
 
     /* Stats: count the response bytes the client is about to receive.
      * The write pump has already drained c->out by the time this runs,
