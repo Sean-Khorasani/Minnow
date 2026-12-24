@@ -87,6 +87,9 @@ typedef struct {
     int http2_prior_knowledge_line;
     int http2_max_streams_line;
     unsigned early_hints;  /* 1 = enable 103 early hints, 0 = disabled */
+    char early_hint[8][256]; /* per-site preload Link header field values */
+    unsigned early_hint_count;
+    int early_hint_line;      /* own-scope early_hint line (0 if none) */
     char redirect_url[MF_PATH_LEN];  /* HTTP->HTTPS redirect target (optional) */
     int redirect_line;
     /* Logging: per-site verbosity and format (inherit from global defaults). */
