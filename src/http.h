@@ -10,7 +10,12 @@ typedef struct { const char *p; size_t n; } Slice;
 
 typedef struct {
     Slice method, target, host, if_none_match, content_type;
+    Slice if_match, if_modified_since, if_unmodified_since;
+    Slice if_range, range;
     Slice referer, user_agent;
+    /* Raw HTTP/1 trailer field lines ("name: value\r\n...") forwarded by
+     * proxy routes when non-empty (e.g. trailers received over HTTP/2). */
+    Slice trailers;
     const char *body;
     size_t body_len;
     size_t header_len;
