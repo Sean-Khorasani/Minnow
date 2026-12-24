@@ -398,23 +398,56 @@ Backend *backend_create_proxy(const Route *route,
     p->status = 502;
     p->client_keep_alive = request->keep_alive;
 
-    /* Request line + filtered headers + body. */
+    /* Request line + filtered headers + body (with chunked framing when
+     * trailers must be forwarded to the upstream HTTP/1.1 backend). */
+    int fwd_trailers = (request->trailers.n > 0 && request->trailers.p != NULL);
     buffer_printf(&p->send, "%.*s %.*s HTTP/1.1\r\n",
                   (int)request->method.n, request->method.p,
                   (int)request->target.n, request->target.p);
     http_header_iter_init(request, raw_headers, &iter);
     while (http_header_next(&iter, &name, &value)) {
         if (http_header_hop(name)) continue;
+        if (fwd_trailers && (slice_ieq(name, "content-length") ||
+                             slice_ieq(name, "trailer"))) continue;
         buffer_append(&p->send, name.p, name.n);
         buffer_append(&p->send, ": ", 2);
         buffer_append(&p->send, value.p, value.n);
         buffer_append(&p->send, "\r\n", 2);
     }
+    if (fwd_trailers) {
+        /* Emit "Trailer:" names derived from trailer block lines. */
+        const char *tp = request->trailers.p, *tend = tp + request->trailers.n;
+        Buffer names = {0};
+        buffer_puts(&p->send, "transfer-encoding: chunked\r\nTrailer: ");
+        while (tp < tend) {
+            const char *nl = memchr(tp, '\n', (size_t)(tend - tp));
+            const char *colon = memchr(tp, ':', nl ? (size_t)(nl - tp) : (size_t)(tend - tp));
+            size_t len = nl ? (size_t)(nl - tp) : (size_t)(tend - tp);
+            if (colon && colon > tp) {
+                if (names.len) buffer_puts(&names, ", ");
+                buffer_append(&names, tp, (size_t)(colon - tp));
+            }
+            tp += len + (nl ? 1 : 0);
+        }
+        if (names.len) buffer_append(&p->send, names.data, names.len);
+        buffer_free(&names);
+        buffer_puts(&p->send, "\r\n");
+    }
     if (client_addr && client_addr[0])
         buffer_printf(&p->send, "X-Forwarded-For: %s\r\n", client_addr);
     buffer_puts(&p->send, "Connection: close\r\n\r\n");
-    if (request->body_len)
+    if (fwd_trailers) {
+        if (request->body_len) {
+            buffer_printf(&p->send, "%zx\r\n", request->body_len);
+            buffer_append(&p->send, request->body, request->body_len);
+            buffer_puts(&p->send, "\r\n");
+        }
+        buffer_puts(&p->send, "0\r\n");
+        buffer_append(&p->send, request->trailers.p, request->trailers.n);
+        buffer_puts(&p->send, "\r\n");
+    } else if (request->body_len) {
         buffer_append(&p->send, request->body, request->body_len);
+    }
 
     p->fd = connect_backend(&route->address);
     if (p->fd < 0) {
