@@ -294,21 +294,39 @@ static void send_early_hint(Conn *c, const char *link, const char *resource) {
     conn_update(c);
 }
 
-static void send_redirect(Conn *c, const char *url) {
+static int check_upgrade_h2(Conn *c) {
+    HttpHeaderIter iter;
+    http_header_iter_init(&c->req, c->in.data, &iter);
+    Slice name = {0}, value = {0};
+    int saw_conn_upgrade = 0, saw_upgrade_h2 = 0;
+    while (http_header_next(&iter, &name, &value)) {
+        if (slice_ieq(name, "connection") && slice_ieq(value, "upgrade"))
+            saw_conn_upgrade = 1;
+        if (slice_ieq(name, "upgrade") && slice_ieq(value, "h2"))
+            saw_upgrade_h2 = 1;
+    }
+    return saw_conn_upgrade && saw_upgrade_h2;
+}
+
+static void send_upgrade_h2(Conn *c) {
     Buffer *out = &c->out;
     buffer_free(out);
-    buffer_printf(out, "HTTP/1.1 301 Moved Permanently\r\n"
-                       "Location: %s\r\n"
-                       "Content-Length: 0\r\n"
-                       "Connection: %s\r\n\r\n",
-                  url, c->req.keep_alive ? "keep-alive" : "close");
+    buffer_printf(out, "HTTP/1.1 101 Switching Protocols\r\n"
+                       "Upgrade: h2\r\n"
+                       "Connection: Upgrade\r\n"
+                       "\r\n");
     c->state = 2;
     c->closing = 0; /* queued for write; closed once flushed */
-    c->ctl_status = 301;
+    c->ctl_status = 101;
     c->ctl_bytes = 0;
+    c->is_h2 = 1;
+    c->h2 = http2_conn_create(c->site->http2_max_streams,
+                               c->site->http2_max_header_list);
     dl_clear(c);
     conn_update(c);
 }
+
+
 
 static void send_error(Conn *c, int status) {
     const char *text = status_text(status);
@@ -348,6 +366,24 @@ static void send_error(Conn *c, int status) {
     dl_clear(c);
     conn_update(c);
 }
+
+static void send_redirect(Conn *c, const char *url) {
+    Buffer *out = &c->out;
+    buffer_free(out);
+    buffer_printf(out, "HTTP/1.1 301 Moved Permanently\r\n"
+                       "Location: %s\r\n"
+                       "Content-Length: 0\r\n"
+                       "Connection: %s\r\n\r\n",
+                  url, c->req.keep_alive ? "keep-alive" : "close");
+    c->state = 2;
+    c->closing = 0; /* queued for write; closed once flushed */
+    c->ctl_status = 301;
+    c->ctl_bytes = 0;
+    dl_clear(c);
+    conn_update(c);
+}
+
+
 
 /* ---------- epoll registration ---------- */
 
@@ -557,6 +593,16 @@ static void dispatch_request(Conn *c) {
         conn_update(c);
         return;
     }
+
+    /* h2c Upgrade (RFC 9113 §3.3): detect an HTTP/1.1 request whose
+     * Connection: upgrade and Upgrade: h2 headers are present. Respond
+     * 101 Switching Protocols with Upgrade: h2 and switch the connection
+     * into h2 mode so subsequent frames are parsed as H2 frames. */
+    if (check_upgrade_h2(c)) {
+        send_upgrade_h2(c);
+        return;
+    }
+
     /* Name-based vhost routing: resolve the server block from
      * the Host header. HTTP/1.0 requests may omit Host, which is fine:
      * pick_site falls back to the default_server / first site. */
