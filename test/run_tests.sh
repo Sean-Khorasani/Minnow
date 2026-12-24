@@ -60,7 +60,7 @@ setsid nohup "$WS" "$TMPCONF" >$TMP/ws.log 2>&1 </dev/null &
 WS_PID=$!
 
 cleanup() {
-    kill $WS_PID $NODE_PID $FCGI_PID $WS_BE_PID $SSE_BE_PID ${VHOST_PID:-} ${TLS_PIDS:-} ${REDIR_PID:-} ${RELOAD_PID:-} 2>/dev/null || true
+    kill $WS_PID $NODE_PID $FCGI_PID $WS_BE_PID $SSE_BE_PID ${VHOST_PID:-} ${TLS_PIDS:-} ${REDIR_PID:-} ${RELOAD_PID:-} ${LOG_PID:-} ${LOGSITE_PID:-} 2>/dev/null || true
     wait 2>/dev/null || true
     rm -rf static/alpha static/wild static/gamma "${TLSROOT:-$DIR/static/tls}/alpha/big.bin" static/big.bin static/reval.txt
 }
@@ -1188,6 +1188,181 @@ if grep -q "^log-test-42 - - \[" "$TMP/ws.log"; then ok "request log uses client
 # Request/response log lines (Common Log Format) exist.
 if grep -qE '^[0-9a-f-]+ - - \[[^]]+\] "[A-Z]+ [^ "]+ HTTP/[0-9.]+" [0-9]+ [0-9]+' "$TMP/ws.log"; then ok "request log line (Common Log Format)"; else bad "request log line (Common Log Format)"; fi
 
+# Proxied backend responses log the backend's real HTTP status and body bytes.
+curl -s -m 2 -H "X-Request-Id: proxylog-0000001" "$BASE/node/hello" > $TMP/proxylog.body
+PROXY_LOG_LEN=$(wc -c < $TMP/proxylog.body | tr -d ' ')
+sleep 0.2
+if grep -q "^proxylog-0000001 .* 200 $PROXY_LOG_LEN " "$TMP/ws.log"; then
+    ok "proxy request log status/body bytes (200)"
+else
+    bad "proxy request log status/body bytes (200)"
+fi
+curl -s -m 2 -o $TMP/proxylog404.body -H "X-Request-Id: proxylog-0000002" "$BASE/node/status/404"
+PROXY_LOG404_LEN=$(wc -c < $TMP/proxylog404.body | tr -d ' ')
+sleep 0.2
+if grep -q "^proxylog-0000002 .* 404 $PROXY_LOG404_LEN " "$TMP/ws.log"; then
+    ok "proxy request log status/body bytes (404)"
+else
+    bad "proxy request log status/body bytes (404)"
+fi
+
+# Runtime logging: config format/level, runtime log_level/log_format shared
+# across all workers (admin socket + CLI form), and suppression/restore.
+LOG_ROOT=$TMP/logsite
+mkdir -p "$LOG_ROOT"
+printf 'logsite\n' > "$LOG_ROOT/index.html"
+LOG_CONF=$TMP/log.conf
+LOG_SOCK=/tmp/mfws-admin-log-test.sock
+rm -f "$LOG_SOCK"
+cat > "$LOG_CONF" << EOF
+workers 2
+admin_listen $LOG_SOCK
+listen 127.0.0.1:18089
+root $LOG_ROOT
+index index.html
+log_level info
+log_format json
+EOF
+setsid nohup "$WS" "$LOG_CONF" >$TMP/log_ws.log 2>&1 </dev/null &
+LOG_PID=$!
+for i in 1 2 3 4 5 6 7 8 9 10; do curl -s -o /dev/null -m 1 http://127.0.0.1:18089/ && break; sleep 0.2; done
+curl -s -o /dev/null -H "X-Request-Id: cfgjson-00000001" http://127.0.0.1:18089/
+sleep 0.2
+if grep -q '"req_id":"cfgjson-00000001"' "$TMP/log_ws.log"; then
+    ok "config log_format json emits JSON request log"
+else
+    bad "config log_format json emits JSON request log"
+fi
+LOG_REPLY=$(admin_send "$LOG_SOCK" "log_format common")
+case "$LOG_REPLY" in
+    *"OK log_format=common"*) ok "runtime log_format command reply" ;;
+    *) bad "runtime log_format command reply (got: $LOG_REPLY)" ;;
+esac
+for i in 1 2 3 4; do
+    curl -s -o /dev/null -H "X-Request-Id: rtcomm-0000000$i" http://127.0.0.1:18089/
+done
+sleep 0.2
+check "runtime log_format common applies to all workers" 4 \
+    "$(grep -c '^rtcomm-0000000[1-4] - - \[' "$TMP/log_ws.log" || true)"
+LOG_CLI=$(MFWS_ADMIN="$LOG_SOCK" "$WS" log_level silent || true)
+case "$LOG_CLI" in
+    *"OK log_level=silent"*) ok "CLI log_level silent command reply" ;;
+    *) bad "CLI log_level silent command reply (got: $LOG_CLI)" ;;
+esac
+for i in 1 2 3 4; do
+    curl -s -o /dev/null -H "X-Request-Id: silenced-00000$i" http://127.0.0.1:18089/
+done
+sleep 0.2
+check "runtime log_level silent suppresses logs on all workers" 0 \
+    "$(grep -c 'silenced-00000[1-4]' "$TMP/log_ws.log" || true)"
+LOG_CLI2=$(MFWS_ADMIN="$LOG_SOCK" "$WS" log_level debug || true)
+case "$LOG_CLI2" in
+    *"OK log_level=debug"*) ok "CLI log_level debug command reply" ;;
+    *) bad "CLI log_level debug command reply (got: $LOG_CLI2)" ;;
+esac
+for i in 1 2 3 4; do
+    curl -s -o /dev/null -H "X-Request-Id: backdbg-0000000$i" http://127.0.0.1:18089/
+done
+sleep 0.2
+check "runtime log_level debug restores logs on all workers" 4 \
+    "$(grep -c '^backdbg-0000000[1-4] - - \[' "$TMP/log_ws.log" || true)"
+LOG_CLI3=$(MFWS_ADMIN="$LOG_SOCK" "$WS" log_format json || true)
+case "$LOG_CLI3" in
+    *"OK log_format=json"*) ok "CLI log_format json command reply" ;;
+    *) bad "CLI log_format json command reply (got: $LOG_CLI3)" ;;
+esac
+curl -s -o /dev/null -H "X-Request-Id: rtjson-00000001" http://127.0.0.1:18089/
+sleep 0.2
+if grep -q '"req_id":"rtjson-00000001"' "$TMP/log_ws.log"; then
+    ok "runtime log_format json switches request log format"
+else
+    bad "runtime log_format json switches request log format"
+fi
+fuser -k 18089/tcp >/dev/null 2>&1 || true
+rm -f "$LOG_SOCK"
+
+# Per-site logging: each server block's log_level/log_format applies to its
+# requests; runtime overrides take precedence across all sites and workers.
+LOGSITE_CONF=$TMP/logsite.conf
+LOGSITE_SOCK=/tmp/mfws-admin-logsite-test.sock
+rm -f "$LOGSITE_SOCK"
+cat > "$LOGSITE_CONF" << EOF
+workers 2
+admin_listen $LOGSITE_SOCK
+server {
+    listen 127.0.0.1:18093
+    server_name a.local
+    root $LOG_ROOT
+    index index.html
+    log_level info
+    log_format common
+}
+server {
+    listen 127.0.0.1:18093
+    server_name b.local
+    root $LOG_ROOT
+    index index.html
+    log_level silent
+    log_format json
+}
+server {
+    listen 127.0.0.1:18093
+    server_name c.local
+    root $LOG_ROOT
+    index index.html
+    log_level info
+    log_format json
+}
+EOF
+setsid nohup "$WS" "$LOGSITE_CONF" >$TMP/logsite_ws.log 2>&1 </dev/null &
+LOGSITE_PID=$!
+for i in 1 2 3 4 5 6 7 8 9 10; do
+    curl -s -m 1 -o /dev/null -H "Host: a.local" http://127.0.0.1:18093/ && break
+    sleep 0.2
+done
+curl -s -m 2 -o /dev/null -H "Host: a.local" -H "X-Request-Id: percommon-00001" http://127.0.0.1:18093/
+curl -s -m 2 -o /dev/null -H "Host: b.local" -H "X-Request-Id: persilent-00001" http://127.0.0.1:18093/
+curl -s -m 2 -o /dev/null -H "Host: c.local" -H "X-Request-Id: perjson-0000001" http://127.0.0.1:18093/
+sleep 0.2
+if grep -q '^percommon-00001 - - \[' "$TMP/logsite_ws.log"; then
+    ok "per-site log_format common emits CLF request log"
+else
+    bad "per-site log_format common emits CLF request log"
+fi
+check "per-site log_level silent suppresses that site's request log" 0 \
+    "$(grep -c 'persilent-00001' "$TMP/logsite_ws.log" || true)"
+if grep -q '"req_id":"perjson-0000001"' "$TMP/logsite_ws.log"; then
+    ok "per-site log_format json emits JSON request log"
+else
+    bad "per-site log_format json emits JSON request log"
+fi
+LOGSITE_REPLY=$(MFWS_ADMIN="$LOGSITE_SOCK" "$WS" log_level debug || true)
+case "$LOGSITE_REPLY" in
+    *"OK log_level=debug"*) ok "runtime log_level override reply (per-site test)" ;;
+    *) bad "runtime log_level override reply (got: $LOGSITE_REPLY)" ;;
+esac
+curl -s -m 2 -o /dev/null -H "Host: b.local" -H "X-Request-Id: perbdebug-00001" http://127.0.0.1:18093/
+sleep 0.2
+if grep -q '"req_id":"perbdebug-00001"' "$TMP/logsite_ws.log"; then
+    ok "runtime log_level override enables per-site JSON logging"
+else
+    bad "runtime log_level override enables per-site JSON logging"
+fi
+LOGSITE_REPLY2=$(admin_send "$LOGSITE_SOCK" "log_format common")
+case "$LOGSITE_REPLY2" in
+    *"OK log_format=common"*) ok "runtime log_format override reply (per-site test)" ;;
+    *) bad "runtime log_format override reply (got: $LOGSITE_REPLY2)" ;;
+esac
+curl -s -m 2 -o /dev/null -H "Host: c.local" -H "X-Request-Id: perovrd-0000001" http://127.0.0.1:18093/
+sleep 0.2
+if grep -q '^perovrd-0000001 - - \[' "$TMP/logsite_ws.log"; then
+    ok "runtime log_format override takes precedence over per-site JSON"
+else
+    bad "runtime log_format override takes precedence over per-site JSON"
+fi
+fuser -k 18093/tcp >/dev/null 2>&1 || true
+rm -f "$LOGSITE_SOCK"
+
 # --- HTTP->HTTPS redirect (config directive 'redirect') ------------------
 echo
 echo "--- HTTP->HTTPS redirect ---"
@@ -1236,7 +1411,15 @@ esac
 # config; the reload must propagate to every worker process, so the
 # next request shows the new root.
 RELOAD_OUT2=$(curl -s -m 2 http://127.0.0.1:18087/)
-RELOAD_OUT3=$(curl -s -m 2 http://127.0.0.1:18087/)
+# Each worker notices the generation bump on its own epoll loop; keep
+# polling briefly so both SO_REUSEPORT workers have picked up the new root.
+RELOAD_OUT3=$RELOAD_OUT2
+i=0
+while [ "$i" -lt 20 ] && [ "$RELOAD_OUT3" != "B" ]; do
+    RELOAD_OUT3=$(curl -s -m 2 http://127.0.0.1:18087/ || true)
+    i=$((i + 1))
+    [ "$RELOAD_OUT3" = "B" ] || sleep 0.05
+done
 check "reload new root B (after propagation)" "B" "$RELOAD_OUT3"
 sed "s|18087|18088|" "$RELOAD_CONF" > "$TMP/reload3.conf"
 RELOAD_REPLY2=$(admin_send "$RELOAD_ADMIN_SOCK" "reload $TMP/reload3.conf")
