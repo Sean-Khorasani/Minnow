@@ -10,6 +10,7 @@
 #include "backend.h"
 #include "cache.h"
 #include "common.h"
+#include "deflate.h"
 #include "http.h"
 #include "http2.h"
 #include "logging.h"
@@ -330,6 +331,7 @@ static const char *status_text(int status) {
     case 403: return "Forbidden";
     case 404: return "Not Found";
     case 405: return "Method Not Allowed";
+    case 406: return "Not Acceptable";
     case 408: return "Request Timeout";
     case 411: return "Length Required";
     case 412: return "Precondition Failed";
@@ -596,16 +598,37 @@ static void conn_update(Conn *c) {
 
 static uint16_t actual_port; /* set from getsockname in main */
 
-static void serve_304(Conn *c, const CacheEntry *entry) {
+static int site_vary_accept_encoding(const Site *site) {
+    return site && (site->gzip || site->precompressed);
+}
+
+static void make_variant_etag(char out[64], const char *base, const char *suffix) {
+    size_t bl = strlen(base), sl = strlen(suffix);
+    if (bl >= 2 && base[bl - 1] == '"' && bl + sl + 1 < 64) {
+        memcpy(out, base, bl - 1);
+        memcpy(out + bl - 1, suffix, sl);
+        out[bl - 1 + sl] = '"';
+        out[bl + sl] = 0;
+    } else {
+        snprintf(out, 64, "%s%s", base, suffix);
+    }
+}
+
+static void serve_304_variant(Conn *c, const char *etag, uint64_t mtime,
+                              const char *content_encoding) {
     Buffer *out = &c->out;
     char date[30];
-    http_format_date(entry->stat.mtime_sec, date);
+    http_format_date(mtime, date);
     buffer_free(out);
     const char *reqid = c->req_id[0] ? c->req_id : "-";
     buffer_printf(out, "HTTP/1.1 304 Not Modified\r\n"
                        "ETag: %s\r\n"
                        "Last-Modified: %s\r\n",
-                  entry->etag, date);
+                  etag, date);
+    if (content_encoding)
+        buffer_printf(out, "Content-Encoding: %s\r\n", content_encoding);
+    if (site_vary_accept_encoding(c->site))
+        buffer_puts(out, "Vary: Accept-Encoding\r\n");
     if (c->cache && c->cache->cache_max_age)
         buffer_printf(out, "Cache-Control: public, max-age=%u\r\n",
                       c->cache->cache_max_age);
@@ -613,7 +636,9 @@ static void serve_304(Conn *c, const CacheEntry *entry) {
                        "Connection: %s\r\n\r\n",
                   reqid, c->req.keep_alive ? "keep-alive" : "close");
     c->state = 2;
+    c->entry = NULL;
     c->file_rem = 0;
+    c->file_off = 0;
     c->ctl_status = 304;
     c->ctl_bytes = 0; /* no body */
     conn_update(c);
@@ -809,6 +834,8 @@ static void queue_static_status(Conn *c, CacheEntry *entry, int status,
     }
     buffer_printf(out, "Accept-Ranges: bytes\r\nETag: %s\r\nLast-Modified: %s\r\n",
                   entry->etag, lm);
+    if (site_vary_accept_encoding(c->site))
+        buffer_puts(out, "Vary: Accept-Encoding\r\n");
     if (c->cache && c->cache->cache_max_age)
         buffer_printf(out, "Cache-Control: public, max-age=%u\r\n",
                       c->cache->cache_max_age);
@@ -824,12 +851,48 @@ static void queue_static_status(Conn *c, CacheEntry *entry, int status,
 }
 
 /* Returns 1 if the request was fully answered (queued or closed). */
+
+/* Candidate codings for Accept-Encoding selection (RFC 9110 §12.5.3). */
+enum { CAND_ZSTD = 0, CAND_BR = 1, CAND_GZIP = 2 };
+
+static CacheEntry *lookup_sidecar(Conn *c, const char *fs, const char *ext) {
+    char sfs[MF_PATH_LEN * 2 + MF_NAME_LEN + 16];
+    CacheEntry *se = NULL;
+    int n = snprintf(sfs, sizeof(sfs), "%s%s", fs, ext);
+    int rc;
+    if (n <= 0 || (size_t)n >= sizeof(sfs)) return NULL;
+    rc = cache_lookup_ex(c->cache, sfs, now_ms(), c->req.cache_no_cache, &se);
+    if (rc != 0 || !se) return NULL;
+    if (se->stat.size == 0) {
+        cache_release(c->cache, se);
+        return NULL;
+    }
+    return se;
+}
+
+static int try_gzip_sidecar(Conn *c, const char *fs, CacheEntry **out_se,
+                            const unsigned char **out_d, size_t *out_n) {
+    CacheEntry *se = lookup_sidecar(c, fs, ".gz");
+    if (!se) return 0;
+    *out_se = se;
+    *out_d = se->data;
+    *out_n = (size_t)se->stat.size;
+    return 1;
+}
+
 static int serve_static(Conn *c) {
-    CacheEntry *entry = NULL;
+    CacheEntry *entry = NULL;        /* identity representation entry */
+    CacheEntry *sidecar = NULL;      /* selected sidecar CacheEntry (owned ref) */
+    const unsigned char *rep_data = NULL;
+    size_t rep_size = 0;
+    const char *content_encoding = NULL;
+    const char *etag_suffix = NULL;
+    char vetag[64];
+    uint64_t mtime_out;
     char fs[MF_PATH_LEN * 2 + MF_NAME_LEN + 2];
     const Site *site = c->site;
     size_t root_len;
-    int r;
+    int r, vary_on, is_head;
 
     /* Preconditions only run after method and existence checks (RFC 9110
      * §13.2.1: non-2xx/412 outcomes take precedence). */
@@ -839,6 +902,8 @@ static int serve_static(Conn *c) {
         conn_update(c);
         return 1;
     }
+    is_head = slice_ieq(c->req.method, "HEAD");
+    vary_on = site_vary_accept_encoding(site);
 
     root_len = strlen(site->root);
     if (root_len + strlen(c->path) + 1 > sizeof(fs)) {
@@ -864,10 +929,111 @@ static int serve_static(Conn *c) {
         return 1;
     }
 
-    /* RFC 9110 §13.2.2 precedence:
+    /* Content negotiation (RFC 9110 §12.5.3) selects the representation BEFORE
+     * preconditions and range evaluation. Byte ranges with a Range header are
+     * served over the identity representation so byte offsets are unambiguous. */
+    if (c->req.has_accept_encoding &&
+        (!c->req.range.p || c->req.range.n == 0)) {
+        AcceptEncoding ae;
+        int order[3], i, j, chosen = -1;
+        int qs[3];
+        http_accept_encoding_parse(c->req.accept_encoding, 1, &ae);
+        qs[CAND_ZSTD] = ae.zstd_q;
+        qs[CAND_BR] = ae.br_q;
+        qs[CAND_GZIP] = ae.gzip_q;
+        order[0] = CAND_ZSTD; order[1] = CAND_BR; order[2] = CAND_GZIP;
+        /* Sort codings by q desc (ties keep server order zstd > br > gzip). */
+        for (i = 0; i < 3; i++) {
+            for (j = i + 1; j < 3; j++) {
+                int a = order[i], b = order[j];
+                if (qs[b] > qs[a] || (qs[b] == qs[a] && b < a)) {
+                    order[i] = b; order[j] = a;
+                }
+            }
+        }
+        for (i = 0; i < 3 && chosen < 0; i++) {
+            int cand = order[i];
+            if (qs[cand] <= 0) continue;
+            if (cand == CAND_ZSTD && site->precompressed) {
+                CacheEntry *se = lookup_sidecar(c, fs, ".zst");
+                if (se) {
+                    sidecar = se;
+                    content_encoding = "zstd";
+                    etag_suffix = "-zstd";
+                    rep_data = se->data;
+                    rep_size = (size_t)se->stat.size;
+                    chosen = cand;
+                }
+            } else if (cand == CAND_BR && site->precompressed) {
+                CacheEntry *se = lookup_sidecar(c, fs, ".br");
+                if (se) {
+                    sidecar = se;
+                    content_encoding = "br";
+                    etag_suffix = "-br";
+                    rep_data = se->data;
+                    rep_size = (size_t)se->stat.size;
+                    chosen = cand;
+                }
+            } else if (cand == CAND_GZIP) {
+                int want_gz = 0, want_dyn = 0, ok = 0;
+                if (site->precompressed && site->prefer_precompressed) want_gz = 1;
+                if (site->gzip) want_dyn = 1;
+                if (!want_gz && site->precompressed) want_gz = 1;
+                for (j = 0; j < 2 && !ok; j++) {
+                    int phase = (want_gz && want_dyn)
+                                    ? ((site->prefer_precompressed ? 0 : 1) == j ? 0 : 1)
+                                    : (want_gz ? 0 : 1);
+                    if (phase == 0) {
+                        ok = try_gzip_sidecar(c, fs, &sidecar, &rep_data, &rep_size);
+                        if (ok) {
+                            content_encoding = "gzip";
+                            etag_suffix = "-gzip";
+                            chosen = cand;
+                        }
+                    } else if (site->gzip &&
+                               config_gzip_mime(site, http_mime(fs)) &&
+                               entry->stat.size >= site->gzip_min_size &&
+                               entry->stat.size <= site->gzip_max_size) {
+                        const unsigned char *gzd = NULL;
+                        size_t gzl = 0;
+                        if (cache_gzip_variant(c->cache, entry, site, &gzd, &gzl) == 0 &&
+                            gzd && gzl) {
+                            rep_data = gzd;
+                            rep_size = gzl;
+                            content_encoding = "gzip";
+                            etag_suffix = "-gzip";
+                            chosen = cand;
+                            ok = 1;
+                        }
+                    }
+                }
+            }
+        }
+        if (chosen < 0 && ae.identity_q <= 0) {
+            /* Client forbids identity and accepts none of our available codings. */
+            cache_release(c->cache, entry);
+            send_error(c, 406);
+            conn_update(c);
+            return 1;
+        }
+    }
+
+    /* Compute selected representation validators. */
+    if (content_encoding) {
+        make_variant_etag(vetag, entry->etag, etag_suffix);
+        mtime_out = entry->stat.mtime_sec;
+    } else {
+        snprintf(vetag, sizeof(vetag), "%s", entry->etag);
+        mtime_out = entry->stat.mtime_sec;
+        rep_data = entry->data;
+        rep_size = (size_t)entry->stat.size;
+    }
+
+    /* RFC 9110 §13.2.2 precedence against selected representation:
      * 1. If-Match  2. If-Unmodified-Since  3. If-None-Match  4. If-Modified-Since */
     if (c->req.if_match.p) {
-        if (!etag_list_match(c->req.if_match, entry->etag, 1)) {
+        if (!etag_list_match(c->req.if_match, vetag, 1)) {
+            if (sidecar) cache_release(c->cache, sidecar);
             cache_release(c->cache, entry);
             send_error(c, 412);
             conn_update(c);
@@ -876,7 +1042,8 @@ static int serve_static(Conn *c) {
     } else if (c->req.if_unmodified_since.p) {
         uint64_t epoch = 0;
         if (http_parse_date(c->req.if_unmodified_since, &epoch) == 0 &&
-            entry->stat.mtime_sec > epoch) {
+            mtime_out > epoch) {
+            if (sidecar) cache_release(c->cache, sidecar);
             cache_release(c->cache, entry);
             send_error(c, 412);
             conn_update(c);
@@ -885,23 +1052,25 @@ static int serve_static(Conn *c) {
     }
 
     if (c->req.if_none_match.p) {
-        if (etag_list_match(c->req.if_none_match, entry->etag, 0)) {
-            serve_304(c, entry);
+        if (etag_list_match(c->req.if_none_match, vetag, 0)) {
+            serve_304_variant(c, vetag, mtime_out, content_encoding);
+            if (sidecar) cache_release(c->cache, sidecar);
             cache_release(c->cache, entry);
             return 1;
         }
     } else if (c->req.if_modified_since.p) {
         uint64_t epoch = 0;
         if (http_parse_date(c->req.if_modified_since, &epoch) == 0 &&
-            entry->stat.mtime_sec <= epoch) {
-            serve_304(c, entry);
+            mtime_out <= epoch) {
+            serve_304_variant(c, vetag, mtime_out, content_encoding);
+            if (sidecar) cache_release(c->cache, sidecar);
             cache_release(c->cache, entry);
             return 1;
         }
     }
 
-    /* Byte ranges apply to GET requests only (RFC 9110 §14.1). */
-    if (c->req.range.p && c->req.range.n &&
+    /* Byte ranges apply to GET requests over identity representation only. */
+    if (!content_encoding && c->req.range.p && c->req.range.n &&
         slice_ieq(c->req.method, "GET")) {
         ByteRange ranges[8];
         unsigned rcnt = 0, i;
@@ -932,6 +1101,7 @@ static int serve_static(Conn *c) {
                     entry->etag, date);
                 buffer_free(&c->out);
                 if (hn > 0) buffer_append(&c->out, hdr, (size_t)hn);
+                if (vary_on) buffer_puts(&c->out, "Vary: Accept-Encoding\r\n");
                 if (c->cache && c->cache->cache_max_age)
                     buffer_printf(&c->out, "Cache-Control: public, max-age=%u\r\n",
                                   c->cache->cache_max_age);
@@ -1005,6 +1175,7 @@ static int serve_static(Conn *c) {
                         ctype, mb.len, entry->etag, date);
                     buffer_free(&c->out);
                     if (hn > 0) buffer_append(&c->out, hdr, (size_t)hn);
+                    if (vary_on) buffer_puts(&c->out, "Vary: Accept-Encoding\r\n");
                     buffer_printf(&c->out, "X-Request-Id: %s\r\nConnection: %s\r\n\r\n",
                                   c->req_id[0] ? c->req_id : "-",
                                   c->req.keep_alive ? "keep-alive" : "close");
@@ -1024,37 +1195,78 @@ static int serve_static(Conn *c) {
         }
     }
 
-    /* Full 200 response (uncached range failure or unconditional). */
-    c->entry = entry;
-    c->file_off = 0;
-    c->file_rem = slice_ieq(c->req.method, "HEAD") ? 0 : (uint64_t)entry->stat.size;
-    c->state = 2;
-    /* Cached header block carries no blank line or Connection header. */
+    /* Full 200 response (identity, dynamic gzip or precompressed sidecar). */
     buffer_free(&c->out);
-    buffer_append(&c->out, entry->header, entry->header_len);
-    buffer_puts(&c->out, "Accept-Ranges: bytes\r\n");
-    {
-        const char *reqid = c->req_id[0] ? c->req_id : "-";
-        buffer_printf(&c->out, "X-Request-Id: %s\r\n", reqid);
-    }
-    buffer_puts(&c->out, c->req.keep_alive ? "Connection: keep-alive\r\n\r\n"
-                                           : "Connection: close\r\n\r\n");
-    if (entry->data) {
-        if (!slice_ieq(c->req.method, "HEAD"))
-            buffer_append(&c->out, entry->data, entry->stat.size);
-        else
-            c->file_off = entry->stat.size;
-    } else {
-        if (slice_ieq(c->req.method, "HEAD")) {
-            c->file_off = entry->stat.size;
-            c->file_rem = 0;
+    if (!content_encoding) {
+        c->entry = entry;
+        c->file_off = 0;
+        c->file_rem = is_head ? 0 : (uint64_t)entry->stat.size;
+        c->state = 2;
+        buffer_append(&c->out, entry->header, entry->header_len);
+        buffer_puts(&c->out, "Accept-Ranges: bytes\r\n");
+        if (vary_on) buffer_puts(&c->out, "Vary: Accept-Encoding\r\n");
+        buffer_printf(&c->out, "X-Request-Id: %s\r\n",
+                      c->req_id[0] ? c->req_id : "-");
+        buffer_puts(&c->out, c->req.keep_alive ? "Connection: keep-alive\r\n\r\n"
+                                               : "Connection: close\r\n\r\n");
+        if (entry->data) {
+            if (!is_head)
+                buffer_append(&c->out, entry->data, entry->stat.size);
+            else
+                c->file_off = entry->stat.size;
+        } else {
+            if (is_head) {
+                c->file_off = entry->stat.size;
+                c->file_rem = 0;
+            }
         }
+        c->ctl_status = 200;
+        c->ctl_bytes = is_head ? 0 : (uint64_t)entry->stat.size;
+        conn_update(c);
+        return 1;
     }
-    c->ctl_status = 200;
-    c->ctl_bytes = slice_ieq(c->req.method, "HEAD")
-                       ? 0 : (uint64_t)entry->stat.size;
-    conn_update(c);
-    return 1;
+
+    /* Encoded 200 response. */
+    {
+        char date[30];
+        http_format_date(mtime_out, date);
+        c->state = 2;
+        buffer_printf(&c->out,
+            "HTTP/1.1 200 OK\r\n"
+            "Content-Type: %s\r\n"
+            "Content-Length: %llu\r\n"
+            "Content-Encoding: %s\r\n",
+            http_mime(fs), (unsigned long long)rep_size, content_encoding);
+        if (vary_on) buffer_puts(&c->out, "Vary: Accept-Encoding\r\n");
+        buffer_printf(&c->out, "ETag: %s\r\nLast-Modified: %s\r\n", vetag, date);
+        if (c->cache && c->cache->cache_max_age)
+            buffer_printf(&c->out, "Cache-Control: public, max-age=%u\r\n",
+                          c->cache->cache_max_age);
+        buffer_printf(&c->out, "X-Request-Id: %s\r\nConnection: %s\r\n\r\n",
+                      c->req_id[0] ? c->req_id : "-",
+                      c->req.keep_alive ? "keep-alive" : "close");
+
+        if (is_head || rep_data) {
+            if (!is_head && rep_size)
+                buffer_append(&c->out, rep_data, rep_size);
+            if (sidecar) { cache_release(c->cache, sidecar); sidecar = NULL; }
+            cache_release(c->cache, entry);
+            c->entry = NULL;
+            c->file_off = 0;
+            c->file_rem = 0;
+        } else {
+            /* Large sidecar streaming through rep file fd. */
+            c->entry = sidecar;
+            sidecar = NULL;
+            c->file_off = 0;
+            c->file_rem = (uint64_t)rep_size;
+            cache_release(c->cache, entry);
+        }
+        c->ctl_status = 200;
+        c->ctl_bytes = is_head ? 0 : (uint64_t)rep_size;
+        conn_update(c);
+        return 1;
+    }
 }
 
 /* ---------- dispatch ---------- */
@@ -3502,6 +3714,152 @@ static int response_status_body(const Buffer *response, uint64_t *body_bytes) {
     return status;
 }
 
+/* Compress a fully buffered upstream HTTP response (proxy / FastCGI) into
+ * gzip when negotiated by the client and beneficial. c->out holds the raw
+ * status line, headers ending in CRLFCRLF, then raw body bytes. */
+static void maybe_gzip_upstream_response(Conn *c) {
+    const Site *site = c->site;
+    const char *base, *sep, *lp;
+    size_t n, hdr_total, blen;
+    int status = 0, have_ct = 0, bad = 0, vary_seen = 0;
+    char ctype[160];
+    Buffer gz = {0}, nb = {0};
+
+    if (!site || !site->gzip || !c->out.data) return;
+    if (c->req.range.p && c->req.range.n) return;
+    {
+        AcceptEncoding ae;
+        http_accept_encoding_parse(c->req.accept_encoding,
+                                   c->req.has_accept_encoding, &ae);
+        if (ae.gzip_q <= 0) return;
+    }
+    n = c->out.len;
+    base = c->out.data;
+    if (n < 17 || memcmp(base, "HTTP/1.", 7) || base[8] != ' ' ||
+        base[9] < '0' || base[9] > '9' || base[10] < '0' || base[10] > '9' ||
+        base[11] < '0' || base[11] > '9') return;
+    status = (base[9] - '0') * 100 + (base[10] - '0') * 10 + (base[11] - '0');
+    if (status != 200) return;
+
+    sep = NULL;
+    for (size_t i = 0; i + 3 < n; i++) {
+        if (base[i] == '\r' && base[i + 1] == '\n' &&
+            base[i + 2] == '\r' && base[i + 3] == '\n') {
+            sep = base + i;
+            break;
+        }
+    }
+    if (!sep) return;
+    hdr_total = (size_t)(sep - base) + 4;
+    blen = n - hdr_total;
+    if (blen < site->gzip_min_size || blen > site->gzip_max_size) return;
+
+    lp = memchr(base, '\n', hdr_total);
+    if (!lp) return;
+    lp++;
+    /* sep points at the CRLF ending the last header line (inclusive). */
+    while (lp < sep) {
+        const char *cr = (const char *)memchr(lp, '\r', (size_t)(sep - lp) + 1);
+        const char *colon;
+        Slice name, val;
+        if (!cr || cr == lp || cr[1] != '\n') { bad = 1; break; }
+        colon = (const char *)memchr(lp, ':', (size_t)(cr - lp));
+        if (!colon) { bad = 1; break; }
+        name.p = lp;
+        name.n = (size_t)(colon - lp);
+        val.p = colon + 1;
+        val.n = (size_t)(cr - (colon + 1));
+        while (val.n && (*val.p == ' ' || *val.p == '\t')) { val.p++; val.n--; }
+        while (val.n && (val.p[val.n - 1] == ' ' || val.p[val.n - 1] == '\t')) val.n--;
+        if (slice_ieq(name, "content-encoding") && val.n) bad = 1;
+        else if (slice_ieq(name, "transfer-encoding") && val.n) bad = 1;
+        else if (slice_ieq(name, "cache-control") &&
+                 slice_has_token(val, "no-transform")) bad = 1;
+        else if (slice_ieq(name, "content-type")) {
+            size_t cl = val.n < sizeof(ctype) - 1 ? val.n : sizeof(ctype) - 1;
+            memcpy(ctype, val.p, cl);
+            ctype[cl] = 0;
+            have_ct = 1;
+        }
+        lp = cr + 2;
+    }
+    if (bad || !have_ct || !config_gzip_mime(site, ctype)) return;
+
+    if (mf_gzip_compress(base + hdr_total, blen, &gz, (int)site->gzip_level) != 0 ||
+        !gz.len || gz.len >= blen) {
+        free(gz.data);
+        return;
+    }
+
+    {
+        const char *first_nl = (const char *)memchr(base, '\n', hdr_total);
+        size_t slen = (size_t)(first_nl - base) + 1;
+        buffer_append(&nb, base, slen);
+        lp = base + slen;
+        while (lp < sep) {
+            const char *cr = (const char *)memchr(lp, '\r', (size_t)(sep - lp) + 1);
+            const char *colon;
+            Slice name, val;
+            if (!cr || cr <= lp || cr[1] != '\n') break;
+            colon = (const char *)memchr(lp, ':', (size_t)(cr - lp));
+            if (!colon) { lp = cr + 2; continue; }
+            name.p = lp;
+            name.n = (size_t)(colon - lp);
+            val.p = colon + 1;
+            val.n = (size_t)(cr - (colon + 1));
+            while (val.n && (*val.p == ' ' || *val.p == '\t')) { val.p++; val.n--; }
+            while (val.n && (val.p[val.n - 1] == ' ' || val.p[val.n - 1] == '\t')) val.n--;
+
+            if (slice_ieq(name, "content-length")) {
+                buffer_printf(&nb, "Content-Length: %zu\r\n", gz.len);
+            } else if (slice_ieq(name, "etag") && val.n) {
+                size_t vl = val.n;
+                if (vl >= 2 && val.p[vl - 1] == '"' && vl + 8 < 96) {
+                    char et[96];
+                    memcpy(et, val.p, vl - 1);
+                    memcpy(et + vl - 1, "-gzip", 5);
+                    et[vl + 4] = '"';
+                    et[vl + 5] = 0;
+                    buffer_printf(&nb, "ETag: %s\r\n", et);
+                } else {
+                    buffer_append(&nb, lp, (size_t)(cr - lp));
+                    buffer_puts(&nb, "\r\n");
+                }
+            } else if (slice_ieq(name, "vary")) {
+                vary_seen = 1;
+                if (slice_has_token(val, "accept-encoding") ||
+                    slice_has_token(val, "*")) {
+                    buffer_append(&nb, lp, (size_t)(cr - lp));
+                    buffer_puts(&nb, "\r\n");
+                } else {
+                    buffer_puts(&nb, "Vary: ");
+                    buffer_append(&nb, val.p, val.n);
+                    buffer_puts(&nb, ", Accept-Encoding\r\n");
+                }
+            } else {
+                buffer_append(&nb, lp, (size_t)(cr - lp));
+                buffer_puts(&nb, "\r\n");
+            }
+            lp = cr + 2;
+        }
+    }
+    buffer_puts(&nb, "Content-Encoding: gzip\r\n");
+    if (!vary_seen) buffer_puts(&nb, "Vary: Accept-Encoding\r\n");
+    buffer_puts(&nb, "\r\n");
+    buffer_append(&nb, gz.data, gz.len);
+    if (nb.len) {
+        size_t new_blen = gz.len;
+        buffer_free(&c->out);
+        c->out = nb;
+        c->file_rem = 0;
+        c->file_off = 0;
+        c->ctl_bytes = new_blen;
+    } else {
+        buffer_free(&nb);
+    }
+    free(gz.data);
+}
+
 static void handle_backend_done(Conn *c) {
     if (c->is_h2 && c->backend && backend_streams(c->backend)) {
         /* Streaming SSE over h2 ends via h2_drive_active without closing TCP. */
@@ -3564,6 +3922,7 @@ static void handle_backend_done(Conn *c) {
         }
         c->ctl_status = resp_status;
         c->ctl_bytes = body_bytes;
+        maybe_gzip_upstream_response(c);
     } else {
         int status = backend_status(c->backend);
         send_error(c, status ? status : 502);
