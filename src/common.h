@@ -89,6 +89,9 @@ typedef struct {
     unsigned early_hints;  /* 1 = enable 103 early hints, 0 = disabled */
     char redirect_url[MF_PATH_LEN];  /* HTTP->HTTPS redirect target (optional) */
     int redirect_line;
+    /* Logging: per-site verbosity and format (inherit from global defaults). */
+    unsigned log_level;            /* MF_LOG_SILENT/ERROR/WARN/INFO/DEBUG */
+    unsigned log_format;           /* MF_LOG_FORMAT_COMMON or MF_LOG_FORMAT_JSON */
 
     int http2_max_header_list_line;
     size_t cache_bytes;
