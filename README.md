@@ -31,7 +31,8 @@ The default build vendors mbedTLS with a minimal server-only profile (TLS 1.2
 + 1.3, AEAD suites, classical + patched ML-KEM groups) and links it statically
 (binary ~779 KiB unstripped / ~674 KiB stripped, no shared TLS libraries).
 `TLS_BACKEND=openssl` drops the vendored archive and links OpenSSL dynamically
-(measured with OpenSSL 4.1.1: ~220 KiB unstripped / ~198 KiB stripped plus
+(measured with OpenSSL 4.1.1 after Phase 5: ~258 KiB unstripped / ~234 KiB
+stripped (263,928 B / 239,776 B; single-worker idle RSS ~10.1 MiB) plus
 `libssl`/`libcrypto`; verified against system OpenSSL 3.0.13 and OpenSSL 4.1.1
 via `OPENSSL_PREFIX`). Both builds implement the same `src/tls_api.h` contract
 and pass the same test suite.
@@ -452,6 +453,8 @@ file's directory, and are validated fail-closed with line-numbered errors:
     tls_ocsp_staple ocsp.der    # static DER OCSP response (OpenSSL backend)
     tls_cert_pq certs/pq.crt    # optional ML-DSA dual cert (OpenSSL >= 3.5)
     tls_key_pq certs/pq.key     # required with tls_cert_pq; pair must match
+    tls_cert_compression 1      # RFC 8879 TLS 1.3 zlib cert compression (default 0;
+                                # OpenSSL >= 4.0 built with zlib only)
 
 `tls_listen` requires both `tls_cert` and `tls_key` in the same scope; cert
 and key are loaded before fork and checked to match. `tls_cert_pq` and
@@ -491,6 +494,74 @@ Protocol profile (fixed, explicit preference order, never library defaults):
   with `tls_min_version 1.3` is refused before any HTTP request is served
   (connection closed; a global 1.3 config sends a protocol_version alert at
   handshake). TLS 1.1 and below are always refused.
+
+### TLS certificate compression (RFC 8879)
+
+`tls_cert_compression 1` (default `0`, per-site, requires `tls_listen` in the
+same scope) enables **TLS 1.3 certificate compression with zlib** (RFC 8879
+extension `compress_certificate` = 27, algorithm `zlib` = 1):
+
+- On OpenSSL ≥ 4.0 **built with `zlib` or `zlib-dynamic`**, Minnow precompresses
+  each site's certificate slots at startup using our hand-rolled `mf_zlib_compress`
+  (`src/deflate.c`, level 9) over the exact TLS 1.3 `Certificate` message body
+  (`0x00` certificate-request-context length + `uint24` `certificate_list`
+  length + `[uint24 der_len + DER + uint16 extensions_len(0)]` entries), then
+  attaches each result via `SSL_CTX_set1_compressed_cert` on a per-site carrier
+  `SSL_CTX`. At handshake time SNI switches to that carrier via
+  `SSL_set_SSL_CTX`, carrying precompressed `CERT_PKEY` entries while keeping
+  ALPN `h2`/`http/1.1` selection, cipher lists, groups, minimum TLS version,
+  OCSP callback, tickets and session context unchanged. This also handles
+  provider-based ML-DSA key slots (`pkeys` indices ≥ `SSL_PKEY_NUM`) that
+  OpenSSL 4.1's own `SSL_CTX_compress_certs()` loop skips.
+- **Size-benefit rule**: a slot's compressed form is attached only when it is
+  strictly smaller than the uncompressed `Certificate` body. Otherwise that
+  slot's `comp_cert` stays unset and OpenSSL automatically sends ordinary
+  `Certificate` (handshake type 11) for it. High-entropy bare self-signed ML-DSA
+  certificates (~5.4 KB of random-looking signature bytes) often fail to shrink
+  under zlib and transparently stay uncompressed, while ML-DSA certificates with
+  compressible SAN sets compress (~9.0 KB → ~5.8 KB in tests) and classical
+  ECDSA/RSA certificates compress readily (~412 B → ~354 B uncompressed payload).
+- **Interoperability and opt-out**: Minnow sends `CompressedCertificate`
+  (handshake message type **25**: `algorithm` uint16 = `1`, `uncompressed_length`
+  uint24, `uint24` length + compressed bytes) only when the TLS 1.3 client
+  advertised `compress_certificate` with zlib. Clients that do not advertise it
+  (Python stdlib `ssl`, curl linked against OpenSSL 3.0, older clients) or
+  disable receiving compressed certs get a normal uncompressed `Certificate`
+  and full HTTP/1.1 or HTTP/2 service. TLS 1.2 handshakes are unaffected
+  (OpenSSL negotiates `compress_certificate` only on TLS 1.3). Per-vhost
+  `tls_cert_compression 0` neighbors on the same port are unaffected.
+- **Fail-closed backend requirement**: OpenSSL's default build disables external
+  compression BIOs (`no-zlib`), which makes `BIO_f_zlib()` return `NULL` and
+  OpenSSL reject even precompressed certificates. Minnow probes the linked
+  library at runtime (`SSL_CTX_set1_cert_comp_preference`); `tls_cert_compression 1`
+  fails startup with a line-numbered `config line N` / `path:line:` error on
+  mbedTLS (vendored 3.6.5 has no server cert-compression API), OpenSSL < 4.0
+  (`SSL_CTX_set1_compressed_cert` added in OpenSSL 4.0), or OpenSSL ≥ 4.0 built
+  without zlib. `tls_cert_compression` is immutable across config reload and
+  rejected on plaintext-only server scopes.
+- **Inspecting build capability**: `./webserver --tls-features` prints
+  `backend=<name> cert_compression_zlib=<0|1> mldsa=<0|1>` (`cert_compression_zlib`
+  is probed against the actually linked `libssl`, not compile-time headers).
+  `test/run_tests.sh` uses this to run real wire compression checks when zlib
+  is present and fail-closed startup checks otherwise.
+
+To build a separate OpenSSL 4.1.1 with zlib support without disturbing an
+existing install (for example at `$HOME/.local/openssl-4.1.1-zlib`):
+
+```sh
+tar -xzf openssl-4.1.1.tar.gz && cd openssl-4.1.1
+./Configure --prefix=$HOME/.local/openssl-4.1.1-zlib --libdir=lib \
+    zlib-dynamic no-docs no-tests shared
+make -j$(nproc) build_sw && make install_sw
+cd /path/to/minimal_fast_webserver
+make clean && make -j4 TLS_BACKEND=openssl \
+    OPENSSL_PREFIX=$HOME/.local/openssl-4.1.1-zlib
+```
+
+The `tls_pq_demo` `start.sh` automatically enables `tls_cert_compression 1` on
+its TLS vhosts (via a runtime config under `/tmp/minnow/`) when the linked
+`webserver` reports `cert_compression_zlib=1`; its tracked `.conf` files stay
+portable to every backend.
 
 ### Post-quantum TLS
 
@@ -774,10 +845,12 @@ against a server on `127.0.0.1:18091`.
 
 ## Testing
 
-`make test` runs `test/run_tests.sh` (332 checks with the default mbedTLS
-backend, 321 with `TLS_BACKEND=openssl` on OpenSSL 3.0.13, 345 on OpenSSL
-4.1.1 when a PQ-capable OpenSSL 3.5+ CLI is available; the extra checks are
-backend-aware): it starts a Node proxy backend, a
+`make test` runs `test/run_tests.sh` (337 checks with the default mbedTLS
+backend, 326 with `TLS_BACKEND=openssl` on OpenSSL 3.0.13, 350 on default
+non-zlib OpenSSL 4.1.1 with a PQ-capable OpenSSL 3.5+ CLI, and **360** when
+linked against an OpenSSL ≥ 4.0 built with `zlib`/`zlib-dynamic` that enables
+live RFC 8879 wire compression checks instead of startup-rejection checks;
+check counts are backend-aware): it starts a Node proxy backend, a
 Python FastCGI responder, the Node WebSocket chat backend and a Python SSE
 backend from `test/`, runs the server on `127.0.0.1:18080` with
 proxy/fastcgi/ws routes, and checks static serving, 304/HEAD, traversal
@@ -864,6 +937,20 @@ TLS ALPN `h2` deltas, large sidecar fd streaming, and non-dictionary sites
 emitting no dictionary headers or codings. The `dict_delta_demo` sample is also
 verified end-to-end with `probe.py` (41,058 B v2 bundle compressed to ~165 B `dcz`
 and ~159 B `dcb`).
+`test/cert_comp_probe.py` adds backend-aware RFC 8879 checks (5 on every
+backend, 15 when `cert_compression_zlib=1` and `mldsa=1`): invalid directive
+value and plaintext-scope rejection with line numbers, `tls_cert_compression 0`
+and omitted-default uncompressed `Certificate` delivery, and on unsupported
+builds `tls_cert_compression 1` fail-closed with a line number. On zlib-enabled
+OpenSSL 4.1.1 it verifies real `CompressedCertificate` (type 25) frames via
+`s_client -msg` with Python `zlib.decompress` and full TLS 1.3 `certificate_list`
+structure/DER match, strict `clen < ulen` size benefit, `-no_rx_cert_comp` and
+Python `ssl` non-advertising client opt-out, per-SNI vhost compression flags,
+distinct RSA SNI cert compression, ALPN `h2` and HTTP/1.1 negotiation, TLS 1.2
+unaffected, ML-DSA-65 SAN cert compression by our hand-rolled compressor
+decoded to exact ML-DSA DER with valid ML-DSA handshake, independent classical
+slot compression on the same dual-cert site, and the bare ML-DSA size-benefit
+invariant.
 
 The TLS section runs `test/tls_probe.py` against name-vhost HTTPS listeners
 using the fixtures in `test/tls/` (ECDSA alpha, RSA beta, wildcard, encrypted
@@ -997,7 +1084,7 @@ at these rates. Idle keep-alive connections are reaped after
   Zstandard encoding is not linked into the server). Dynamic `gzip` is
   whole-body on cached/compressible static files and buffered non-SSE upstream
   bodies (not streaming uploads or SSE). Byte ranges are served over identity
-  representations. TLS certificate compression is next in Phase 5.
+  representations.
 - Built-in TLS 1.2/1.3 uses the fixed AES-256/128-GCM and ChaCha20-Poly1305
   suites. TLS 1.3 key exchange uses the fixed group order above
   (hybrid/raw ML-KEM plus X25519/P-256/P-384, capability-gated); TLS 1.2
@@ -1005,13 +1092,16 @@ at these rates. Idle keep-alive connections are reaped after
 - Post-quantum authentication (`tls_cert_pq`/`tls_key_pq`) requires the
   OpenSSL ≥ 3.5 backend; mbedTLS and older OpenSSL fail closed at startup.
   Raw ML-KEM groups follow a working-group draft (values isolated in
-  `src/crypto/kem_ml.h`). SLH-DSA is deferred until certificate compression
-  (very large signatures/handshakes).
+  `src/crypto/kem_ml.h`). SLH-DSA is deferred.
 - Client-certificate (mTLS) enforcement is not wired yet: `tls_crl` is parsed
   into the verify store and malformed CRLs fail startup, but no client
   certificate is required yet. `tls_ocsp_staple` is a static DER file
   and is supported on the OpenSSL backend only; the vendored mbedTLS profile
   has no server stapling API and fails closed at startup.
+- TLS certificate compression (`tls_cert_compression`) is limited to TLS 1.3
+  `zlib` on OpenSSL ≥ 4.0 built with zlib (`brotli`/`zstd` cert compression
+  algorithms and mbedTLS server cert compression are not implemented; clients
+  not advertising zlib transparently receive uncompressed certificates).
 - WebSocket support is an opaque `ws` frame tunnel: the server handles the
   HTTP/1.1 upgrade or HTTP/2 RFC 8441 Extended CONNECT, then tunnels frames
   to the `MFWS/1` backend; extensions (permessage-deflate), subprotocol
