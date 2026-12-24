@@ -51,6 +51,7 @@ typedef struct {
 } Listener;
 
 Config cfg; /* non-static: runtime.c reads it (admin CLI site resolution) */
+static char g_cfg_path[MF_PATH_LEN] = ""; /* config path for `reload` */
 extern MfCtl *mf_ctl; /* the shared control block (defined in runtime.c) */
 static Cache *caches;        /* one per site: no cross-vhost content bleed */
 static Listener listeners[64];
@@ -1994,6 +1995,121 @@ static void worker_loop(void) {
     close(ep_fd);
 }
 
+/* ---------- zero-downtime config reload ----------
+ *
+ * `reload [path]` re-parses the config file and swaps the global Config.
+ * Scope (kept deliberately narrow so the swap is safe):
+ *   - site count must not change (site indices are the identity of live
+ *     connections and per-site control/stats slots);
+ *   - the listener set (listen + tls_listen addresses) must not change
+ *     (listener fds are bound at startup);
+ *   - per-site cache policy (cache_bytes/file_max/entries/revalidate,
+ *     max_header/max_body) and timing knobs (header_timeout,
+ *     backend_timeout) must not change (cache instances and in-flight
+ *     deadlines depend on them);
+ *   - global workers/max_connections and the admin socket config must
+ *     not change (worker count is fixed at fork; the admin listener
+ *     is already bound).
+ * Everything else per-site (root, index, server_name list, strict_host,
+ * routes, TLS policy, HTTP/2 settings, early_hints, redirect URL,
+ * log_level/log_format) may change and takes effect immediately.
+ * Live connections keep their site index; their Site and Cache
+ * pointers are re-derived from that index against the current
+ * cfg.sites. The struct swap copies into the same cfg.sites storage,
+ * so the pointers stay valid and now alias the new Site objects.
+ */
+
+/* Structural fields a reload may not change. Returns 1 if a and b are
+ * structurally equal (listeners + cache policy + timing + TLS policy,
+ * i.e. everything live connections depend on). */
+static int site_reload_safe(const Site *a, const Site *b) {
+    unsigned i;
+    if (a->listen_count != b->listen_count) return 0;
+    for (i = 0; i < a->listen_count; i++)
+        if (!address_equal(&a->listen[i], &b->listen[i])) return 0;
+    if (a->tls_listen_count != b->tls_listen_count) return 0;
+    for (i = 0; i < a->tls_listen_count; i++)
+        if (!address_equal(&a->tls_listen[i], &b->tls_listen[i])) return 0;
+    if (a->cache_bytes != b->cache_bytes ||
+        a->cache_file_max != b->cache_file_max ||
+        a->cache_entries != b->cache_entries ||
+        a->cache_revalidate != b->cache_revalidate ||
+        a->max_header != b->max_header ||
+        a->max_body != b->max_body ||
+        a->header_timeout != b->header_timeout ||
+        a->backend_timeout != b->backend_timeout)
+        return 0;
+    /* TLS policy (contexts are built at startup). */
+    if (a->tls_min_minor != b->tls_min_minor ||
+        a->tls_tickets != b->tls_tickets ||
+        strcmp(a->tls_alpn, b->tls_alpn) ||
+        strcmp(a->tls_crl, b->tls_crl) ||
+        strcmp(a->tls_ocsp_staple, b->tls_ocsp_staple) ||
+        strcmp(a->tls_cert, b->tls_cert) ||
+        strcmp(a->tls_key, b->tls_key) ||
+        strcmp(a->tls_cert_pq, b->tls_cert_pq) ||
+        strcmp(a->tls_key_pq, b->tls_key_pq))
+        return 0;
+    return 1;
+}
+
+int mf_cfg_reload(const char *path, char *err, size_t err_len) {
+    Config nc;
+    char e[256];
+    unsigned i;
+    Site *old_base = cfg.sites;
+    unsigned old_count = cfg.site_count;
+
+    /* config_load expects a pre-defaulted Config (as in main). */
+    config_defaults(&nc);
+    if (config_load(path, &nc, e, sizeof(e))) {
+        snprintf(err, err_len, "config error: %s", e);
+        return -1;
+    }
+    if (nc.site_count != old_count) {
+        snprintf(err, err_len,
+                 "reload: site count changed (%u -> %u); restart required",
+                 old_count, nc.site_count);
+        return -1;
+    }
+    if ((nc.workers ? nc.workers : 1) != cfg.workers ||
+        (nc.max_connections ? nc.max_connections : 10000) != cfg.max_connections ||
+        nc.admin_listen != cfg.admin_listen ||
+        strcmp(nc.admin_path, cfg.admin_path)) {
+        snprintf(err, err_len,
+                 "reload: global workers/max_connections/admin config changed; restart required");
+        return -1;
+    }
+    for (i = 0; i < nc.site_count; i++) {
+        if (!site_reload_safe(&cfg.sites[i], &nc.sites[i])) {
+            snprintf(err, err_len,
+                     "reload: site %u listener/cache/TLS policy changed; restart required", i);
+            return -1;
+        }
+    }
+    /* Re-validate the live Site* pointers: keep each connection's
+     * site index (identity preserved) and re-derive the pointers
+     * against the current cfg.sites. (Site count is unchanged, so
+     * every live index is still valid.) */
+    for (Conn *c = dl_head; c; c = c->dl_next) {
+        if (c->site && c->site >= old_base &&
+            c->site < old_base + old_count) {
+            unsigned idx = (unsigned)(c->site - old_base);
+            c->site = &cfg.sites[idx];
+            c->cache = &caches[idx];
+        }
+    }
+    /* Atomic swap: the struct copy lands in the same cfg.sites storage,
+     * so pointers taken above stay valid and alias the new Site
+     * objects. */
+    cfg = nc;
+    return 0;
+}
+
+const char *mf_config_path(void) {
+    return g_cfg_path[0] ? g_cfg_path : NULL;
+}
+
 /* ---------- main ---------- */
 
 static void install_signals(void) {
@@ -2030,7 +2146,7 @@ static int is_admin_verb(const char *s) {
     static const char *verbs[] = {
         "ping", "list", "status", "stats", "conns",
         "pause", "resume", "enable", "drain", "undrain", "quit", "help",
-        "log_level",
+        "log_level", "reload",
         NULL
     };
     int i;
@@ -2220,6 +2336,7 @@ int main(int argc, char **argv) {
         default_config_path(conf_path, sizeof(conf_path));
         if (access(conf_path, R_OK) == 0) conf = conf_path;
     }
+    if (conf) snprintf(g_cfg_path, sizeof(g_cfg_path), "%s", conf);
     if (conf && config_load(conf, &cfg, err, sizeof(err))) {
         fprintf(stderr, "config error: %s\n", err);
         return 1;
