@@ -1,0 +1,2 @@
+# Placeholder PQC (ML-DSA + ML-KEM) dual certificate — to be generated with OpenSSL 4.x sigalgs mldsa65.
+# For testing, an empty file is sufficient; real certs require a PQ keygen.
