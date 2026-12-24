@@ -262,7 +262,8 @@ void cache_destroy(Cache *cache) {
     memset(cache, 0, sizeof(*cache));
 }
 
-int cache_lookup(Cache *cache, const char *path, uint64_t now, CacheEntry **out) {
+int cache_lookup_ex(Cache *cache, const char *path, uint64_t now,
+                    int force_revalidate, CacheEntry **out) {
     CacheEntry *entry;
     MfStat st;
     unsigned bucket;
@@ -274,7 +275,8 @@ int cache_lookup(Cache *cache, const char *path, uint64_t now, CacheEntry **out)
         if (!strcmp(entry->path, path)) break;
     }
     if (entry && !entry->orphan) {
-        if (cache->revalidate && now - entry->checked_at >= cache->revalidate) {
+        if (force_revalidate ||
+            (cache->revalidate && now - entry->checked_at >= cache->revalidate)) {
             if (!entry_refresh(cache, entry)) {
                 entry_retire(cache, entry);
                 entry = NULL;
@@ -355,6 +357,10 @@ int cache_lookup(Cache *cache, const char *path, uint64_t now, CacheEntry **out)
     entry->refs++;
     *out = entry;
     return 0;
+}
+
+int cache_lookup(Cache *cache, const char *path, uint64_t now, CacheEntry **out) {
+    return cache_lookup_ex(cache, path, now, 0, out);
 }
 
 void cache_release(Cache *cache, CacheEntry *entry) {
