@@ -550,11 +550,22 @@ int mf_admin_command(const char *line, int argc, char **argv, Buffer *out) {
                 buffer_printf(out, "OK log_level=%s", mf_log_level_name(lvl));
             }
         }
+    } else if (!strcmp(word, "reload")) {
+        const char *path = arg ? arg : mf_config_path();
+        char err[256];
+        if (!path) {
+            buffer_printf(out, "ERR no config path (pass one)\n");
+        } else if (mf_cfg_reload(path, err, sizeof(err)) == 0) {
+            buffer_printf(out, "OK config reloaded (path=%s)\n", path);
+        } else {
+            buffer_printf(out, "ERR %s\n", err);
+        }
     } else if (!strcmp(word, "help")) {
         buffer_puts(out, "commands: ping list status <site> stats conns "
                         "pause <site> resume <site> enable <site> "
                         "drain <site> undrain <site> quit "
-                        "log_level [silent|error|warn|info|debug]");
+                        "log_level [silent|error|warn|info|debug] "
+                        "reload [path]");
     } else {
         buffer_printf(out, "ERR unknown command: %s (try: help)", word);
     }
