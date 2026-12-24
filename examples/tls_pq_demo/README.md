@@ -118,7 +118,8 @@ sh examples/tls_pq_demo/probe.sh pq          # + ML-DSA dual certs & all groups
 
 Both configs set `log_level info` and `log_format common` globally.
 `rsa3072.local` overrides `log_format json` per site, so requests to it emit
-one JSON object per line while other vhosts emit Common Log Format:
+one JSON object per line while other vhosts emit Combined Log Format
+(client IP, actual `Referer`/`User-Agent`, trailing `req_id=`):
 
 ```sh
 tail -f /tmp/minnow/tls_pq_demo.log
