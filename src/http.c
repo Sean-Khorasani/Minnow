@@ -627,6 +627,96 @@ void http_accept_encoding_parse(Slice value, int present, AcceptEncoding *out) {
     }
 }
 
+static int ae_b64_val(unsigned char c) {
+    if (c >= 'A' && c <= 'Z') return c - 'A';
+    if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+    if (c >= '0' && c <= '9') return c - '0' + 52;
+    if (c == '+') return 62;
+    if (c == '/') return 63;
+    return -1;
+}
+
+int http_decode_available_dictionary(Slice value, uint8_t out_hash[32]) {
+    size_t s = 0, e = value.n, i, o = 0;
+    if (!value.p || !out_hash) return -1;
+    while (s < e && (value.p[s] == ' ' || value.p[s] == '\t')) s++;
+    while (e > s && (value.p[e - 1] == ' ' || value.p[e - 1] == '\t')) e--;
+    if (e - s < 6 || value.p[s] != ':' || value.p[e - 1] != ':') return -1;
+    s++;
+    e--;
+    i = s;
+    while (i < e) {
+        size_t rem = e - i;
+        int v0, v1;
+        if (rem < 2) return -1;
+        v0 = ae_b64_val((unsigned char)value.p[i]);
+        v1 = ae_b64_val((unsigned char)value.p[i + 1]);
+        if (v0 < 0 || v1 < 0) return -1;
+        if (rem == 2) {
+            if ((v1 & 0x0f) || o + 1 > 32) return -1;
+            out_hash[o++] = (uint8_t)((v0 << 2) | (v1 >> 4));
+            i += 2;
+            break;
+        }
+        if (value.p[i + 2] == '=') {
+            if (rem != 4 || value.p[i + 3] != '=' || (v1 & 0x0f) || o + 1 > 32)
+                return -1;
+            out_hash[o++] = (uint8_t)((v0 << 2) | (v1 >> 4));
+            i += 4;
+            break;
+        }
+        if (rem == 3) return -1;
+        {
+            int v2 = ae_b64_val((unsigned char)value.p[i + 2]);
+            if (v2 < 0) return -1;
+            if (value.p[i + 3] == '=') {
+                if (rem != 4 || (v2 & 0x03) || o + 2 > 32) return -1;
+                out_hash[o++] = (uint8_t)((v0 << 2) | (v1 >> 4));
+                out_hash[o++] = (uint8_t)((v1 << 4) | (v2 >> 2));
+                i += 4;
+                break;
+            }
+            {
+                int v3 = ae_b64_val((unsigned char)value.p[i + 3]);
+                if (v3 < 0 || o + 3 > 32) return -1;
+                out_hash[o++] = (uint8_t)((v0 << 2) | (v1 >> 4));
+                out_hash[o++] = (uint8_t)((v1 << 4) | (v2 >> 2));
+                out_hash[o++] = (uint8_t)((v2 << 6) | v3);
+                i += 4;
+            }
+        }
+    }
+    return (o == 32 && i == e) ? 0 : -1;
+}
+
+int http_parse_sf_string(Slice value, char *out, size_t cap, size_t *out_len) {
+    size_t s = 0, e = value.n, i, o = 0;
+    if (!value.p || !out || cap == 0) return -1;
+    while (s < e && (value.p[s] == ' ' || value.p[s] == '\t')) s++;
+    while (e > s && (value.p[e - 1] == ' ' || value.p[e - 1] == '\t')) e--;
+    if (e - s < 2 || value.p[s] != '"') return -1;
+    for (i = s + 1; i < e; i++) {
+        unsigned char c = (unsigned char)value.p[i];
+        if (c == '"') {
+            if (i != e - 1) return -1; /* trailing garbage after closing DQUOTE */
+            out[o] = 0;
+            if (out_len) *out_len = o;
+            return 0;
+        }
+        if (c == '\\') {
+            if (i + 1 >= e) return -1;
+            c = (unsigned char)value.p[i + 1];
+            if (c != '"' && c != '\\') return -1; /* RFC 8941 only \" and \\ */
+            i++;
+        } else if (c < 0x20 || c > 0x7e) {
+            return -1;
+        }
+        if (o + 1 >= cap) return -1;
+        out[o++] = (char)c;
+    }
+    return -1; /* no closing DQUOTE */
+}
+
 const char *http_mime(const char *path) {
     const char *dot = strrchr(path, '.');
     if (!dot) return "application/octet-stream";
