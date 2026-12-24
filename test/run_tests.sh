@@ -1546,6 +1546,7 @@ H2ROOT=$TMP/h2root
 mkdir -p "$H2ROOT"
 cp "$DIR/static/index.html" "$H2ROOT/index.html"
 python3 -c "open('$H2ROOT/big.bin', 'wb').write(bytes((i % 251) for i in range(300000)))"
+python3 -c "open('$H2ROOT/range.txt', 'wb').write(bytes((65 + (i % 26)) for i in range(1000)))"
 H2CONF=$TMP/h2server.conf
 cat > "$H2CONF" <<EOF
 workers 2
@@ -1559,6 +1560,7 @@ server {
     proxy /node 127.0.0.1:3000
     fastcgi /php 127.0.0.1:9000 /index.php
     proxy /sse 127.0.0.1:9005
+    ws /ws 127.0.0.1:9004
 }
 server {
     tls_listen 127.0.0.1:18121
@@ -1578,6 +1580,11 @@ server {
     http2 1
     http2_prior_knowledge 1
     http2_max_streams 2
+}
+server {
+    listen 127.0.0.1:18123
+    root $H2ROOT
+    index index.html
 }
 EOF
 setsid nohup "$WS" "$H2CONF" >$TMP/h2server.log 2>&1 </dev/null &
@@ -1654,25 +1661,25 @@ for i in 1 2 3 4 5 6 7 8; do
 done
 check "h2 across 2 SO_REUSEPORT workers (8 connections)" 8 "$H2_W2_OK"
 
-# 8. Wire-level multiplexing / flow-control / HPACK / abuse probe (17 checks).
-if [ -f test/h2_probe.py ]; then
-    H2P_OUT=$(python3 test/h2_probe.py 18120 18122 "$H2ROOT/index.html" 2>$TMP/h2probe.err || true)
-    for grp in multiplex-8-streams decreasing-new-stream-id-goaway continuation-assembly post-flow-windows-body \
-               content-length-mismatch-stream-error pseudo-header-stream-error-isolation \
-               hpack-table-size-zero-shrink max-concurrent-refused-hpack-sync \
-               continuation-interleave-goaway continuation-wrong-stream-goaway \
-               oversize-frame-goaway settings-max-frame-invalid-goaway \
-               ping-ack-and-settings-ack rapid-reset-goaway rst-idle-stream-goaway \
-               push-promise-from-client-goaway sse-stream-then-next-on-same-conn; do
-        case "$H2P_OUT" in
-            *"H2P-PASS $grp"*) ok "h2 wire probe: $grp" ;;
-            *) bad "h2 wire probe: $grp ($(printf '%s' "$H2P_OUT" | grep 'H2P-FAIL' | head -2 | tr '\n' ';'))" ;;
-        esac
-    done
-else
-    for grp in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17; do bad "h2 wire probe #$grp missing test/h2_probe.py"; done
-fi
-fuser -k 18120/tcp 18121/tcp 18122/tcp >/dev/null 2>&1 || true
+# 8. Wire-level multiplexing / flow-control / HPACK / abuse probe (24 checks).
+H2P_OUT=$(python3 test/h2_probe.py 18120 18122 "$H2ROOT/index.html" /ws 2>$TMP/h2probe.err || true)
+for grp in multiplex-8-streams decreasing-new-stream-id-goaway continuation-assembly post-flow-windows-body content-length-mismatch-stream-error pseudo-header-stream-error-isolation hpack-table-size-zero-shrink max-concurrent-refused-hpack-sync continuation-interleave-goaway continuation-wrong-stream-goaway oversize-frame-goaway settings-max-frame-invalid-goaway ping-ack-and-settings-ack rapid-reset-goaway rst-idle-stream-goaway push-promise-from-client-goaway sse-stream-then-next-on-same-conn rfc9218-priority-urgency-order h2-request-trailers-forwarded-upstream enable-connect-protocol-advertised rfc8441-ext-connect-welcome-pingpong rfc8441-ws-plus-http-multiplexed rfc8441-tunnel-close-and-conn-reuse rfc8441-cancel-and-nonws-path; do
+    case "$H2P_OUT" in
+        *"H2P-PASS $grp"*) ok "h2 wire probe: $grp" ;;
+        *) bad "h2 wire probe: $grp ($(printf '%s' "$H2P_OUT" | grep 'H2P-FAIL' | head -3 | tr '\n' ';'))" ;;
+    esac
+done
+
+# 9. RFC 9110 Range + conditional request semantics via curl (34 checks).
+HSEM_OUT=$(python3 test/http_semantics_probe.py 18123 18120 18121 \
+    "$H2ROOT/range.txt" "$H2ROOT/big.bin" 2>$TMP/hsem.err || true)
+for grp in range-single-small range-suffix-100 range-open-ended range-large-stream-sendfile range-multiple-multipart range-overlap-coalesce range-unsatisfiable-416 range-malformed-ignored-200 range-inverted-ignored-200 range-unknown-unit-ignored-200 range-over-http2-h2c range-large-over-tls-http2 etag-and-last-modified-present if-none-match-304-empty if-none-match-miss-200 if-none-match-weak-comparison if-none-match-star-304 if-match-true-200 if-match-false-412 if-match-strong-rejects-weak if-modified-since-future-304 if-modified-since-old-200 if-modified-since-invalid-ignored if-modified-since-rfc850-date-304 if-unmodified-since-future-200 if-unmodified-since-old-412 precedence-if-none-match-beats-ims precedence-if-match-beats-if-none-match precedence-if-match-beats-ius if-range-etag-match-206 if-range-mismatch-200-full if-range-weak-etag-not-allowed if-range-date-exact-match-206 if-range-date-mismatch-200-full; do
+    case "$HSEM_OUT" in
+        *"HSEM-PASS $grp"*) ok "HTTP semantics: $grp" ;;
+        *) bad "HTTP semantics: $grp ($(printf '%s' "$HSEM_OUT" | grep 'HSEM-FAIL' | head -4 | tr '\n' ';'))" ;;
+    esac
+done
+fuser -k 18120/tcp 18121/tcp 18122/tcp 18123/tcp >/dev/null 2>&1 || true
 
 # --- HTTP->HTTPS redirect (config directive 'redirect') ------------------
 echo
