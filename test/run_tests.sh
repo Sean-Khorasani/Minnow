@@ -1919,6 +1919,35 @@ for grp in dict-resource-use-as-dictionary-header-and-fresh-cache target-link-re
 done
 fuser -k 18135/tcp 18136/tcp 18137/tcp 18138/tcp >/dev/null 2>&1 || true
 
+# --- RFC 8879 TLS certificate compression (backend-aware wire/fail-closed) ---
+echo
+echo "--- RFC 8879 TLS certificate compression ---"
+CERTC_RC=0
+CERTC_OUT=$(python3 test/cert_comp_probe.py "$WS" 2>$TMP/certcprobe.err) || CERTC_RC=$?
+CERTC_PASSES=0
+CERTC_FAILS=0
+while IFS= read -r cline; do
+    case "$cline" in
+        CERTC-PASS\ *)
+            ok "cert-comp: ${cline#CERTC-PASS }"
+            CERTC_PASSES=$((CERTC_PASSES + 1))
+            ;;
+        CERTC-FAIL\ *)
+            bad "cert-comp: ${cline#CERTC-FAIL }"
+            CERTC_FAILS=$((CERTC_FAILS + 1))
+            ;;
+    esac
+done <<EOF
+$CERTC_OUT
+EOF
+if [ "$CERTC_RC" -ne 0 ] && [ "$CERTC_FAILS" -eq 0 ]; then
+    bad "cert_comp_probe exited rc=$CERTC_RC ($(head -2 $TMP/certcprobe.err))"
+fi
+if [ "$CERTC_PASSES" -lt 5 ]; then
+    bad "cert_comp_probe emitted too few passing checks ($CERTC_PASSES)"
+fi
+fuser -k 18146/tcp 18147/tcp 18148/tcp 18149/tcp >/dev/null 2>&1 || true
+
 # --- HTTP->HTTPS redirect (config directive 'redirect') ------------------
 echo
 echo "--- HTTP->HTTPS redirect ---"
