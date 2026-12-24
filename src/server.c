@@ -12,6 +12,7 @@
 #include "common.h"
 #include "http.h"
 #include "http2.h"
+#include "logging.h"
 #include "runtime.h"
 #include "tls_api.h"
 #include "util.h"
@@ -106,6 +107,7 @@ struct Conn {
     int ep_ctl_done;
     int watch_out;          /* client fd has EPOLLOUT interest (state 1)? */
     int closing;
+    char req_id[17];        /* unique request ID, empty until assigned */
 };
 
 static Conn *dl_head, *dl_tail;
@@ -190,6 +192,19 @@ static void conn_close(Conn *c);
 static void send_error(Conn *c, int status);
 static void conn_update(Conn *c);
 
+/* Copy a request Slice into a NUL-terminated stack buffer for
+ * logging (Slice values are not NUL-terminated at their end).
+ * Returns buf, or NULL if s is empty or too long for cap. */
+static const char *req_slice_cstr(char *buf, size_t cap, const Slice *s) {
+    if (!s || !s->p || s->n >= cap) {
+        buf[0] = 0;
+        return NULL;
+    }
+    memcpy(buf, s->p, s->n);
+    buf[s->n] = 0;
+    return buf;
+}
+
 static void conn_close(Conn *c) {
     if (c->closing) return;
     c->closing = 1;
@@ -209,6 +224,22 @@ static void conn_close(Conn *c) {
         mf_stat_request(c->site - cfg.sites, c->ctl_status, c->ctl_bytes);
         c->ctl_status = 0;
         c->ctl_bytes = 0;
+    }
+
+    /* Log any request that was in progress but never reached finish_request
+     * (e.g. WebSocket tunnel, aborted connection, timeout). Log at INFO
+     * level; gated inside mf_log_request by the site log_level. */
+    if (c->req_id[0] && !c->ctl_status) {
+        char mbuf[64], tbuf[1024];
+        const char *method = req_slice_cstr(mbuf, sizeof mbuf,
+                                             &c->req.method);
+        const char *target = req_slice_cstr(tbuf, sizeof tbuf,
+                                             &c->req.target);
+        const char *proto = c->req.minor ? "HTTP/1.1" : "HTTP/1.0";
+        mf_log_request(c->req_id, c->client,
+                       method ? method : "-",
+                       target ? target : "-",
+                       proto, 0, 0, "-", "-");
     }
     if (c->entry) { cache_release(c->cache, c->entry); c->entry = NULL; }
     if (c->backend) { backend_destroy(c->backend); c->backend = NULL; }
@@ -314,7 +345,9 @@ static void send_upgrade_h2(Conn *c) {
     buffer_printf(out, "HTTP/1.1 101 Switching Protocols\r\n"
                        "Upgrade: h2\r\n"
                        "Connection: Upgrade\r\n"
-                       "\r\n");
+                       "X-Request-Id: %s\r\n"
+                       "\r\n",
+                       c->req_id[0] ? c->req_id : "-");
     c->state = 2;
     c->closing = 0; /* queued for write; closed once flushed */
     c->ctl_status = 101;
@@ -332,14 +365,18 @@ static void send_error(Conn *c, int status) {
     const char *text = status_text(status);
     Buffer *out = &c->out;
     buffer_free(out);
+    /* X-Request-Id for tracing: echo client-supplied ID or our generated one. */
+    const char *reqid = c->req_id[0] ? c->req_id : "-";
     if (status == 426) {
         buffer_printf(out, "HTTP/1.1 426 Upgrade Required\r\n"
                            "Upgrade: websocket\r\n"
                            "Sec-WebSocket-Version: 13\r\n"
                            "Content-Type: text/plain; charset=utf-8\r\n"
                            "Content-Length: %zu\r\n"
+                           "X-Request-Id: %s\r\n"
                            "Connection: %s\r\n\r\n%s",
-                      strlen(text), c->req.keep_alive ? "keep-alive" : "close",
+                      strlen(text), reqid,
+                      c->req.keep_alive ? "keep-alive" : "close",
                       text);
     } else if (status == 503) {
         /* Paused site (admin `pause <site>`): tell the client to back off.
@@ -348,15 +385,18 @@ static void send_error(Conn *c, int status) {
                            "Retry-After: 5\r\n"
                            "Content-Type: text/plain; charset=utf-8\r\n"
                            "Content-Length: %zu\r\n"
+                           "X-Request-Id: %s\r\n"
                            "Connection: %s\r\n\r\n%s",
-                      strlen(text), c->req.keep_alive ? "keep-alive" : "close",
+                      strlen(text), reqid,
+                      c->req.keep_alive ? "keep-alive" : "close",
                       text);
     } else {
         buffer_printf(out, "HTTP/1.1 %d %s\r\n"
                            "Content-Type: text/plain; charset=utf-8\r\n"
                            "Content-Length: %zu\r\n"
+                           "X-Request-Id: %s\r\n"
                            "Connection: %s\r\n\r\n%s",
-                      status, text, strlen(text),
+                      status, text, strlen(text), reqid,
                       c->req.keep_alive ? "keep-alive" : "close", text);
     }
     c->state = 2;
@@ -370,11 +410,14 @@ static void send_error(Conn *c, int status) {
 static void send_redirect(Conn *c, const char *url) {
     Buffer *out = &c->out;
     buffer_free(out);
+    const char *reqid = c->req_id[0] ? c->req_id : "-";
     buffer_printf(out, "HTTP/1.1 301 Moved Permanently\r\n"
                        "Location: %s\r\n"
                        "Content-Length: 0\r\n"
+                       "X-Request-Id: %s\r\n"
                        "Connection: %s\r\n\r\n",
-                  url, c->req.keep_alive ? "keep-alive" : "close");
+                  url, reqid,
+                  c->req.keep_alive ? "keep-alive" : "close");
     c->state = 2;
     c->closing = 0; /* queued for write; closed once flushed */
     c->ctl_status = 301;
@@ -499,10 +542,12 @@ static uint16_t actual_port; /* set from getsockname in main */
 static void serve_304(Conn *c, const char *etag) {
     Buffer *out = &c->out;
     buffer_free(out);
+    const char *reqid = c->req_id[0] ? c->req_id : "-";
     buffer_printf(out, "HTTP/1.1 304 Not Modified\r\n"
                        "ETag: %s\r\n"
+                       "X-Request-Id: %s\r\n"
                        "Connection: %s\r\n\r\n",
-                  etag, c->req.keep_alive ? "keep-alive" : "close");
+                  etag, reqid, c->req.keep_alive ? "keep-alive" : "close");
     c->state = 2;
     c->ctl_status = 304;
     c->ctl_bytes = 0; /* no body */
@@ -565,6 +610,10 @@ static int serve_static(Conn *c) {
     /* Cached header block carries no blank line or Connection header;
      * both are request-dependent, so append them here. */
     buffer_append(&c->out, entry->header, entry->header_len);
+    {
+        const char *reqid = c->req_id[0] ? c->req_id : "-";
+        buffer_printf(&c->out, "X-Request-Id: %s\r\n", reqid);
+    }
     buffer_puts(&c->out, c->req.keep_alive ? "Connection: keep-alive\r\n\r\n"
                                            : "Connection: close\r\n\r\n");
     if (entry->data) {
@@ -584,7 +633,60 @@ static int serve_static(Conn *c) {
 
 /* ---------- dispatch ---------- */
 
+/* Adopt a client-supplied X-Request-Id (tracing). The value must be
+ * 1..16 chars containing no whitespace or control characters (IDs
+ * are 16 hex chars). Returns 1 if adopted. */
+static int req_id_adopt(Conn *c, const char *val, size_t vlen) {
+    size_t i;
+    if (c->req_id[0] || !val || vlen == 0 || vlen > 16) return 0;
+    for (i = 0; i < vlen; i++) {
+        unsigned char ch = (unsigned char)val[i];
+        if (ch <= 0x20 || ch >= 0x7f) return 0;
+    }
+    memcpy(c->req_id, val, vlen);
+    c->req_id[vlen] = 0;
+    return 1;
+}
+
+/* Scan the raw HTTP/1.1 request headers for X-Request-Id. */
+static void req_id_from_request_headers(Conn *c) {
+    HttpHeaderIter iter;
+    Slice name = {0}, value = {0};
+    if (c->req_id[0] || c->req.header_len == 0) return;
+    http_header_iter_init(&c->req, c->in.data, &iter);
+    while (http_header_next(&iter, &name, &value)) {
+        if (slice_ieq(name, "x-request-id") &&
+            req_id_adopt(c, value.p, value.n))
+            break;
+    }
+}
+
+/* Ensure a request ID exists: honor a client-supplied X-Request-Id,
+ * otherwise generate a unique one. */
+static void ensure_req_id(Conn *c) {
+    if (!c->req_id[0]) req_id_from_request_headers(c);
+    if (!c->req_id[0]) {
+        mf_req_id(c->req_id);
+        {
+            char mbuf[64], tbuf[1024];
+            const char *method = req_slice_cstr(mbuf, sizeof mbuf,
+                                                 &c->req.method);
+            const char *target = req_slice_cstr(tbuf, sizeof tbuf,
+                                                 &c->req.target);
+            mf_log(MF_LOG_DEBUG,
+                   "req=%s client=%s %s %s %s",
+                   c->req_id, c->client,
+                   method ? method : "-",
+                   target ? target : "-",
+                   c->req.minor ? "HTTP/1.1" : "HTTP/1.0");
+        }
+    }
+}
+
 static void dispatch_request(Conn *c) {
+    /* Assign a unique request ID for tracing (honors a client-supplied
+     * X-Request-Id). */
+    ensure_req_id(c);
     Slice query = {NULL, 0};
     Route *route;
     int r = http_decode_path(c->req.target, c->path, sizeof(c->path), &query);
@@ -616,8 +718,10 @@ static void dispatch_request(Conn *c) {
                 buffer_printf(out,
                               "HTTP/1.1 103 Early Hints\r\n"
                               "Link: %.*s\r\n"
+                              "X-Request-Id: %s\r\n"
                               "\r\n",
-                              (int)value.n, value.p);
+                              (int)value.n, value.p,
+                              c->req_id[0] ? c->req_id : "-");
                 c->state = 2;
                 c->ctl_status = 103;
                 c->ctl_bytes = 0;
@@ -921,6 +1025,8 @@ int h2_process_input(Conn *c) {
                     const char *nm = hdr[i].name;
                     const char *val = hdr[i].value;
                     if (!nm || !val) continue;
+                    if (slice_ieq((Slice){nm, strlen(nm)}, "x-request-id"))
+                        (void)req_id_adopt(c, val, strlen(val));
                     if (strcmp(nm, ":method") == 0) {
                         c->req.method.p = val;
                         c->req.method.n = strlen(val);
@@ -1049,6 +1155,27 @@ static void finish_request(Conn *c) {
     int keep = c->req.keep_alive && !stopping &&
                !(c->tls && (c->tls_eof || c->sock_eof));
 
+    /* Request/response log: emit at the site's configured verbosity/format.
+     * Always logged at INFO level (controlled by site log_level gate inside
+     * mf_log_request). Referer/User-Agent are "-" unless we parse them
+     * separately (future enhancement). This must run before the stats
+     * block below clears ctl_status/ctl_bytes. */
+    if (c->req_id[0]) {
+        char mbuf[64], tbuf[1024];
+        const char *method = req_slice_cstr(mbuf, sizeof mbuf,
+                                             &c->req.method);
+        const char *target = req_slice_cstr(tbuf, sizeof tbuf,
+                                             &c->req.target);
+        const char *proto = c->req.minor ? "HTTP/1.1" : "HTTP/1.0";
+        mf_log_request(c->req_id, c->client,
+                       method ? method : "-",
+                       target ? target : "-",
+                       proto,
+                       c->ctl_status, c->ctl_bytes,
+                       "-", "-");
+        c->req_id[0] = 0; /* request is complete; a new one gets a new ID */
+    }
+
     /* Stats: count the response bytes the client is about to receive.
      * The write pump has already drained c->out by the time this runs,
      * so the byte count comes from c->ctl_bytes (set when the response
@@ -1118,6 +1245,41 @@ static void handle_backend_done(Conn *c) {
         buffer_free(&c->out);
         buffer_append(&c->out, response->data ? response->data : "",
                       response->len);
+        /* Append X-Request-Id before the final blank line. The response
+         * buffer ends with "\r\n\r\n"; insert our header just before it. */
+        {
+            const char *reqid = c->req_id[0] ? c->req_id : "-";
+            size_t hdr_len = c->out.len;
+            /* Find the first "\r\n\r\n" (end of headers, before body). */
+            char *sep = NULL;
+            for (char *p = c->out.data; p + 3 < c->out.data + c->out.len; p++) {
+                if (p[0] == '\r' && p[1] == '\n' && p[2] == '\r' && p[3] == '\n') {
+                    sep = p;
+                    break;
+                }
+            }
+            if (sep) {
+                /* sep points at the "\r\n\r\n" that ends the last
+                 * header line and the blank line. Insert the new
+                 * header line after the last header's CRLF, so the
+                 * result is: ...last-header CRLF, X-Request-Id line,
+                 * blank line, body. */
+                size_t insert_at = (size_t)(sep - c->out.data) + 2;
+                char hdr[64];
+                int hl = snprintf(hdr, sizeof(hdr), "X-Request-Id: %s\r\n", reqid);
+                if (hl > 0) {
+                    if (buffer_reserve(&c->out, (size_t)hl)) {
+                        /* ignore OOM */
+                    } else {
+                        memmove(c->out.data + insert_at + (size_t)hl,
+                                c->out.data + insert_at,
+                                hdr_len - insert_at);
+                        memcpy(c->out.data + insert_at, hdr, (size_t)hl);
+                        c->out.len += (size_t)hl;
+                    }
+                }
+            }
+        }
         c->ctl_status = status;
         c->ctl_bytes = response->len;
     } else {
@@ -1868,6 +2030,7 @@ static int is_admin_verb(const char *s) {
     static const char *verbs[] = {
         "ping", "list", "status", "stats", "conns",
         "pause", "resume", "enable", "drain", "undrain", "quit", "help",
+        "log_level",
         NULL
     };
     int i;
@@ -2063,7 +2226,45 @@ int main(int argc, char **argv) {
     }
     if (!cfg.workers) cfg.workers = 1;
     if (!cfg.max_connections) cfg.max_connections = 10000;
+
+    /* Initialize logging from config defaults (site 0 = implicit/global). */
+    {
+        MfLogLevel lvl = (MfLogLevel)cfg.sites[0].log_level;
+        MfLogFormat fmt = (MfLogFormat)cfg.sites[0].log_format;
+        mf_log_init(lvl, fmt, 1); /* to_stderr */
+    }
+
+    mf_log(MF_LOG_INFO, "minnow/%s starting: workers=%u max_connections=%u",
+           MF_VERSION, cfg.workers, cfg.max_connections);
+
     if (setup_tls()) return 1;
+
+    /* The listener table is built here (build_listeners); sockets are
+     * still created later in the worker loop. */
+    build_listeners();
+
+    /* Log each listener. */
+    for (i = 0; i < listener_count; i++) {
+        char addr[64];
+        const Listener *l = &listeners[i];
+        if (l->address.is_unix) {
+            snprintf(addr, sizeof(addr), "unix:%s", l->address.path);
+        } else if (l->address.ipv6) {
+            char ip[INET6_ADDRSTRLEN];
+            inet_ntop(AF_INET6, l->address.v6, ip, sizeof(ip));
+            snprintf(addr, sizeof(addr), "[%s]:%u", ip, l->address.port);
+        } else {
+            char ip[INET_ADDRSTRLEN];
+            inet_ntop(AF_INET, l->address.v4, ip, sizeof(ip));
+            snprintf(addr, sizeof(addr), "%s:%u", ip, l->address.port);
+        }
+        mf_log(MF_LOG_INFO, "listening on %s (tls=%d)", addr, l->tls);
+    }
+    if (cfg.admin_listen) {
+        mf_log(MF_LOG_INFO, "admin control socket: %s",
+               cfg.admin_path[0] ? cfg.admin_path :
+                                   mf_admin_socket_path());
+    }
 
     install_signals();
     /* Runtime control plane: SHM block + admin socket, created once and
