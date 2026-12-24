@@ -40,6 +40,13 @@ int hpack_find(const Hpack *h, const char *name, const char *value);
  * or -1 on allocation failure. */
 int hpack_add(Hpack *h, const char *name, const char *value);
 
+/* Decode an HPACK header block into HHeader array.
+ * Supports indexed header fields and literal indexed-name fields (plain text).
+ * Returns 0 on success with *outcount set, -1 on error.
+ * Output headers point at static_table memory (do not free out[i].name/value). */
+int hpack_decode(const Hpack *h, const char *data, size_t len,
+                 HHeader *out, size_t outcap, size_t *outcount);
+
 /* Validate HTTP/2 request pseudo-headers (RFC 9113 §8.3).
  * Required: :method, :path, :scheme, :authority (each at most once).
  * Forbidden: connection, proxy-connection, keep-alive,
