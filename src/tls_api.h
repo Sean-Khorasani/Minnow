@@ -51,6 +51,7 @@ typedef struct {
     int mldsa;                    /* ML-DSA dual-cert authentication supported */
     int alpn;                     /* ALPN negotiation */
     int resumption;               /* resumption supported (tickets or cache) */
+    int cert_compression;         /* RFC 8879 TLS 1.3 zlib cert compression */
 } MfTlsCapability;
 
 /* One parsed certificate chain + private key, per server block. Filled by
@@ -66,6 +67,8 @@ typedef struct {
     int is_default;               /* default_server on this site */
     unsigned min_major;           /* 1 */
     unsigned min_minor;           /* 2 or 3 */
+    unsigned cert_compression;    /* RFC 8879 zlib certificate compression */
+    unsigned cert_comp_line;      /* config line for fail-closed errors */
 } MfTlsCertSource;
 
 /* Server context: one per config (holds suite order, groups, ticket keys and
