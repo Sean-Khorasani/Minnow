@@ -28,6 +28,10 @@ typedef struct CacheEntry {
     char *header;
     size_t header_len;
     char etag[48];
+    unsigned char *gz_data;   /* cached gzip body (or NULL for negative cache) */
+    size_t gz_len;
+    unsigned gz_level;
+    int gz_valid;             /* gz result computed for current stat+level */
     unsigned refs;
     int orphan;
     uint64_t checked_at;
@@ -58,5 +62,11 @@ int cache_lookup(Cache *cache, const char *path, uint64_t now, CacheEntry **entr
 int cache_lookup_ex(Cache *cache, const char *path, uint64_t now,
                     int force_revalidate, CacheEntry **entry);
 void cache_release(Cache *cache, CacheEntry *entry);
+/* Returns 0 when a smaller gzip representation is available in *out_data, *out_len,
+ * 1 when identity is preferred (compression disabled for entry or result not
+ * smaller), -1 on size limit or failure. Result is cached on entry and
+ * invalidated automatically by entry_refresh(). */
+int cache_gzip_variant(Cache *cache, CacheEntry *entry, const Site *site,
+                       const unsigned char **data, size_t *len);
 
 #endif
