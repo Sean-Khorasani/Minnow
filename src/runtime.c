@@ -261,6 +261,21 @@ void mf_admin_set_path(const char *path) {
     snprintf(admin_path_override, sizeof(admin_path_override), "%s", path);
 }
 
+void mf_ctl_set_config(const char *path) {
+    MfCtl *ctl = mf_ctl;
+    if (!ctl || !path || !path[0]) return;
+    {
+        size_t n = strlen(path);
+        if (n >= sizeof(ctl->config_path)) n = sizeof(ctl->config_path) - 1;
+        memcpy(ctl->config_path, path, n);
+        ctl->config_path[n] = 0;
+    }
+    {
+        uint64_t g = __atomic_load_n(&ctl->config_gen, __ATOMIC_ACQUIRE);
+        __atomic_store_n(&ctl->config_gen, g + 1, __ATOMIC_RELEASE);
+    }
+}
+
 const char *mf_admin_socket_path(void) {
     static char path[128];
     const char *env = getenv("MFWS_ADMIN");
@@ -556,6 +571,7 @@ int mf_admin_command(const char *line, int argc, char **argv, Buffer *out) {
         if (!path) {
             buffer_printf(out, "ERR no config path (pass one)\n");
         } else if (mf_cfg_reload(path, err, sizeof(err)) == 0) {
+            mf_ctl_set_config(path);
             buffer_printf(out, "OK config reloaded (path=%s)\n", path);
         } else {
             buffer_printf(out, "ERR %s\n", err);
