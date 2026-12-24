@@ -91,7 +91,7 @@ struct Conn {
     const Site *site;       /* resolved at accept / SNI / Host */
     Cache *cache;           /* the site's cache instance */
     int is_h2;              /* 1 = HTTP/2 connection (ALPN h2 or prior-knowledge) */
-    H2Conn *h2;             /* h2 connection state (non-NULL when is_h2) */
+    struct H2Conn *h2;        /* h2 connection state (non-NULL when is_h2) */
     int listener;           /* index into listeners[]; -1 until accept */
     int be_fd;             /* backend socket; -1 when none */
     int be_ep_done;        /* be_fd registered with epoll? */
@@ -122,6 +122,8 @@ static void reap_closed(void) {
         reap_head = next;
     }
 }
+
+static int h2_process_input(Conn *c);
 
 static const Site *pick_site(const Listener *listener, Slice host,
                              const Site *prefer);
@@ -746,6 +748,11 @@ static void tls_select_site(Conn *c) {
 /* ---------- read pump ---------- */
 
 static int parse_and_dispatch(Conn *c) {
+    if (c->is_h2) {
+        /* h2 connections carry frames in c->in; parse them here. */
+        h2_process_input(c);
+        return 0;
+    }
     int r = http_parse(&c->req, c->in.data, c->in.len, c->site->max_header,
                        c->site->max_body);
     if (r == 1) return 1; /* need more data */
@@ -762,6 +769,74 @@ static int parse_and_dispatch(Conn *c) {
     /* Request complete. raw_headers for backends points at c->in.data[0],
      * which stays valid until the response is finished. */
     dispatch_request(c);
+    return 0;
+}
+
+/* ---------- h2 input processing ---------- */
+
+/*
+ * Parse h2 frames from c->in and map HEADERS+END_STREAM onto the existing
+ * dispatch_request() path. Static/proxy/FastCGI/SSE/WS backends are unchanged.
+ */
+int h2_process_input(Conn *c) {
+    size_t consumed = 0;
+    H2Frame frame;
+
+    while (c->in.len - c->parsed > 0) {
+        size_t remaining = c->in.len - c->parsed;
+        int rc = http2_frame_parse(c->h2, c->in.data + c->parsed,
+                                   remaining, &consumed, &frame);
+        if (rc != 0) break;
+        c->parsed += consumed;
+
+        switch (frame.type) {
+        case H2_FRAME_HEADERS:
+            if ((frame.flags & H2_FLAG_END_STREAM) == 0) {
+                /* Request body follows in DATA frames -- not yet wired */
+                continue;
+            }
+            {
+                HHeader hdr[64];
+                size_t hdr_count = 0;
+                if (hpack_decode(&c->h2->hpack, frame.hdr_block,
+                                 frame.hdr_block_len, hdr, 64, &hdr_count) != 0) {
+                    send_error(c, 400);
+                    return 0;
+                }
+                if (hpack_validate_headers((const HHeader*)hdr, hdr_count) != 0) {
+                    send_error(c, 400);
+                    return 0;
+                }
+                memset(&c->req, 0, sizeof(c->req));
+                for (size_t i = 0; i < hdr_count; i++) {
+                    const char *nm = hdr[i].name;
+                    const char *val = hdr[i].value;
+                    if (!nm || !val) continue;
+                    if (strcmp(nm, ":method") == 0) {
+                        c->req.method.p = val;
+                        c->req.method.n = strlen(val);
+                    } else if (strcmp(nm, ":path") == 0) {
+                        c->req.target.p = val;
+                        c->req.target.n = strlen(val);
+                    } else if (strcmp(nm, ":authority") == 0) {
+                        c->req.host.p = val;
+                        c->req.host.n = strlen(val);
+                    } else if (strcmp(nm, ":scheme") == 0) {
+                        c->req.minor = (strcmp(val, "https") == 0);
+                    }
+                }
+                c->req.keep_alive = 1;
+                c->req.body = NULL;
+                c->req.body_len = 0;
+                c->req.header_len = 0;
+                dispatch_request(c);
+                return 0;
+            }
+            break;
+        default:
+            break;
+        }
+    }
     return 0;
 }
 
