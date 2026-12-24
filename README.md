@@ -7,11 +7,12 @@ FastCGI, Node/apps via HTTP reverse proxy or WebSocket tunnel, SSE streaming
 passthrough). Linux-first (epoll + sendfile), with `_WIN32` guards kept for a
 future Windows build.
 
-**Current Status**: Phase 4 (HTTP/2) core multiplexer working end-to-end.
-HTTP/1.1 and HTTP/2 (static, proxy, FastCGI, SSE, large-file streaming, flow
-control, HPACK) are functional with TLS 1.2/1.3, post-quantum cryptography and
-backend offloading; Extended CONNECT WebSocket over h2 and h2 priority/trailer
-extras remain in Phase 4.
+**Current Status**: Phase 4 (HTTP/2) core and Extended CONNECT working.
+HTTP/1.1 and HTTP/2 (static, byte ranges, conditional requests, proxy,
+FastCGI, SSE, large-file streaming, flow control, HPACK, RFC 8441 WebSocket
+tunnels) are functional with TLS 1.2/1.3, post-quantum cryptography and
+backend offloading. Next phases: remaining HTTP/1.1 upload/cache semantics,
+compression (Phase 5), QUIC/HTTP/3 (Phase 6) and hardening/ECH (Phase 7).
 
 ## Build
 
@@ -28,9 +29,9 @@ extras remain in Phase 4.
 
 The default build vendors mbedTLS with a minimal server-only profile (TLS 1.2
 + 1.3, AEAD suites, classical + patched ML-KEM groups) and links it statically
-(binary ~771 KiB unstripped / ~666 KiB stripped, no shared TLS libraries).
+(binary ~779 KiB unstripped / ~674 KiB stripped, no shared TLS libraries).
 `TLS_BACKEND=openssl` drops the vendored archive and links OpenSSL dynamically
-(measured with OpenSSL 4.1.1: ~207 KiB unstripped / ~186 KiB stripped plus
+(measured with OpenSSL 4.1.1: ~220 KiB unstripped / ~198 KiB stripped plus
 `libssl`/`libcrypto`; verified against system OpenSSL 3.0.13 and OpenSSL 4.1.1
 via `OPENSSL_PREFIX`). Both builds implement the same `src/tls_api.h` contract
 and pass the same test suite.
@@ -144,6 +145,38 @@ sent; otherwise `Link:` request headers (if the client sends them) are used.
 If no link hints are available, no empty `103` is sent. A `server { }` block
 can set `early-hints 0` to override an inherited `early-hints 1`. Both
 directives apply on HTTP and HTTPS and survive config `reload`.
+
+### Byte ranges and conditional requests (RFC 9110)
+
+Static files support RFC 9110 conditional requests and byte ranges on both
+HTTP/1.1 and HTTP/2 (and HTTPS):
+
+    Range: bytes=10-99              # single closed range -> 206 Partial Content
+    Range: bytes=500-               # open-ended range (500 .. end)
+    Range: bytes=-1024              # suffix range (last 1024 bytes)
+    Range: bytes=0-99,200-299       # multiple ranges -> multipart/byteranges
+    If-Range: "<etag>"              # apply Range only if validator still matches
+
+- `200` responses advertise `Accept-Ranges: bytes` alongside `ETag` and
+  `Last-Modified`. Partial responses return `206`, exact `Content-Range`,
+  `ETag`/`Last-Modified`, and stream only the selected byte slice (including
+  large streamed files via bounded `pread`/`sendfile` offsets).
+- Valid range sets with overlapping/adjacent ranges are coalesced. A valid
+  `bytes` range set with no satisfiable member (or `start` past EOF) returns
+  `416 Range Not Satisfiable` with `Content-Range: bytes */<size>`. Malformed
+  `Range` syntax, `last-byte-pos < first-byte-pos`, or unknown range units are
+  ignored per spec and serve full `200` content.
+- Preconditions are evaluated in RFC 9110 §13.2.2 order:
+  `If-Match` (strong ETag comparison; weak candidates fail) →
+  `If-Unmodified-Since` (when `If-Match` absent) →
+  `If-None-Match` (weak ETag comparison, `*`, or list → `304` for GET/HEAD) →
+  `If-Modified-Since` (when `If-None-Match` absent). Failed `If-Match` or
+  `If-Unmodified-Since` returns `412 Precondition Failed`. Invalid date
+  validators are ignored per spec; IMF-fixdate plus legacy RFC 850 and
+  asctime date formats are parsed with calendar round-trip validation.
+- `If-Range` accepts a strong entity-tag exact match or an HTTP-date exactly
+  matching `Last-Modified`; a mismatch or `W/` weak tag ignores `Range` and
+  serves full `200` content (never `412`).
 
 ### Multi-site hosting (`server { }` blocks)
 
@@ -389,26 +422,39 @@ errors into unrelated `server { }` blocks.
   (CVE-2023-44487 -> `ENHANCE_YOUR_CALM`). `SETTINGS_HEADER_TABLE_SIZE`
   reduction from peer emits the required table-size update on next response.
 - ✅ **Dispatch integration**: static files (in-memory and large-file
-  `pread`/sendfile-class streaming), HTTP reverse proxy (GET/POST bodies and
-  upstream 4xx/5xx status passthrough), FastCGI (query strings and POST bodies),
-  SSE streaming (`text/event-stream` delivered as live DATA frames without
-  closing the TCP connection afterward) and `103 Early Hints` over h2. Runs
-  across multiple `SO_REUSEPORT` workers and logs `HTTP/2` in request lines.
+  `pread`/sendfile-class streaming, byte ranges and preconditions), HTTP
+  reverse proxy (GET/POST bodies, upstream 4xx/5xx status passthrough and
+  client h2 trailers forwarded upstream as chunked trailers), FastCGI (query
+  strings and POST bodies), SSE streaming (`text/event-stream` delivered as
+  live DATA frames without closing the TCP connection afterward) and
+  `103 Early Hints` over h2. Runs across multiple `SO_REUSEPORT` workers and
+  logs `HTTP/2` in request lines.
+- ✅ **Extended CONNECT WebSocket over HTTP/2 (RFC 8441)**: server advertises
+  `SETTINGS_ENABLE_CONNECT_PROTOCOL = 1`; `CONNECT` + `:protocol = websocket`
+  requests on `ws` routes get HTTP/2 `:status: 200` HEADERS (no HTTP/1 `101`
+  or `Sec-WebSocket-Key` exchange, per RFC 8441 §5) and tunnel RFC 6455 frame
+  bytes inside flow-controlled h2 DATA frames through `src/ws.c` to the same
+  `MFWS/1` backend. Tunnels run **concurrently** with other HTTP/2 requests
+  on the same connection (dedicated epoll tags per tunnel), apply per-stream
+  flow-control backpressure (`WINDOW_UPDATE` withholding), and close on
+  `END_STREAM` (orderly) or `RST_STREAM(CANCEL)` (reset) without disturbing
+  other streams. Reverting `ENABLE_CONNECT_PROTOCOL` 1→0 is rejected per
+  RFC 8441 §3. `ws_create_h2` in `src/ws.c` supports this mode.
+- ✅ **RFC 9218 priority urgency scheduling**: `Priority` header `u=0..7`
+  urgency values are parsed (default urgency 3 per RFC 9218 §4) and READY
+  streams are dispatched in urgency order (lower numeric value first, ties
+  by stream id). Malformed priority values fall back to default.
 - ✅ **Multi-protocol ALPN**: fixed OpenSSL ALPN wire builder length math so
   `tls_alpn h2,http/1.1` builds valid ALPN wire format; `http2 1` with
   `tls_alpn h2,http/1.1` serves both HTTP/2 and HTTP/1.1 on one TLS port.
 
-**Still remaining in Phase 4 (extras/hardening):**
+**Remaining Phase 4 follow-ups (non-core):**
 
-- 🔄 **WebSocket over h2**: RFC 8441 Extended CONNECT (`:protocol = websocket`)
-  through `src/ws.c` (`ENABLE_CONNECT_PROTOCOL` SETTINGS negotiation) — `ws`
-  routes currently answer non-h2 WebSocket upgrades only.
-- 🔄 **Priority & trailers extras**: RFC 9218 `Priority` urgency weighting in
-  response scheduling (headers are parsed and accepted; scheduling is FIFO)
-  and forwarding client h2 trailers upstream as HTTP/1 trailers. Server push
-  is disabled (`PUSH_PROMISE` refused), as recommended by RFC 9113.
-- 🔄 **External conformance suite**: run `h2spec`/`nghttp` interop and full
-  fuzz-lite corpus over the h2 frame/HPACK/CONTINUATION parsers (Phase 7 gate).
+- 🔄 **External conformance & fuzzing**: run `h2spec`/`nghttp` interop and
+  Phase 7 fuzz-lite corpora over HPACK/CONTINUATION/WS tunnel framing. Server
+  push (`PUSH_PROMISE`) is intentionally not implemented (disabled per RFC
+  9113). Priority incremental weighting beyond dispatch-order urgency and
+  upstream FastCGI trailer parameters are minor future polish.
 
 Runnable demo: `examples/http2_demo/` (`sh examples/http2_demo/start.sh`),
 with browser protocol badge and parallel-vs-sequential fetch timings.
@@ -501,8 +547,8 @@ against a server on `127.0.0.1:18091`.
 
 ## Testing
 
-`make test` runs `test/run_tests.sh` (192 checks with the default mbedTLS
-backend, 181 with `TLS_BACKEND=openssl` on OpenSSL 3.0.13, 205 on OpenSSL
+`make test` runs `test/run_tests.sh` (233 checks with the default mbedTLS
+backend, 222 with `TLS_BACKEND=openssl` on OpenSSL 3.0.13, 246 on OpenSSL
 4.1.1 when a PQ-capable OpenSSL 3.5+ CLI is available; the extra checks are
 backend-aware): it starts a Node proxy backend, a
 Python FastCGI responder, the Node WebSocket chat backend and a Python SSE
@@ -533,11 +579,19 @@ verify `tls_alpn h2` fail-closed validation and `early-hints` 103→200 delivery
 and per-site `0` override. HTTP/2 end-to-end tests run curl `--http2`,
 `--http2-prior-knowledge` and HTTPS ALPN h2 (static, 300 KB streaming, proxy
 POST 200 KB and 404 passthrough, FastCGI GET/POST, two workers) plus
-`test/h2_probe.py` (17 wire checks: multiplexed concurrent streams,
+`test/h2_probe.py` (24 wire checks: multiplexed concurrent streams,
 CONTINUATION assembly, receive flow control, HPACK table-shrink and refused-
 stream state sync, concurrent-stream `REFUSED_STREAM`, Rapid Reset /
 CONTINUATION / oversize-frame / invalid-settings / idle-RST / PUSH_PROMISE
-GOAWAY codes, PING/SETTINGS ACKs and SSE-then-next-stream connection reuse).
+GOAWAY codes, PING/SETTINGS ACKs, SSE-then-next-stream connection reuse,
+RFC 9218 priority order, h2 request trailer forwarding to upstream
+`req.trailers`, and RFC 8441 Extended CONNECT WS welcome/ping/pong, WS+HTTP
+multiplexing on one socket, tunnel close/conn reuse, and `RST_STREAM(CANCEL)`).
+`test/http_semantics_probe.py` adds 34 Range/conditional checks (single,
+suffix, open-ended, coalesced and multipart ranges, large-file streaming
+slices, 416/malformed handling, over h2c and TLS-h2; `If-Match` strong vs
+`If-None-Match` weak, `If-Modified-Since`, `If-Unmodified-Since` including
+RFC 850 dates and invalid-date tolerance, precedence matrix, `If-Range`).
 
 The TLS section runs `test/tls_probe.py` against name-vhost HTTPS listeners
 using the fixtures in `test/tls/` (ECDSA alpha, RSA beta, wildcard, encrypted
@@ -674,8 +728,9 @@ at these rates. Idle keep-alive connections are reaped after
   certificate is required yet. `tls_ocsp_staple` is a static DER file
   and is supported on the OpenSSL backend only; the vendored mbedTLS profile
   has no server stapling API and fails closed at startup.
-- WebSocket support is an opaque `ws` byte tunnel: the server does the RFC
-  6455 handshake, but extensions (permessage-deflate), subprotocol
+- WebSocket support is an opaque `ws` frame tunnel: the server handles the
+  HTTP/1.1 upgrade or HTTP/2 RFC 8441 Extended CONNECT, then tunnels frames
+  to the `MFWS/1` backend; extensions (permessage-deflate), subprotocol
   negotiation and frame validation belong to the backend.
 
 ## License
