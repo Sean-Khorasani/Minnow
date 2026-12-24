@@ -1,437 +1,437 @@
+/* HTTP/2 frame codec and connection-level frame state.
+ *
+ * Implements RFC 9113 (HTTP/2, June 2022), plus SETTINGS_ENABLE_CONNECT_PROTOCOL
+ * from RFC 8441 (§3, Extended CONNECT). Frame wire format is RFC 9113 §4:
+ * 9-octet header (24-bit payload length, 8-bit type, 8-bit flags, 31-bit
+ * stream identifier). Implements payload framing for all RFC 9113 frame
+ * types, connection stream-id and length validation, SETTINGS pair
+ * application, connection-level flow-control accounting and strict error
+ * reporting (H2Frame return contract: 1 parsed, 0 incomplete, -1 error).
+ * Outbound builders serialize HEADERS/CONTINUATION, SETTINGS, PING, RST_STREAM,
+ * GOAWAY and WINDOW_UPDATE frames. HPACK coding lives in src/hpack.c (RFC 7541).
+ */
+#define _GNU_SOURCE
 #include "http2.h"
+
 #include <stdlib.h>
 #include <string.h>
 
-/* Frame header: 9 bytes (RFC 9113 §6.2).
- * byte0-2: Length (24 bits, big-endian).  Max 16383.
- * byte3:    Type    (8 bits).
- * byte4:    Flags     (8 bits).
- * byte5-8:  StreamID  (31 bits, bit31 reserved for future use).
- *
- * Frame payload: exactly frame_len-9 bytes.
- * Some frame types interpret or strip padding etc.
- *
- * Default max frame size per RFC 9113 §6.5.2: 16384.
- */
-#define MAX_FRAME_SIZE 16384
-
-/* ----- h2 connection state (opaque) ----- */
-/* Struct defined in http2.h. */
-/* ----- helpers ----- */
-
-/* Read 24-bit length from data[0..2] */
-static uint32_t frame_len_from_header(const char *h) {
-    return ((uint32_t)(unsigned char)h[0] << 16) |
-           ((uint32_t)(unsigned char)h[1] << 8) |
-           ((uint32_t)(unsigned char)h[2]);
+static uint32_t read_be24(const uint8_t *p) {
+    return ((uint32_t)p[0] << 16) | ((uint32_t)p[1] << 8) | p[2];
 }
 
-/* Read frame header; set *out_len, *out_type, *out_flags, *out_stream_id.
- * Returns -1 on error (incomplete, bad length). */
-static int parse_frame_header(const char *data, size_t len,
-                              uint32_t *out_len, uint8_t *out_type,
-                              uint8_t *out_flags, uint32_t *out_stream_id)
-{
-    if (len < 9) return -1;
-    *out_len  = frame_len_from_header(data);
-    if (*out_len > MAX_FRAME_SIZE || *out_len == 0) return -1;
-    *out_type = (uint8_t)data[3];
-    *out_flags = (uint8_t)data[4];
-    *out_stream_id = ((uint32_t)(unsigned char)data[5] << 24) |
-                     ((uint32_t)(unsigned char)data[6] << 16) |
-                     ((uint32_t)(unsigned char)data[7] << 8) |
-                     ((uint32_t)(unsigned char)data[8]);
+static uint32_t read_be31(const uint8_t *p) {
+    return ((uint32_t)(p[0] & 0x7fu) << 24) | ((uint32_t)p[1] << 16) |
+           ((uint32_t)p[2] << 8) | p[3];
+}
+
+static uint32_t read_be32(const uint8_t *p) {
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
+           ((uint32_t)p[2] << 8) | p[3];
+}
+
+static void put_be24(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)((v >> 16) & 0xffu);
+    p[1] = (uint8_t)((v >> 8) & 0xffu);
+    p[2] = (uint8_t)(v & 0xffu);
+}
+
+static void put_be16(uint8_t *p, uint16_t v) {
+    p[0] = (uint8_t)(v >> 8);
+    p[1] = (uint8_t)(v & 0xffu);
+}
+
+static void put_be32(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)((v >> 24) & 0xffu);
+    p[1] = (uint8_t)((v >> 16) & 0xffu);
+    p[2] = (uint8_t)((v >> 8) & 0xffu);
+    p[3] = (uint8_t)(v & 0xffu);
+}
+
+static void put_be31(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)((v >> 24) & 0x7fu);
+    p[1] = (uint8_t)((v >> 16) & 0xffu);
+    p[2] = (uint8_t)((v >> 8) & 0xffu);
+    p[3] = (uint8_t)(v & 0xffu);
+}
+
+static int set_err(H2Conn *h2, uint32_t code, uint32_t stream_id, int is_stream) {
+    h2->last_error = code;
+    h2->err_stream_id = stream_id;
+    h2->err_is_stream = is_stream;
+    return -1;
+}
+
+static int parse_priority_fields(const uint8_t *p, H2Frame *out) {
+    uint32_t dep = read_be31(p);
+    out->priority_exclusive = (p[0] & 0x80u) != 0;
+    out->priority_dep = dep;
+    out->priority_weight = p[4];
+    if (dep == out->stream_id) return -1; /* self-dependency */
     return 0;
 }
 
-/* ----- payload / type helpers ----- */
-
-static int head_bool(uint8_t flags, uint8_t bit) { return (flags & bit) != 0; }
-
-/* --- DATA frame (0x0) ---
- * Flags: END_STREAM(0x1), PADDED(0x8).
- * If PADDED: 1 byte pad_len followed by pad_len bytes of padding.
- * Payload after padding is the data to deliver. */
-static int parse_data(const char *payload, size_t plen,
-                      uint8_t flags, H2Frame *out)
-{
-    if (head_bool(flags, 0x08)) { /* PADDED */
-        if (plen < 1) return -1;
-        out->pad_len = (size_t)(unsigned char)payload[0];
-        if (out->pad_len + 1 > plen) return -1;
-        out->data = payload + 1;
-        out->data_len = plen - 1 - out->pad_len;
-        out->padded = 1;
-    } else {
-        out->data = payload;
-        out->data_len = plen;
-        out->padded = 0;
-    }
-    out->end_stream = head_bool(flags, 0x01);
-    out->end_headers = 0;
-    return 0;
-}
-
-static int parse_headers(const char *payload, size_t plen,
-                         uint8_t flags, const Hpack *hpack, H2Frame *out)
-{
-    (void)hpack;  /* unused for now */
-    out->end_stream = head_bool(flags, 0x01);
-    out->end_headers = head_bool(flags, 0x04);
-    out->padded = head_bool(flags, 0x08);
-    if (out->padded) {
-        if (plen < 1) return -1;
-        out->pad_len = (size_t)(unsigned char)payload[0];
-        if (out->pad_len + 1 > plen) return -1;
-        out->hdr_block = payload + 1;
-        out->hdr_block_len = plen - 1 - out->pad_len;
-    } else {
-        out->hdr_block = payload;
-        out->hdr_block_len = plen;
-        out->pad_len = 0;
-    }
-
-    /* Optional: validate header block via HPACK if hpack is provided.
-     * For now, just copy bytes into output; full decode is a later step. */
-    out->payload = (const char *)payload;
-    out->payload_len = plen;
-    return 0;
-}
-
-/* --- PRIORITY frame (0x2) ---
- * Payload: 1 byte (exclusive(1)+weight(7)) + 4 bytes padding (fixed).
- * Actually PRIORITY payload is exactly 5 bytes:
- *   byte 0: weight (low 7 bits) and exclusive flag (high 1 bit)
- *   bytes 1-4: stream identifier of the dependent stream (big-endian) --
- *              Actually RFC: "The exclusive flag and the weight are encoded
- *               as a 1-byte integer. The weight is an integer from 1 to 256."
- *              Then "the Stream Dependency identifier (4 bytes big-endian)."
- * But the "dependency" and weight combine. For simplicity we extract weight
- * and ignore stream dependency. */
-static int parse_priority(const char *payload, size_t plen,
-                          uint8_t flags, H2Frame *out)
-{
-    (void)flags;  /* unused for now */
-    if (plen != 5) return -1; /* exactly 5 bytes */
-    uint8_t exclusive = (uint8_t)payload[0] >> 7;
-    (void)exclusive;  /* unused for now */
-    uint8_t weight = (uint8_t)payload[0] & 0x7F;
-    out->setting_id = (uint16_t)weight;
-    out->setting_value = (uint32_t)(unsigned char)payload[1]<<24 |
-                        (unsigned char)payload[2]<<16 |
-                        (unsigned char)payload[3]<<8  |
-                        (unsigned char)payload[4];
-    out->payload = payload;
-    out->payload_len = plen;
-    out->end_stream = 0;
-    out->end_headers = 0;
-    out->padded = 0;
-    return 0;
-}
-
-/* --- RST_STREAM frame (0x3) ---
- * Payload: 4 bytes (32-bit unsigned error code). Stream ID must not be 0. */
-static int parse_rst_stream(const char *payload, size_t plen,
-                            uint8_t flags, H2Frame *out)
-{
-    (void)flags;  /* unused for now */
-    if (plen != 4) return -1;
-    out->goaway_error = (uint32_t)(unsigned char)payload[0]<<24 |
-                        (unsigned char)payload[1]<<16 |
-                        (unsigned char)payload[2]<<8  |
-                        (unsigned char)payload[3];
-    out->payload = payload;
-    out->payload_len = plen;
-    out->end_stream = 0;
-    out->end_headers = 0;
-    return 0;
-}
-
-/* --- SETTINGS frame (0x4) ---
- * Payload: zero or more SETTINGS pairs. Each pair:
- *   ID (16-bit unsigned, most significant byte first) and
- *   Value (32-bit unsigned, most significant byte first).
- * The ACK flag (bit 0) indicates that the frame is an acknowledgment.
- * If ACK is set, payload must be empty. */
-static int parse_settings(const char *payload, size_t plen,
-                          uint8_t flags, struct H2Conn *h2, H2Frame *out)
-{
-    (void)h2;  /* unused for now */
-    out->ack = head_bool(flags, H2_FLAG_ACK);
-    if (out->ack) {
-        if (plen != 0) return -1; /* ACK must have empty payload */
-        out->payload = payload;
-        out->payload_len = 0;
-        out->setting_id = 0;
-        out->setting_value = 0;
+static int apply_settings_pair(H2Conn *h2, uint16_t id, uint32_t val) {
+    switch (id) {
+    case H2_SETTINGS_HEADER_TABLE_SIZE: {
+        size_t old_max = hpack_table_max_size(&h2->hpack_enc);
+        h2->peer_header_table_size = val;
+        hpack_set_max_table_size(&h2->hpack_enc, val);
+        if (hpack_table_max_size(&h2->hpack_enc) < old_max)
+            h2->enc_table_size_dirty = 1;
         return 0;
     }
-    /* Validate that we have at least one SETTINGS pair (header table size) */
-    if (plen == 0) return -1;
-    /* Parse first pair: id = bytes 0-1, value = bytes 2-5 */
-    if (plen < 6) return -1;
-    out->setting_id = ((uint16_t)(unsigned char)payload[0] << 8) |
-                      (uint16_t)(unsigned char)payload[1];
-    out->setting_value = ((uint32_t)(unsigned char)payload[2] << 24) |
-                         ((uint32_t)(unsigned char)payload[3] << 16) |
-                         ((uint32_t)(unsigned char)payload[4] << 8)  |
-                         (uint32_t)(unsigned char)payload[5];
-    out->payload = payload;
-    out->payload_len = plen;
-    out->end_stream = 0;
-    out->end_headers = 0;
-    return 0;
-}
-
-/* --- PUSH_PROMISE (0x5) --- never sent server-side; ignore. */
-static int __attribute__((unused)) parse_push_promise(const char *payload, size_t plen,
-                              uint8_t flags, struct H2Conn *h2, H2Frame *out)
-{
-    (void)payload; (void)plen; (void)flags; (void)h2;
-    /* stub */
-    out->payload = payload;
-    out->payload_len = plen;
-    out->end_stream = 0;
-    out->end_headers = 0;
-    out->ack = 0;
-    return 0;
-}
-
-/* --- PING frame (0x6) ---
- * Payload: 8 bytes of opaque data.
- * Flags: ACK(0x1). If ACK is set, payload must be exactly 8 bytes.
- * If ACK is not set, payload may be 8 bytes and the receiver should
- * respond with an ACK immediately. */
-static int parse_ping(const char *payload, size_t plen,
-                      uint8_t flags, struct H2Conn *h2, H2Frame *out)
-{
-    (void)flags; (void)h2;  /* unused for now */
-    out->ack = head_bool(flags, H2_FLAG_ACK);
-    if (!out->ack && plen != 8) {
-        /* Non-ACK ping should have 8 bytes; reject if not. */
+    case H2_SETTINGS_ENABLE_PUSH:
+        /* RFC 9113 §6.5.2: server MUST treat ENABLE_PUSH from client as
+         * connection error PROTOCOL_ERROR. */
         return -1;
+    case H2_SETTINGS_MAX_CONCURRENT_STREAMS:
+        h2->peer_max_concurrent_streams = val;
+        return 0;
+    case H2_SETTINGS_INITIAL_WINDOW_SIZE: {
+        int64_t delta;
+        if (val > H2_MAX_WINDOW_SIZE) return 1; /* FLOW_CONTROL_ERROR */
+        delta = (int64_t)val - (int64_t)h2->peer_initial_window_size;
+        h2->peer_initial_window_size = val;
+        h2->stream_window_delta += delta;
+        return 0;
     }
-    if (out->ack && plen != 8) {
-        /* ACK ping with non-8 payload is error. */
-        return -1;
-    }
-    out->payload = payload;
-    out->payload_len = plen;
-    out->end_stream = 0;
-    out->end_headers = 0;
-    return 0;
-}
-
-/* --- GOAWAY frame (0x7) ---
- * Payload: last_stream_id (31 bits) + error_code (32 bits) +
- *          optional debug data (variable length).
- * Stream ID in GOAWAY frame must be 0. */
-static int parse_goaway(const char *payload, size_t plen,
-                        uint8_t flags, struct H2Conn *h2, H2Frame *out)
-{
-    (void)flags; (void)h2;  /* unused for now */
-    if (plen < 8) return -1; /* last_stream_id(4) + error_code(4) */
-    out->goaway_last_stream = ((uint32_t)(unsigned char)payload[0] << 24) |
-                              ((uint32_t)(unsigned char)payload[1] << 16) |
-                              ((uint32_t)(unsigned char)payload[2] << 8)  |
-                              ((uint32_t)(unsigned char)payload[3]);
-    out->goaway_error = ((uint32_t)(unsigned char)payload[4] << 24) |
-                        ((uint32_t)(unsigned char)payload[5] << 16) |
-                        ((uint32_t)(unsigned char)payload[6] << 8)  |
-                        ((uint32_t)(unsigned char)payload[7]);
-    out->goaway_last_stream &= 0x7FFFFFFF; /* clear reserved bit 31 */
-    out->payload = payload + 8;
-    out->payload_len = plen - 8;
-    out->end_stream = 0;
-    out->end_headers = 0;
-    return 0;
-}
-
-/* --- WINDOW_UPDATE frame (0x8) ---
- * Payload: 4 bytes (32-bit window size increment).
- * The first bit of the first byte is reserved and ignored.
- * The remaining 31 bits encode the window size increment (must be > 0). */
-static int parse_window_update(const char *payload, size_t plen,
-                               uint8_t flags, struct H2Conn *h2, H2Frame *out)
-{
-    (void)flags; (void)h2;  /* unused for now */
-    if (plen != 4) return -1;
-    uint32_t incr = ((uint32_t)(unsigned char)payload[0] & 0x7F) << 24 |
-                    ((uint32_t)(unsigned char)payload[1] << 16) |
-                    ((uint32_t)(unsigned char)payload[2] << 8)  |
-                    (uint32_t)(unsigned char)payload[3];
-    if (incr == 0) return -1; /* zero increment is error */
-    out->payload = payload;
-    out->payload_len = plen;
-    out->end_stream = 0;
-    out->end_headers = 0;
-    return 0;
-}
-
-/* --- CONTINUATION frame (0x9) ---
- * Flags: END_HEADERS(0x4).
- * Must be preceded by a HEADERS or CONTINUATION frame on the same stream.
- * The stream's END_HEADERS flag must not have been set on the preceding
- * frame. If it has, PROTOCOL_ERROR. */
-static int parse_continuation(const char *payload, size_t plen,
-                              uint8_t flags, const Hpack *hpack, struct H2Conn *h2, H2Frame *out)
-{
-    (void)flags; (void)hpack; (void)h2;  /* unused for now */
-    out->end_headers = head_bool(flags, H2_FLAG_END_HEADERS);
-    out->hdr_block = payload;
-    out->hdr_block_len = plen;
-    out->end_stream = 0;
-    out->padded = 0;
-    out->pad_len = 0;
-    out->payload = payload;
-    out->payload_len = plen;
-    return 0;
-}
-
-/* ----- main frame parser entry point ----- */
-
-int http2_frame_parse(struct H2Conn *h2, const char *data, size_t len,
-                      size_t *consumed, H2Frame *out)
-{
-    *consumed = 0;
-
-    /* Need at least 9-byte header */
-    if (len < 9) return -1;  /* incomplete */
-
-    uint32_t frame_len;
-    uint8_t frame_type, frame_flags;
-    uint32_t stream_id;
-    if (parse_frame_header(data, len, &frame_len, &frame_type, &frame_flags, &stream_id) != 0)
-        return -1;
-
-    size_t payload_len = frame_len - 9;  /* after 9-byte header */
-    if (payload_len > len - 9) return -1;  /* more payload than input */
-
-    const char *payload = data + 9;
-
-    /* Initialize output */
-    out->type = frame_type;
-    out->flags = frame_flags;
-    out->stream_id = stream_id;
-    out->payload = payload;
-    out->payload_len = payload_len;
-    out->end_stream = 0;
-    out->end_headers = 0;
-    out->ack = 0;
-    out->padded = 0;
-    out->pad_len = 0;
-    out->data = NULL;
-    out->data_len = 0;
-    out->hdr_block = NULL;
-    out->hdr_block_len = 0;
-    out->setting_id = 0;
-    out->setting_value = 0;
-    out->goaway_last_stream = 0;
-    out->goaway_error = 0;
-
-    /* Validate stream_id per frame type */
-    /* RST_STREAM/PING/SETTINGS/GOAWAY must have stream_id == 0 */
-    if ((frame_type == H2_FRAME_RST_STREAM || frame_type == H2_FRAME_PING ||
-         frame_type == H2_FRAME_SETTINGS || frame_type == H2_FRAME_GOAWAY) &&
-        stream_id != 0) {
-        return -1;  /* PROTOCOL_ERROR */
-    }
-    /* DATA/HEADERS/PRIORITY/RST_STREAM/CONTINUATION must have stream_id != 0 */
-    if ((frame_type == H2_FRAME_DATA || frame_type == H2_FRAME_HEADERS ||
-         frame_type == H2_FRAME_PRIORITY || frame_type == H2_FRAME_RST_STREAM ||
-         frame_type == H2_FRAME_CONTINUATION) && stream_id == 0) {
-        return -1;
-    }
-
-    /* Process by frame type */
-    switch (frame_type) {
-    case H2_FRAME_DATA: {
-        if (parse_data(payload, payload_len, frame_flags, out) != 0)
+    case H2_SETTINGS_MAX_FRAME_SIZE:
+        if (val < H2_DEFAULT_MAX_FRAME_SIZE || val > H2_MAX_FRAME_SIZE_LIMIT)
             return -1;
-        break;
-    }
-    case H2_FRAME_HEADERS: {
-        /* For HEADERS, we pass hpack table for index lookup if needed.
-         * Currently we just expose the header block slice. */
-        if (parse_headers(payload, payload_len, frame_flags, &h2->hpack, out) != 0)
-            return -1;
-        break;
-    }
-    case H2_FRAME_PRIORITY: {
-        if (parse_priority(payload, payload_len, frame_flags, out) != 0)
-            return -1;
-        break;
-    }
-    case H2_FRAME_RST_STREAM: {
-        if (parse_rst_stream(payload, payload_len, frame_flags, out) != 0)
-            return -1;
-        break;
-    }
-    case H2_FRAME_SETTINGS: {
-        if (parse_settings(payload, payload_len, frame_flags, h2, out) != 0)
-            return -1;
-        break;
-    }
-    case H2_FRAME_PUSH_PROMISE: {
-        /* Not sent server-side, just record payload */
-        out->payload = payload;
-        out->payload_len = payload_len;
-        break;
-    }
-    case H2_FRAME_PING: {
-        if (parse_ping(payload, payload_len, frame_flags, h2, out) != 0)
-            return -1;
-        break;
-    }
-    case H2_FRAME_GOAWAY: {
-        if (parse_goaway(payload, payload_len, frame_flags, h2, out) != 0)
-            return -1;
-        break;
-    }
-    case H2_FRAME_WINDOW_UPDATE: {
-        if (parse_window_update(payload, payload_len, frame_flags, h2, out) != 0)
-            return -1;
-        break;
-    }
-    case H2_FRAME_CONTINUATION: {
-        if (parse_continuation(payload, payload_len, frame_flags, &h2->hpack, h2, out) != 0)
-            return -1;
-        break;
-    }
+        h2->peer_max_frame_size = val;
+        return 0;
+    case H2_SETTINGS_MAX_HEADER_LIST_SIZE:
+        h2->peer_max_header_list_size = val;
+        return 0;
+    case H2_SETTINGS_ENABLE_CONNECT_PROTOCOL:
+        if (val > 1) return -1;
+        h2->peer_enable_connect_protocol = (int)val;
+        return 0;
     default:
-        return -1;  /* unknown frame type -> protocol error */
+        /* Unknown settings MUST be ignored (RFC 9113 §6.5.2). */
+        return 0;
     }
-
-    *consumed = 9 + payload_len;
-    return 0;
 }
 
-/* ----- preface detection ----- */
+int http2_frame_parse(struct H2Conn *h2, const uint8_t *data, size_t len,
+                      size_t *consumed, H2Frame *out) {
+    uint32_t plen, stream_id;
+    uint8_t type, flags;
+    const uint8_t *payload;
+    size_t total;
 
-int http2_preface_partial(const char *data, size_t len) {
-    if (len < H2_PREFACE_LEN) return 0;
-    if (memcmp(data, H2_PREFACE, H2_PREFACE_LEN) != 0)
-        return -1;
+    if (!consumed || !out) return -1;
+    *consumed = 0;
+    if (!h2 || !data) return -1;
+    if (len < H2_FRAME_HEADER_LEN) return 0; /* incomplete header */
+
+    plen = read_be24(data);
+    type = data[3];
+    flags = data[4];
+    stream_id = ((uint32_t)(data[5] & 0x7fu) << 24) | ((uint32_t)data[6] << 16) |
+                ((uint32_t)data[7] << 8) | data[8];
+
+    /* Enforce our advertised max frame size immediately on header receipt. */
+    if (plen > h2->local_max_frame_size || plen > H2_MAX_FRAME_SIZE_LIMIT)
+        return set_err(h2, H2_ERR_FRAME_SIZE_ERROR, 0, 0);
+
+    total = H2_FRAME_HEADER_LEN + (size_t)plen;
+    if (len < total) return 0; /* incomplete payload */
+
+    memset(out, 0, sizeof(*out));
+    out->type = type;
+    out->flags = flags;
+    out->stream_id = stream_id;
+    out->payload = data + H2_FRAME_HEADER_LEN;
+    out->payload_len = plen;
+    payload = out->payload;
+    h2->stream_window_delta = 0;
+
+    switch (type) {
+    case H2_FRAME_DATA:
+        if (stream_id == 0) return set_err(h2, H2_ERR_PROTOCOL_ERROR, 0, 0);
+        out->end_stream = (flags & H2_FLAG_END_STREAM) != 0;
+        if (flags & H2_FLAG_PADDED) {
+            size_t pad;
+            if (plen < 1) return set_err(h2, H2_ERR_PROTOCOL_ERROR, 0, 0);
+            pad = payload[0];
+            if (pad + 1 > plen) return set_err(h2, H2_ERR_PROTOCOL_ERROR, 0, 0);
+            out->padded = 1;
+            out->pad_len = pad;
+            out->data = payload + 1;
+            out->data_len = plen - 1 - pad;
+        } else {
+            out->data = payload;
+            out->data_len = plen;
+        }
+        break;
+
+    case H2_FRAME_HEADERS: {
+        size_t off = 0, pad = 0;
+        if (stream_id == 0) return set_err(h2, H2_ERR_PROTOCOL_ERROR, 0, 0);
+        out->end_stream = (flags & H2_FLAG_END_STREAM) != 0;
+        out->end_headers = (flags & H2_FLAG_END_HEADERS) != 0;
+        if (flags & H2_FLAG_PADDED) {
+            if (plen < 1) return set_err(h2, H2_ERR_PROTOCOL_ERROR, 0, 0);
+            out->padded = 1;
+            pad = payload[0];
+            out->pad_len = pad;
+            off = 1;
+        }
+        if (flags & H2_FLAG_PRIORITY) {
+            if (plen - off < 5 || pad > plen - off - 5)
+                return set_err(h2, H2_ERR_PROTOCOL_ERROR, 0, 0);
+            if (parse_priority_fields(payload + off, out))
+                return set_err(h2, H2_ERR_PROTOCOL_ERROR, 0, 0);
+            off += 5;
+        }
+        if (off + pad > plen) return set_err(h2, H2_ERR_PROTOCOL_ERROR, 0, 0);
+        out->hdr_block = payload + off;
+        out->hdr_block_len = plen - off - pad;
+        break;
+    }
+
+    case H2_FRAME_PRIORITY:
+        if (stream_id == 0) return set_err(h2, H2_ERR_PROTOCOL_ERROR, 0, 0);
+        if (plen != 5) return set_err(h2, H2_ERR_FRAME_SIZE_ERROR, 0, 0);
+        if (parse_priority_fields(payload, out))
+            return set_err(h2, H2_ERR_PROTOCOL_ERROR, 0, 0);
+        break;
+
+    case H2_FRAME_RST_STREAM:
+        if (stream_id == 0) return set_err(h2, H2_ERR_PROTOCOL_ERROR, 0, 0);
+        if (plen != 4) return set_err(h2, H2_ERR_FRAME_SIZE_ERROR, 0, 0);
+        out->error_code = read_be32(payload);
+        break;
+
+    case H2_FRAME_SETTINGS: {
+        size_t i;
+        if (stream_id != 0) return set_err(h2, H2_ERR_PROTOCOL_ERROR, 0, 0);
+        out->ack = (flags & H2_FLAG_ACK) != 0;
+        if (out->ack) {
+            if (plen != 0) return set_err(h2, H2_ERR_FRAME_SIZE_ERROR, 0, 0);
+            if (h2->settings_ack_pending) h2->settings_ack_pending--;
+            break;
+        }
+        if (plen % 6 != 0) return set_err(h2, H2_ERR_FRAME_SIZE_ERROR, 0, 0);
+        for (i = 0; i < plen; i += 6) {
+            uint16_t id = (uint16_t)((payload[i] << 8) | payload[i + 1]);
+            uint32_t val = read_be32(payload + i + 2);
+            int rc;
+            if (i == 0) {
+                out->setting_id = id;
+                out->setting_value = val;
+            }
+            rc = apply_settings_pair(h2, id, val);
+            if (rc < 0) return set_err(h2, H2_ERR_PROTOCOL_ERROR, 0, 0);
+            if (rc > 0) return set_err(h2, H2_ERR_FLOW_CONTROL_ERROR, 0, 0);
+        }
+        h2->settings_received = 1;
+        h2->settings_ack_pending++;
+        break;
+    }
+
+    case H2_FRAME_PUSH_PROMISE:
+        /* Server MUST NOT receive PUSH_PROMISE (RFC 9113 §6.6). */
+        if (stream_id == 0) return set_err(h2, H2_ERR_PROTOCOL_ERROR, 0, 0);
+        return set_err(h2, H2_ERR_PROTOCOL_ERROR, 0, 0);
+
+    case H2_FRAME_PING:
+        if (stream_id != 0) return set_err(h2, H2_ERR_PROTOCOL_ERROR, 0, 0);
+        if (plen != 8) return set_err(h2, H2_ERR_FRAME_SIZE_ERROR, 0, 0);
+        out->ack = (flags & H2_FLAG_ACK) != 0;
+        break;
+
+    case H2_FRAME_GOAWAY:
+        if (stream_id != 0) return set_err(h2, H2_ERR_PROTOCOL_ERROR, 0, 0);
+        if (plen < 8) return set_err(h2, H2_ERR_FRAME_SIZE_ERROR, 0, 0);
+        out->goaway_last_stream = read_be31(payload);
+        out->error_code = read_be32(payload + 4);
+        h2->goaway_received = 1;
+        h2->goaway_last_stream_id = out->goaway_last_stream;
+        break;
+
+    case H2_FRAME_WINDOW_UPDATE: {
+        uint32_t incr;
+        if (plen != 4) return set_err(h2, H2_ERR_FRAME_SIZE_ERROR, 0, 0);
+        incr = read_be31(payload);
+        out->window_increment = incr;
+        if (incr == 0)
+            return set_err(h2, H2_ERR_PROTOCOL_ERROR, stream_id, stream_id != 0);
+        if (stream_id == 0) {
+            if ((uint64_t)h2->connection_window + incr > H2_MAX_WINDOW_SIZE)
+                return set_err(h2, H2_ERR_FLOW_CONTROL_ERROR, 0, 0);
+            h2->connection_window += incr;
+        }
+        break;
+    }
+
+    case H2_FRAME_CONTINUATION:
+        if (stream_id == 0) return set_err(h2, H2_ERR_PROTOCOL_ERROR, 0, 0);
+        out->end_headers = (flags & H2_FLAG_END_HEADERS) != 0;
+        out->hdr_block = payload;
+        out->hdr_block_len = plen;
+        break;
+
+    default:
+        /* Unknown frame types MUST be ignored (RFC 9113 §4.1). */
+        break;
+    }
+
+    *consumed = total;
     return 1;
 }
 
-/* ----- h2 connection creation/destruction ----- */
+unsigned http2_last_error(const struct H2Conn *h2) {
+    return h2 ? h2->last_error : 0;
+}
+
+int http2_preface_partial(const uint8_t *data, size_t len) {
+    size_t n;
+    if (!data && len) return -1;
+    n = len < H2_PREFACE_LEN ? len : H2_PREFACE_LEN;
+    if (n && memcmp(data, H2_PREFACE, n) != 0) return -1;
+    return len >= H2_PREFACE_LEN ? 1 : 0;
+}
 
 struct H2Conn *http2_conn_create(unsigned max_streams, size_t max_header_list) {
     struct H2Conn *h2 = calloc(1, sizeof(*h2));
     if (!h2) return NULL;
-    h2->max_streams = max_streams;
-    h2->max_header_list = max_header_list;
-    h2->connection_window = 65535; /* default connection flow-control window */
+    h2->max_streams = max_streams ? max_streams : 100;
+    h2->max_header_list = max_header_list ? max_header_list : 65536;
+    h2->local_max_frame_size = H2_DEFAULT_MAX_FRAME_SIZE;
+    h2->peer_initial_window_size = H2_DEFAULT_WINDOW_SIZE;
+    h2->peer_max_frame_size = H2_DEFAULT_MAX_FRAME_SIZE;
+    h2->peer_max_concurrent_streams = UINT32_MAX;
+    h2->peer_header_table_size = 4096;
+    h2->peer_max_header_list_size = 0;
+    h2->connection_window = H2_DEFAULT_WINDOW_SIZE;
+    h2->recv_connection_window = H2_DEFAULT_WINDOW_SIZE;
+    h2->goaway_last_stream_id = 0x7fffffffu;
+    hpack_init(&h2->hpack, 4096);         /* our SETTINGS_HEADER_TABLE_SIZE */
+    hpack_init(&h2->hpack_enc, 4096);     /* peer default 4096 */
     return h2;
 }
 
 void http2_conn_destroy(struct H2Conn *h2) {
-    if (h2) free(h2);
+    if (!h2) return;
+    hpack_destroy(&h2->hpack);
+    hpack_destroy(&h2->hpack_enc);
+    free(h2);
 }
 
-/* ----- last error ----- */
+/* ---------- outbound frame builders ---------- */
 
-unsigned http2_last_error(const struct H2Conn *h2) {
-    return h2 ? h2->last_error : 0;
+int http2_pack_frame(Buffer *out, uint8_t type, uint8_t flags,
+                     uint32_t stream_id, const void *payload, size_t len) {
+    uint8_t hdr[H2_FRAME_HEADER_LEN];
+    if (!out || len > H2_MAX_FRAME_SIZE_LIMIT || (stream_id & 0x80000000u))
+        return -1;
+    put_be24(hdr, (uint32_t)len);
+    hdr[3] = type;
+    hdr[4] = flags;
+    hdr[5] = (uint8_t)((stream_id >> 24) & 0x7fu);
+    hdr[6] = (uint8_t)((stream_id >> 16) & 0xffu);
+    hdr[7] = (uint8_t)((stream_id >> 8) & 0xffu);
+    hdr[8] = (uint8_t)(stream_id & 0xffu);
+    if (buffer_append(out, hdr, sizeof(hdr))) return -1;
+    if (len && !payload) return -1;
+    return len ? buffer_append(out, payload, len) : 0;
+}
+
+int http2_pack_settings(Buffer *out, const uint16_t *ids,
+                        const uint32_t *values, size_t count) {
+    Buffer payload = {0};
+    size_t i;
+    int rc;
+    if (!out || count > (H2_DEFAULT_MAX_FRAME_SIZE / 6) || (count && !ids))
+        return -1;
+    for (i = 0; i < count; i++) {
+        uint8_t pair[6];
+        put_be16(pair, ids[i]);
+        put_be32(pair + 2, values[i]);
+        if (buffer_append(&payload, pair, sizeof(pair))) {
+            buffer_free(&payload);
+            return -1;
+        }
+    }
+    rc = http2_pack_frame(out, H2_FRAME_SETTINGS, 0, 0, payload.data, payload.len);
+    buffer_free(&payload);
+    return rc;
+}
+
+int http2_pack_ping(Buffer *out, int ack, const uint8_t payload[8]) {
+    if (!payload) return -1;
+    return http2_pack_frame(out, H2_FRAME_PING, ack ? H2_FLAG_ACK : 0, 0,
+                            payload, 8);
+}
+
+int http2_pack_rst_stream(Buffer *out, uint32_t stream_id, uint32_t error_code) {
+    uint8_t buf[4];
+    put_be32(buf, error_code);
+    return http2_pack_frame(out, H2_FRAME_RST_STREAM, 0, stream_id, buf, 4);
+}
+
+int http2_pack_goaway(Buffer *out, uint32_t last_stream_id,
+                      uint32_t error_code, const char *debug, size_t debug_len) {
+    Buffer payload = {0};
+    uint8_t hdr[8];
+    int rc;
+    if (debug_len > H2_DEFAULT_MAX_FRAME_SIZE - 8) return -1;
+    put_be31(hdr, last_stream_id);
+    hdr[0] = (uint8_t)(((last_stream_id & 0x7fffffffu) >> 24));
+    put_be32(hdr + 4, error_code);
+    if (buffer_append(&payload, hdr, 8) ||
+        (debug_len && buffer_append(&payload, debug, debug_len))) {
+        buffer_free(&payload);
+        return -1;
+    }
+    rc = http2_pack_frame(out, H2_FRAME_GOAWAY, 0, 0, payload.data, payload.len);
+    buffer_free(&payload);
+    return rc;
+}
+
+int http2_pack_window_update(Buffer *out, uint32_t stream_id, uint32_t increment) {
+    uint8_t buf[4];
+    if (increment == 0 || increment > H2_MAX_WINDOW_SIZE) return -1;
+    put_be31(buf, increment);
+    buf[0] = (uint8_t)((increment >> 24) & 0x7fu);
+    return http2_pack_frame(out, H2_FRAME_WINDOW_UPDATE, 0, stream_id, buf, 4);
+}
+
+int http2_pack_headers(Hpack *enc, Buffer *out, uint32_t stream_id,
+                       int end_stream, const HpackField *fields,
+                       size_t field_count, size_t max_frame_size,
+                       int use_huffman) {
+    Buffer block = {0};
+    size_t off = 0;
+    int first = 1, rc = -1;
+    if (!enc || !out || stream_id == 0 || (stream_id & 0x80000000u)) return -1;
+    if (max_frame_size < H2_DEFAULT_MAX_FRAME_SIZE)
+        max_frame_size = H2_DEFAULT_MAX_FRAME_SIZE;
+    if (max_frame_size > H2_MAX_FRAME_SIZE_LIMIT)
+        max_frame_size = H2_MAX_FRAME_SIZE_LIMIT;
+    if (hpack_encode(&block, enc, fields, field_count, use_huffman)) {
+        buffer_free(&block);
+        return -1;
+    }
+    while (first || off < block.len) {
+        size_t n = block.len - off;
+        uint8_t flags = 0;
+        uint8_t type = first ? H2_FRAME_HEADERS : H2_FRAME_CONTINUATION;
+        if (n > max_frame_size) n = max_frame_size;
+        if (first && end_stream) flags |= H2_FLAG_END_STREAM;
+        if (off + n == block.len) flags |= H2_FLAG_END_HEADERS;
+        if (http2_pack_frame(out, type, flags, stream_id,
+                             block.data ? block.data + off : NULL, n))
+            goto done;
+        off += n;
+        first = 0;
+    }
+    rc = 0;
+
+done:
+    buffer_free(&block);
+    return rc;
 }
