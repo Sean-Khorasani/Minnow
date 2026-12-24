@@ -60,7 +60,7 @@ setsid nohup "$WS" "$TMPCONF" >$TMP/ws.log 2>&1 </dev/null &
 WS_PID=$!
 
 cleanup() {
-    kill $WS_PID $NODE_PID $FCGI_PID $WS_BE_PID $SSE_BE_PID ${VHOST_PID:-} ${TLS_PIDS:-} ${REDIR_PID:-} ${RELOAD_PID:-} ${LOG_PID:-} ${LOGSITE_PID:-} ${EH_PID:-} 2>/dev/null || true
+    kill $WS_PID $NODE_PID $FCGI_PID $WS_BE_PID $SSE_BE_PID ${VHOST_PID:-} ${TLS_PIDS:-} ${REDIR_PID:-} ${RELOAD_PID:-} ${LOG_PID:-} ${LOGSITE_PID:-} ${EH_PID:-} ${H2_PID:-} 2>/dev/null || true
     wait 2>/dev/null || true
     rm -rf static/alpha static/wild static/gamma "${TLSROOT:-$DIR/static/tls}/alpha/big.bin" static/big.bin static/reval.txt
 }
@@ -1538,6 +1538,141 @@ case "$EH_OFF" in
     *) bad "per-site early-hints 0 overrides global early-hints 1" ;;
 esac
 fuser -k 18088/tcp 18112/tcp 18113/tcp >/dev/null 2>&1 || true
+
+# --- HTTP/2 end-to-end integration & wire abuse tests ----------------------
+echo
+echo "--- HTTP/2 end-to-end (RFC 9113 stream multiplexer) ---"
+H2ROOT=$TMP/h2root
+mkdir -p "$H2ROOT"
+cp "$DIR/static/index.html" "$H2ROOT/index.html"
+python3 -c "open('$H2ROOT/big.bin', 'wb').write(bytes((i % 251) for i in range(300000)))"
+H2CONF=$TMP/h2server.conf
+cat > "$H2CONF" <<EOF
+workers 2
+admin_listen none
+server {
+    listen 127.0.0.1:18120
+    root $H2ROOT
+    index index.html
+    http2 1
+    http2_prior_knowledge 1
+    proxy /node 127.0.0.1:3000
+    fastcgi /php 127.0.0.1:9000 /index.php
+    proxy /sse 127.0.0.1:9005
+}
+server {
+    tls_listen 127.0.0.1:18121
+    server_name alpha.local
+    root $H2ROOT
+    index index.html
+    tls_cert $DIR/test/tls/alpha.crt
+    tls_key $DIR/test/tls/alpha.key
+    http2 1
+    tls_alpn h2,http/1.1
+    proxy /node 127.0.0.1:3000
+}
+server {
+    listen 127.0.0.1:18122
+    root $H2ROOT
+    index index.html
+    http2 1
+    http2_prior_knowledge 1
+    http2_max_streams 2
+}
+EOF
+setsid nohup "$WS" "$H2CONF" >$TMP/h2server.log 2>&1 </dev/null &
+H2_PID=$!
+H2_READY=0
+for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+    if curl -s --http2-prior-knowledge -o /dev/null -m 1 http://127.0.0.1:18120/; then
+        H2_READY=1
+        break
+    fi
+    sleep 0.2
+done
+if [ "$H2_READY" != 1 ]; then
+    bad "HTTP/2 test server started (log: $(head -5 $TMP/h2server.log))"
+fi
+
+# 1. h2c prior knowledge (curl --http2-prior-knowledge)
+H2_PRI_CODE=$(curl -s --http2-prior-knowledge -o $TMP/h2_pri.html -w '%{http_code} %{http_version}' -m 5 http://127.0.0.1:18120/)
+check "h2 prior-knowledge status/version 200 HTTP/2" "200 2" "$H2_PRI_CODE"
+if cmp -s $TMP/h2_pri.html "$H2ROOT/index.html"; then ok "h2 prior-knowledge body byte-identical"; else bad "h2 prior-knowledge body byte-identical"; fi
+
+# 2. h2c Upgrade via curl --http2 (HTTP/1.1 Upgrade: h2c -> 101 -> stream 1 h2)
+H2_UPG_CODE=$(curl -s --http2 -o $TMP/h2_upg.html -w '%{http_code} %{http_version}' -m 5 http://127.0.0.1:18120/)
+check "curl --http2 h2c Upgrade status/version 200 HTTP/2" "200 2" "$H2_UPG_CODE"
+if cmp -s $TMP/h2_upg.html "$H2ROOT/index.html"; then ok "h2c Upgrade body byte-identical"; else bad "h2c Upgrade body byte-identical"; fi
+
+# Non-http2 site keeps HTTP/1.1 when curl offers h2c Upgrade (falls back).
+NON_H2_CODE=$(curl -s --http2 -o /dev/null -w '%{http_code} %{http_version}' -m 5 "$BASE/")
+check "non-http2 site falls back to HTTP/1.1 under curl --http2" "200 1.1" "$NON_H2_CODE"
+
+# 3. HTTPS ALPN h2 and HTTP/1.1 fallback on same listener.
+TLS_H2_CODE=$(curl -sk --http2 -o $TMP/tls_h2.html -w '%{http_code} %{http_version}' -m 5 https://127.0.0.1:18121/)
+check "HTTPS ALPN h2 status/version 200 HTTP/2" "200 2" "$TLS_H2_CODE"
+if cmp -s $TMP/tls_h2.html "$H2ROOT/index.html"; then ok "HTTPS h2 body byte-identical"; else bad "HTTPS h2 body byte-identical"; fi
+TLS_H1_CODE=$(curl -sk --http1.1 -o /dev/null -w '%{http_code} %{http_version}' -m 5 https://127.0.0.1:18121/)
+check "same TLS listener still serves HTTP/1.1 via ALPN" "200 1.1" "$TLS_H1_CODE"
+
+# 4. Large static streaming (> cache_file_max -> sendfile/pread path) over h2.
+H2_BIG1=$(curl -s --http2-prior-knowledge -o $TMP/h2_big1.bin -w '%{http_code} %{http_version}' -m 6 http://127.0.0.1:18120/big.bin)
+check "h2 streaming large file status/version" "200 2" "$H2_BIG1"
+if cmp -s $TMP/h2_big1.bin "$H2ROOT/big.bin"; then ok "h2 streaming large file byte-identical (300KB)"; else bad "h2 streaming large file byte-identical (300KB)"; fi
+H2_BIG2=$(curl -sk --http2 -o $TMP/h2_big2.bin -w '%{http_code} %{http_version}' -m 6 https://127.0.0.1:18121/big.bin)
+check "HTTPS h2 streaming large file status/version" "200 2" "$H2_BIG2"
+if cmp -s $TMP/h2_big2.bin "$H2ROOT/big.bin"; then ok "HTTPS h2 streaming large file byte-identical (300KB)"; else bad "HTTPS h2 streaming large file byte-identical (300KB)"; fi
+
+# 5. Proxied POST request body (200KB -> exercises receive WINDOW_UPDATE flow control)
+python3 -c "open('$TMP/h2_post.bin', 'wb').write(b'A'*12345 + b'B'*187655)"
+H2_POST_CODE=$(curl -s --http2-prior-knowledge -X POST --data-binary @$TMP/h2_post.bin -o $TMP/h2_post.out -w '%{http_code} %{http_version}' -m 6 http://127.0.0.1:18120/node/echo)
+check "h2 proxy POST 200KB status/version" "200 2" "$H2_POST_CODE"
+if grep -q '"content-length":"200000"' $TMP/h2_post.out; then ok "h2 proxy POST upstream received full 200KB body"; else bad "h2 proxy POST upstream received full 200KB body"; fi
+
+# Proxied status code and body pass-through over HTTP/2.
+H2_404=$(curl -s -o $TMP/h2_404.out -w '%{http_code} %{http_version}' -m 5 --http2-prior-knowledge http://127.0.0.1:18120/node/status/404)
+check "h2 proxy upstream 404 status preserved" "404 2" "$H2_404"
+if grep -q 'status 404' $TMP/h2_404.out; then ok "h2 proxy upstream 404 body preserved"; else bad "h2 proxy upstream 404 body preserved"; fi
+
+# 6. FastCGI over HTTP/2 (GET params + POST body).
+H2_FCGI_GET=$(curl -s --http2-prior-knowledge -m 5 http://127.0.0.1:18120/php/index.php?a=1 || true)
+case "$H2_FCGI_GET" in
+    *"fcgi-responder"*"script=/php/index.php"*) ok "h2 FastCGI GET with query string" ;;
+    *) bad "h2 FastCGI GET with query string (got: $H2_FCGI_GET)" ;;
+esac
+H2_FCGI_POST=$(curl -s --http2-prior-knowledge -X POST --data-binary 'hello-body' -m 5 http://127.0.0.1:18120/php/x.php || true)
+case "$H2_FCGI_POST" in
+    *"body_len=10"*) ok "h2 FastCGI POST request body" ;;
+    *) bad "h2 FastCGI POST request body (got: $H2_FCGI_POST)" ;;
+esac
+
+# 7. Multiprocess workers (workers=2 with SO_REUSEPORT): 8 connections all succeed.
+H2_W2_OK=0
+for i in 1 2 3 4 5 6 7 8; do
+    c=$(curl -s --http2-prior-knowledge -o /dev/null -w '%{http_code}' -m 3 http://127.0.0.1:18120/ || true)
+    [ "$c" = 200 ] && H2_W2_OK=$((H2_W2_OK + 1))
+done
+check "h2 across 2 SO_REUSEPORT workers (8 connections)" 8 "$H2_W2_OK"
+
+# 8. Wire-level multiplexing / flow-control / HPACK / abuse probe (17 checks).
+if [ -f test/h2_probe.py ]; then
+    H2P_OUT=$(python3 test/h2_probe.py 18120 18122 "$H2ROOT/index.html" 2>$TMP/h2probe.err || true)
+    for grp in multiplex-8-streams decreasing-new-stream-id-goaway continuation-assembly post-flow-windows-body \
+               content-length-mismatch-stream-error pseudo-header-stream-error-isolation \
+               hpack-table-size-zero-shrink max-concurrent-refused-hpack-sync \
+               continuation-interleave-goaway continuation-wrong-stream-goaway \
+               oversize-frame-goaway settings-max-frame-invalid-goaway \
+               ping-ack-and-settings-ack rapid-reset-goaway rst-idle-stream-goaway \
+               push-promise-from-client-goaway sse-stream-then-next-on-same-conn; do
+        case "$H2P_OUT" in
+            *"H2P-PASS $grp"*) ok "h2 wire probe: $grp" ;;
+            *) bad "h2 wire probe: $grp ($(printf '%s' "$H2P_OUT" | grep 'H2P-FAIL' | head -2 | tr '\n' ';'))" ;;
+        esac
+    done
+else
+    for grp in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17; do bad "h2 wire probe #$grp missing test/h2_probe.py"; done
+fi
+fuser -k 18120/tcp 18121/tcp 18122/tcp >/dev/null 2>&1 || true
 
 # --- HTTP->HTTPS redirect (config directive 'redirect') ------------------
 echo
