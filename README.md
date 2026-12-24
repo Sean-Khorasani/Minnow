@@ -78,6 +78,9 @@ directory.
     precompressed 1           # serve .br/.zst/.gz sidecars via Accept-Encoding
                               # (alias: gzip_static)
     prefer_precompressed 1    # prefer .gz sidecar over dynamic gzip for coding gzip
+    # RFC 9842 dictionary transport (repeatable, max 4 rules per site):
+    # use_as_dictionary <dict_url_path> <match_glob> [id]
+    use_as_dictionary /dict/app-v1.js /app/*.js bundle-v1-2026
 
     max_connections 1024      # per worker
     header_timeout 15         # seconds to receive a full request head
@@ -329,6 +332,74 @@ gzip` and `Vary: Accept-Encoding` (merged with an existing `Vary` unless it alre
 covers `Accept-Encoding` or `*`) are added, and a strong `ETag` gets a `-gzip`
 suffix. Streaming SSE (`text/event-stream`) and WebSocket tunnels are never
 buffered or compressed.
+
+### RFC 9842 Compression Dictionary Transport (`dcb` / `dcz`)
+
+Minnow serves precomputed **Compression Dictionary Transport** sidecars per
+[RFC 9842](https://www.rfc-editor.org/rfc/rfc9842.html) on static resources
+without linking Brotli or Zstandard libraries into the server binary:
+
+- **`use_as_dictionary <dict_url_path> <match_glob> [id]`** (up to 4 rules per
+  site, optional `id` up to 1024 printable ASCII characters) configures one
+  dictionary-to-target relationship:
+  - On the dictionary resource itself (`<dict_url_path>`), Minnow emits
+    `Use-As-Dictionary: match="<match_glob>"` (plus `, id="<id>"` when `id` is
+    set) as a Structured Field Dictionary with RFC 8941 String escaping, and
+    ensures a fresh caching header (`Cache-Control: public, max-age=31536000`
+    when site `cache_max_age` is not set) per RFC 9842 §2.2.1 and §3.
+  - On target resources whose URL pathname matches `<match_glob>` (URL pathname
+    glob supporting `*` wildcards, same-origin `/<path>` only, **no regex** —
+    regex/regexp-group metacharacters `()[]?:{}+` or backslashes fail startup
+    with a `path:line:` error), Minnow emits
+    `Link: <<dict_url_path>>; rel="compression-dictionary"` (RFC 9842 §3) and
+    `Vary: Accept-Encoding, Available-Dictionary` (also `, Dictionary-ID` when
+    `id` is configured) on `200`, `206` and `304` responses so shared caches
+    never mix dictionary or non-dictionary variants.
+- **Sidecar formats** (`<file>.dcb` and `<file>.dcz` next to the target file):
+  each file stores the **exact RFC 9842 wire payload**, served byte-for-byte:
+  - `.dcb` → `Content-Encoding: dcb`: 4-byte magic `ff 44 43 42` (`\xffDCB`) +
+    32-byte SHA-256 of raw dictionary + Shared Brotli stream with prefix
+    dictionary and window ≤ 16 MiB (RFC 9842 §4).
+  - `.dcz` → `Content-Encoding: dcz`: 40-byte Zstandard skippable frame header
+    (`5e 2a 4d 18 20 00 00 00` + 32-byte length) carrying the 32-byte SHA-256 of
+    raw dictionary + Zstandard stream compressed with raw external dictionary
+    (RFC 9842 §5).
+  - Both are served with the **original resource `Content-Type`** and
+    `Content-Encoding`, use cached/static `CacheEntry` streaming (`sendfile`,
+    TLS `pread` and HTTP/2 `pread` for large sidecars), get dictionary-qualified
+    variant `ETag`s (`"-<hash>-dcb-<hash8>"` style `-dcb-xxxxxxxx` / `-dcz-xxxxxxxx`
+    suffixes so different dictionaries produce different validators), work on
+    HTTP/1.1, TLS HTTP/1.1 and HTTP/2 (h2c and TLS ALPN `h2`), and answer `HEAD`
+    and `304` with matching `Content-Encoding`/`Vary`.
+- **Strict negotiation and anti-corruption checks** (all required before a
+  `dcb`/`dcz` sidecar is ever sent):
+  1. Target URL matches a `use_as_dictionary` rule's `match` glob (sites without
+     rules never serve `dcb`/`dcz`, even if `.dcb`/`.dcz` files exist).
+  2. Client's `Accept-Encoding` has `dcb` or `dcz` with `q > 0`; it competes in
+     normal `Accept-Encoding` q-value ranking alongside `zstd`/`br`/`gzip`
+     (equal `q` tie-break order: `dcb` → `dcz` → `zstd` → `br` → `gzip`).
+  3. Client sent a valid single RFC 8941 Byte Sequence
+     `Available-Dictionary: :<base64>:` decoding to **exactly 32 bytes**
+     (canonical pad bits checked; malformed, multi-value, wrong-length or
+     oversized values are safely ignored). The server compares those 32 raw
+     bytes against the embedded hash inside the sidecar header — **SHA-256 hash
+     match is authoritative**, never `Dictionary-ID` alone (RFC 9842 §2.1.3).
+  4. If the matching rule has a non-empty `id`, client also sent `Dictionary-ID`
+     as a valid RFC 8941 Structured Field String (strict `"`/`\\` escapes,
+     printable ASCII, no trailing garbage, length ≤ 1024) decoding to exactly
+     that `id`.
+  - If any condition fails, Minnow falls back to another client-acceptable
+    representation (`.zst`/`.br`/`.gz` sidecar, dynamic `gzip` or identity), or
+    answers **`406 Not Acceptable`** if `identity` is forbidden and no
+    acceptable coding is available. A mismatched `Dictionary-ID` also cannot
+    trigger a `304` against another client's dictionary ETag.
+
+**Generating sidecars offline**: use
+`examples/dict_delta_demo/make_sidecars.py <dictionary_file> <target_file>`
+(writes `.dcz` via system `libzstd` and `.dcb` via `libbrotlienc` when present)
+or compress with `zstd --patch-from=<dict> <target>` and prepend the 40-byte
+`dcz` header (`5e 2a 4d 18 20 00 00 00` + `SHA-256(dict)`). See
+`examples/dict_delta_demo/` for a runnable versioned JS bundle delta demo.
 
 ### Multi-site hosting (`server { }` blocks)
 
@@ -703,8 +774,8 @@ against a server on `127.0.0.1:18091`.
 
 ## Testing
 
-`make test` runs `test/run_tests.sh` (309 checks with the default mbedTLS
-backend, 298 with `TLS_BACKEND=openssl` on OpenSSL 3.0.13, 322 on OpenSSL
+`make test` runs `test/run_tests.sh` (332 checks with the default mbedTLS
+backend, 321 with `TLS_BACKEND=openssl` on OpenSSL 3.0.13, 345 on OpenSSL
 4.1.1 when a PQ-capable OpenSSL 3.5+ CLI is available; the extra checks are
 backend-aware): it starts a Node proxy backend, a
 Python FastCGI responder, the Node WebSocket chat backend and a Python SSE
@@ -775,6 +846,24 @@ and `304` headers, cache refresh, `.br`/`.zst`/`.gz` sidecars decoded by real
 `ETag`/`Vary`/`no-transform`/already-encoded/404/binary cases, FastCGI bodies
 and h2 proxied responses. The `http2_demo` and `php-guestbook` sample apps are
 also exercised with real compressed responses.
+`test/dict_probe.py` adds 20 RFC 9842 wire checks (decoded with real
+`libbrotlidec` Shared Brotli prefix dictionaries and `libzstd` raw dictionaries)
+plus 3 fail-closed `use_as_dictionary` config validation checks (regex pattern
+metacharacters, non-`/` dictionary URL, >4 rules — all `path:line:` errors).
+The wire checks cover `Use-As-Dictionary` and fresh `Cache-Control` on the
+dictionary resource, `Link`/`Vary` on targets, `dcb`/`dcz` encoding and
+decompression to byte-identical targets, RFC §2.2's literal example base64
+hash parsing, `Dictionary-ID` required/optional/mismatch/malformed escapes and
+`\"`/`\\` round-trip, wrong-hash fallback and `406` when `identity` refused,
+10 malformed `Available-Dictionary` Byte Sequence cases (including non-zero pad
+bits and 2 KB garbage), client `q`-value ranking across delta and non-delta
+codings, rogue `.dcb` outside matching URL patterns never served, exact glob
+boundary match, `dcb` `304` with `Content-Encoding`/`Vary`/`Link`, false-`304`
+prevention across mismatched `Dictionary-ID`, `Range`/`HEAD` behavior, h2c and
+TLS ALPN `h2` deltas, large sidecar fd streaming, and non-dictionary sites
+emitting no dictionary headers or codings. The `dict_delta_demo` sample is also
+verified end-to-end with `probe.py` (41,058 B v2 bundle compressed to ~165 B `dcz`
+and ~159 B `dcb`).
 
 The TLS section runs `test/tls_probe.py` against name-vhost HTTPS listeners
 using the fixtures in `test/tls/` (ECDSA alpha, RSA beta, wildcard, encrypted
@@ -837,6 +926,7 @@ front door from ONE webserver process via `server { }` blocks.
 | 8087 | `examples/sinatra-linkloom/` | Linkloom link shortener: Ruby 3.2 Sinatra + WEBrick + SQLite backend on 4003, C server proxies `/api` + `/r`, redirect audit trail |
 | 8092 | `examples/zero_downtime_reload/` | Zero-downtime reload demo: `reload` swaps `site-a/` → `site-b/` and `common` → JSON request logs without dropping requests; `reload-demo.sh` streams traffic through a live reload |
 | 8094, 8444 | `examples/tls_pq_demo/` | HTTP→HTTPS redirect 8094 → HTTPS 8444; SNI vhosts for ECDSA P-256/P-384 and RSA-2048/3072; hybrid/raw ML-KEM groups; with an OpenSSL ≥ 3.5 build + `webserver-pq.conf`, `mldsa44.local` is the default (and `localhost`) dual-cert vhost plus ML-DSA-65/87 vhosts (ML-DSA cert needs client ML-DSA signature support; otherwise classical fallback); per-site JSON logging, runtime logging control and `probe.sh` |
+| 8098 | `examples/dict_delta_demo/` | RFC 9842 Compression Dictionary Transport: `Use-As-Dictionary` on v1 bundle, `Link`/`Vary` on v2, `Available-Dictionary` + `Dictionary-ID` negotiation of `.dcz`/`.dcb` deltas (~165 B delta for a 41 KB bundle), offline `make_sidecars.py` generator and `probe.py` |
 | 8096, 8446 | `examples/http2_demo/` | HTTP/2 (`http2 1`, RFC 7541 HPACK) over h2c prior knowledge + `Upgrade: h2c` on 8096 and TLS ALPN `h2` on 8446 with HTTP/1.1 fallback; parallel fetch timing UI; dynamic gzip (`style.css`) and precompressed `.gz` sidecar (`app.js`) demo, `start.sh` |
 | 8095, 8445 | `examples/microservices_gateway/` | HTTP→HTTPS redirect 8095 → 8445; one TLS API gateway with SNI vhosts `stable.local`/`canary.local` proxying two Python JSON microservices on 9101/9102; per-site logs, runtime logging; zero-downtime `reload` promotes `canary-v2/` |
 | 8443 | `examples/tls_demo/` | HTTPS + SNI demo: one process, alpha.local (ECDSA P-256, TLS 1.2+) and beta.local (RSA-2048, tls_min_version 1.3), ALPN, self-signed cert generator |
@@ -902,11 +992,12 @@ at these rates. Idle keep-alive connections are reaped after
   intentionally not implemented and `Upgrade: h2c` is retained for
   compatibility. HTTP/3 (QUIC) is not implemented yet.
 - Dynamic compression supports `gzip` only (Brotli/Zstandard content codings
-  are served from precompressed `.br`/`.zst` sidecars; `dcb`/`dcz` dictionary
-  transport and TLS certificate compression land next in Phase 5). Dynamic
-  `gzip` is whole-body on cached/compressible static files and buffered non-SSE
-  upstream bodies (not streaming uploads or SSE). Byte ranges are served over
-  identity representations.
+  are served from precompressed `.br`/`.zst` sidecars, and RFC 9842 `dcb`/`dcz`
+  deltas from precomputed `.dcb`/`.dcz` sidecars; on-the-fly Shared Brotli or
+  Zstandard encoding is not linked into the server). Dynamic `gzip` is
+  whole-body on cached/compressible static files and buffered non-SSE upstream
+  bodies (not streaming uploads or SSE). Byte ranges are served over identity
+  representations. TLS certificate compression is next in Phase 5.
 - Built-in TLS 1.2/1.3 uses the fixed AES-256/128-GCM and ChaCha20-Poly1305
   suites. TLS 1.3 key exchange uses the fixed group order above
   (hybrid/raw ML-KEM plus X25519/P-256/P-384, capability-gated); TLS 1.2
