@@ -42,6 +42,10 @@ curl -k --http2 -w 'version=%{http_version} code=%{http_code}\n' -o /dev/null ht
 # HTTP/1.1 on the same TLS port still works
 curl -k --http1.1 -w 'version=%{http_version} code=%{http_code}\n' -o /dev/null https://127.0.0.1:8446/
 
+# Byte ranges and ETag conditional requests work over HTTP/1.1 and HTTP/2
+curl -s -D - -H 'Range: bytes=0-1023' -o /dev/null http://127.0.0.1:8096/big.bin | grep -iE 'HTTP/|Content-Range'
+curl -sk --http2 -H 'Range: bytes=1024-2047' -o part.bin -w 'code=%{http_code} bytes=%{size_download}\n' https://127.0.0.1:8446/big.bin
+
 # Inspect ALPN directly with OpenSSL
 openssl s_client -connect 127.0.0.1:8446 -alpn h2,http/1.1 </dev/null 2>/dev/null | grep 'ALPN protocol'
 ```
