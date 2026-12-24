@@ -80,11 +80,11 @@ while [ "$i" -lt 40 ]; do
         fi
         echo "  probe:    sh $HERE/probe.sh $MODE"
         echo "  logs:     tail -f $LOG"
-        echo "  runtime logging (workers=2, shared):"
-        echo "    export MFWS_ADMIN=$SOCK"
-        echo "    $ROOT/webserver log_level debug"
-        echo "    $ROOT/webserver log_format json"
-        echo "    $ROOT/webserver status ecdsa.local"
+        echo "  runtime logging (workers=2, shared, via --admin socket):"
+        echo "    $ROOT/webserver --admin $SOCK log_level debug"
+        echo "    $ROOT/webserver --admin $SOCK log_format json"
+        echo "    $ROOT/webserver --admin $SOCK log_level"
+        echo "    $ROOT/webserver --admin $SOCK status ecdsa.local"
         exit 0
     fi
     i=$((i + 1))
