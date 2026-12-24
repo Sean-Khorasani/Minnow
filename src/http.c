@@ -169,6 +169,44 @@ int http_parse(HttpRequest *r, const char *data, size_t len,
             r->if_none_match = value;
         } else if (slice_ieq(name, "content-type")) {
             r->content_type = value;
+        } else if (slice_ieq(name, "priority")) {
+            if (!value.n) return 400;
+            size_t i = 0;
+            while (i < value.n && value.p[i] == ' ') i++;
+            int urgency = 7;
+            int incremental = 0;
+            if (i < value.n && value.p[i] == 'u') {
+                i++;
+                if (i >= value.n || value.p[i] != '=') return 400;
+                i++;
+                if (i >= value.n || value.p[i] < '0' || value.p[i] > '7')
+                    return 400;
+                urgency = value.p[i] - '0';
+                i++;
+            } else if (i < value.n && value.p[i] >= '0' && value.p[i] <= '7') {
+                urgency = value.p[i] - '0';
+                i++;
+            }
+            while (i < value.n && value.p[i] == ' ') i++;
+            if (i < value.n && value.p[i] == ';') {
+                i++;
+                while (i < value.n && value.p[i] == ' ') i++;
+                if (i + 2 <= value.n && value.p[i] == 'i' && value.p[i+1] == '=') {
+                    i += 2;
+                    if (i >= value.n || value.p[i] < '0' || value.p[i] > '9')
+                        return 400;
+                    incremental = value.p[i] - '0';
+                    i++;
+                } else if (i + 11 <= value.n && !memcmp(value.p + i, "incremental=", 12)) {
+                    i += 12;
+                    if (i >= value.n || value.p[i] < '0' || value.p[i] > '9')
+                        return 400;
+                    incremental = value.p[i] - '0';
+                    i++;
+                }
+            }
+            r->priority_urgency = urgency;
+            r->priority_incremental = incremental;
         }
         p = line_end + 1;
     }
