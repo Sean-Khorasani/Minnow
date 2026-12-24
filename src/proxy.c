@@ -401,14 +401,17 @@ Backend *backend_create_proxy(const Route *route,
     /* Request line + filtered headers + body (with chunked framing when
      * trailers must be forwarded to the upstream HTTP/1.1 backend). */
     int fwd_trailers = (request->trailers.n > 0 && request->trailers.p != NULL);
+    int saw_cl = 0;
     buffer_printf(&p->send, "%.*s %.*s HTTP/1.1\r\n",
                   (int)request->method.n, request->method.p,
                   (int)request->target.n, request->target.p);
     http_header_iter_init(request, raw_headers, &iter);
     while (http_header_next(&iter, &name, &value)) {
         if (http_header_hop(name)) continue;
+        if (slice_ieq(name, "expect")) continue; /* Minnow satisfied 100-continue */
         if (fwd_trailers && (slice_ieq(name, "content-length") ||
                              slice_ieq(name, "trailer"))) continue;
+        if (slice_ieq(name, "content-length")) saw_cl = 1;
         buffer_append(&p->send, name.p, name.n);
         buffer_append(&p->send, ": ", 2);
         buffer_append(&p->send, value.p, value.n);
@@ -433,6 +436,8 @@ Backend *backend_create_proxy(const Route *route,
         buffer_free(&names);
         buffer_puts(&p->send, "\r\n");
     }
+    if (!fwd_trailers && !saw_cl && (request->body_len || request->chunked))
+        buffer_printf(&p->send, "Content-Length: %zu\r\n", request->body_len);
     if (client_addr && client_addr[0])
         buffer_printf(&p->send, "X-Forwarded-For: %s\r\n", client_addr);
     buffer_puts(&p->send, "Connection: close\r\n\r\n");
