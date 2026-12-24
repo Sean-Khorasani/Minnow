@@ -86,12 +86,198 @@ int http_header_hop(Slice name) {
            slice_ieq(name, "upgrade");
 }
 
+static int parse_chunk_size_line(const char *line, size_t n, size_t *out) {
+    size_t i = 0, v = 0;
+    if (!n) return -1;
+    for (; i < n; i++) {
+        unsigned char c = (unsigned char)line[i];
+        unsigned d;
+        if (c >= '0' && c <= '9') d = (unsigned)(c - '0');
+        else if (c >= 'a' && c <= 'f') d = (unsigned)(c - 'a') + 10;
+        else if (c >= 'A' && c <= 'F') d = (unsigned)(c - 'A') + 10;
+        else break;
+        if (v > (SIZE_MAX - d) / 16) return -1; /* size overflow */
+        v = v * 16 + d;
+    }
+    if (i == 0) return -1; /* at least 1 HEXDIG */
+    while (i < n && (line[i] == ' ' || line[i] == '\t')) i++; /* BWS before ext */
+    if (i < n) {
+        if (line[i] != ';') return -1; /* junk after chunk-size */
+        for (; i < n; i++) {
+            unsigned char c = (unsigned char)line[i];
+            if ((c < 0x20 && c != '\t') || c == 0x7f) return -1;
+        }
+    }
+    *out = v;
+    return 0;
+}
+
+static int forbidden_trailer_name(Slice name) {
+    return slice_ieq(name, "content-length") ||
+           slice_ieq(name, "transfer-encoding") ||
+           slice_ieq(name, "trailer") || slice_ieq(name, "host") ||
+           slice_ieq(name, "connection") || slice_ieq(name, "keep-alive") ||
+           slice_ieq(name, "upgrade");
+}
+
+/* RFC 9112 §7.1 chunked body decoder.
+ * Pass 1 validates read-only and computes exact raw wire end and decoded
+ * size (idempotent across partial-input retries — input untouched).
+ * Pass 2 compacts decoded octets forward in place into data + header_len
+ * (dst <= src always; trailers/pipelined bytes never overwritten). */
+static int decode_chunked_body(HttpRequest *r, char *data, size_t len,
+                               size_t max_body) {
+    size_t p = r->header_len, dst_len = 0, tr_start = 0, tr_end = 0, raw_end = 0;
+
+    for (;;) {
+        const char *cr = memchr(data + p, '\r', len - p);
+        size_t line_len, cs;
+        if (!cr) return (len - p > 1024) ? 400 : 1;
+        if (cr + 1 >= data + len) return 1;
+        if (cr[1] != '\n') return 400; /* bare CR / bad line ending */
+        line_len = (size_t)(cr - (data + p));
+        if (!line_len || line_len > 1024) return 400;
+        if (parse_chunk_size_line(data + p, line_len, &cs)) return 400;
+        p += line_len + 2;
+        if (cs == 0) {
+            /* last-chunk CRLF seen: trailer-section + final CRLF */
+            tr_start = p;
+            for (;;) {
+                const char *tcr = memchr(data + p, '\r', len - p);
+                size_t tl;
+                if (!tcr) return (len - p > 8192) ? 400 : 1;
+                if (tcr + 1 >= data + len) return 1;
+                if (tcr[1] != '\n') return 400;
+                tl = (size_t)(tcr - (data + p));
+                if (tl == 0) {
+                    tr_end = p;
+                    raw_end = (size_t)(tcr + 2 - data);
+                    break;
+                }
+                if (tl > 8192) return 400;
+                {
+                    const char *ls = data + p;
+                    size_t j, colon_idx = 0;
+                    if (ls[0] == ' ' || ls[0] == '\t') return 400; /* obs-fold */
+                    for (j = 0; j < tl && ls[j] != ':'; j++) {
+                        if (!token_char((unsigned char)ls[j])) return 400;
+                    }
+                    if (j == 0 || j == tl) return 400; /* no colon / empty name */
+                    colon_idx = j;
+                    {
+                        Slice tname = {(char *)ls, colon_idx};
+                        if (forbidden_trailer_name(tname)) return 400;
+                    }
+                    j = colon_idx + 1;
+                    while (j < tl && (ls[j] == ' ' || ls[j] == '\t')) j++;
+                    while (tl > j && (ls[tl - 1] == ' ' || ls[tl - 1] == '\t')) tl--;
+                    for (; j < tl; j++) {
+                        unsigned char c = (unsigned char)ls[j];
+                        if ((c < 0x20 && c != '\t') || c == 0x7f) return 400;
+                    }
+                    /* Restore full line span for trailers slice (use raw line). */
+                }
+                p = (size_t)(tcr + 2 - data);
+            }
+            break;
+        }
+        if (dst_len > max_body || cs > max_body - dst_len) return 413;
+        if (cs > len - p || len - p - cs < 2) return 1;
+        if (data[p + cs] != '\r' || data[p + cs + 1] != '\n') return 400;
+        dst_len += cs;
+        p += cs + 2;
+    }
+
+    /* Pass 2: compact payloads forward. Trailer bytes start at tr_start and
+     * satisfy header_len + dst_len <= tr_start; pipelined data starts at raw_end. */
+    {
+        size_t sp = r->header_len, wp = r->header_len;
+        for (;;) {
+            const char *cr = memchr(data + sp, '\r', (size_t)(data + raw_end - (data + sp)));
+            size_t line_len, cs;
+            if (!cr) break; /* unreachable after Pass 1 */
+            line_len = (size_t)(cr - (data + sp));
+            if (parse_chunk_size_line(data + sp, line_len, &cs)) break;
+            sp += line_len + 2;
+            if (cs == 0) break;
+            if (cs) memmove(data + wp, data + sp, cs);
+            wp += cs;
+            sp += cs + 2;
+        }
+    }
+    r->body = data + r->header_len;
+    r->body_len = dst_len;
+    r->wire_len = raw_end;
+    r->trailers = (Slice){(char *)(data + tr_start), tr_end - tr_start};
+    return 0;
+}
+
+/* Structured-ish Cache-Control scanner that ignores commas inside quotes. */
+static int cc_match_item(Slice item, const char *name, int check_zero_val) {
+    size_t i = 0, nlen = strlen(name);
+    while (i < item.n && (item.p[i] == ' ' || item.p[i] == '\t')) i++;
+    if (item.n - i < nlen) return 0;
+    for (size_t k = 0; k < nlen; k++) {
+        char a = item.p[i + k], b = name[k];
+        if (a >= 'A' && a <= 'Z') a = (char)(a + 32);
+        if (a != b) return 0;
+    }
+    i += nlen;
+    while (i < item.n && (item.p[i] == ' ' || item.p[i] == '\t')) i++;
+    if (i == item.n) return 1; /* bare directive name */
+    if (item.p[i] != '=') return 0;
+    if (!check_zero_val) return 0; /* name=value form for boolean directive */
+    i++;
+    while (i < item.n && (item.p[i] == ' ' || item.p[i] == '\t')) i++;
+    /* Parse optional quoted "0". */
+    if (i < item.n && item.p[i] == '"') {
+        i++;
+        if (i < item.n && item.p[i] == '0') {
+            i++;
+            if (i < item.n && item.p[i] == '"') {
+                i++;
+                while (i < item.n && (item.p[i] == ' ' || item.p[i] == '\t')) i++;
+                return i == item.n;
+            }
+        }
+        return 0;
+    }
+    if (i < item.n && item.p[i] == '0') {
+        i++;
+        while (i < item.n && (item.p[i] == ' ' || item.p[i] == '\t')) i++;
+        return i == item.n;
+    }
+    return 0;
+}
+
+static int cache_control_no_cache(Slice v) {
+    size_t i = 0;
+    while (i < v.n) {
+        size_t st = i, en;
+        int in_q = 0;
+        while (i < v.n) {
+            char c = v.p[i];
+            if (c == '"') in_q = !in_q;
+            else if (c == ',' && !in_q) break;
+            i++;
+        }
+        en = i;
+        if (i < v.n && v.p[i] == ',') i++;
+        Slice item = {v.p + st, en - st};
+        if (cc_match_item(item, "no-cache", 0) ||
+            cc_match_item(item, "no-store", 0) ||
+            cc_match_item(item, "max-age", 1))
+            return 1;
+    }
+    return 0;
+}
+
 int http_parse(HttpRequest *r, const char *data, size_t len,
                size_t max_header, size_t max_body) {
     ptrdiff_t end;
     const char *line_end, *p, *limit;
     size_t content_length = 0;
-    int have_host = 0, have_length = 0, close = 0, keep_alive = 0;
+    int have_host = 0, have_length = 0, have_te = 0, have_cc = 0, pragma_nc = 0, close = 0, keep_alive = 0;
     memset(r, 0, sizeof(*r));
     if (len > max_header) {
         end = mf_header_end(data, max_header + 1);
@@ -154,14 +340,24 @@ int http_parse(HttpRequest *r, const char *data, size_t len,
                 unsigned digit;
                 if (!isdigit((unsigned char)value.p[i])) return 400;
                 digit = (unsigned)(value.p[i] - '0');
-                if (n > (SIZE_MAX - digit) / 10) return 413;
+                if (n > (SIZE_MAX - digit) / 10) return 400;
                 n = n * 10 + digit;
             }
             content_length = n;
         } else if (slice_ieq(name, "transfer-encoding")) {
-            return 501;
+            if (have_te++ || !value.n) return 400;
+            if (memchr(value.p, ',', value.n)) return 400; /* TE list ambiguous */
+            if (!slice_ieq(value, "chunked")) return 501; /* non-chunked coding */
+            r->chunked = 1;
         } else if (slice_ieq(name, "expect")) {
-            if (value.n) return 417;
+            if (!value.n || !slice_ieq(value, "100-continue") || !r->minor)
+                return 417;
+            r->expect_continue = 1;
+        } else if (slice_ieq(name, "cache-control")) {
+            have_cc = 1;
+            if (cache_control_no_cache(value)) r->cache_no_cache = 1;
+        } else if (slice_ieq(name, "pragma")) {
+            if (contains_token(value, "no-cache")) pragma_nc = 1;
         } else if (slice_ieq(name, "connection")) {
             if (contains_token(value, "close")) close = 1;
             if (contains_token(value, "keep-alive")) keep_alive = 1;
@@ -225,9 +421,19 @@ int http_parse(HttpRequest *r, const char *data, size_t len,
         p = line_end + 1;
     }
     if (r->minor && !have_host) return 400;
+    if (have_te && have_length) return 400; /* RFC 9112 §6.3 TE+CL -> 400 */
+    if (pragma_nc && !have_cc) r->cache_no_cache = 1; /* Pragma only w/o Cache-Control */
+    if (!r->minor && (r->chunked || r->expect_continue)) return 400;
+    if (r->chunked) {
+        int cr = decode_chunked_body(r, (char *)data, len, max_body);
+        if (cr) return cr;
+        r->keep_alive = r->minor ? !close : keep_alive && !close;
+        return 0;
+    }
     if (content_length > max_body) return 413;
     if (content_length > SIZE_MAX - r->header_len) return 413;
-    if (len < r->header_len + content_length) return 1;
+    r->wire_len = r->header_len + content_length;
+    if (len < r->wire_len) return 1;
     r->body = data + r->header_len;
     r->body_len = content_length;
     r->keep_alive = r->minor ? !close : keep_alive && !close;
