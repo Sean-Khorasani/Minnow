@@ -731,6 +731,49 @@ static int apply_directive(Parser *ps, char **words, int n) {
         if (!site) site = &cfg->sites[0];
         if (!words[1][0] || strchr(words[1], '/') || strchr(words[1], '\\') ||
             copy_string(site->index, sizeof(site->index), words[1])) BAD_VALUE();
+    } else if (!strcmp(words[0], "use_as_dictionary")) {
+        DictRule *d;
+        size_t k, ul, ml, il;
+        if (!site) site = &cfg->sites[0];
+        if (n != 3 && n != 4)
+            return parser_fail_at(ps, ps->line_no, "use_as_dictionary expects <dict_url> <match_pattern> [id]");
+        if (site->dict_rule_count >= MF_MAX_DICT_RULES)
+            return parser_fail_at(ps, ps->line_no, "too many use_as_dictionary rules (max 4 per site)");
+        d = &site->dict_rules[site->dict_rule_count];
+        ul = strlen(words[1]);
+        ml = strlen(words[2]);
+        if (!ul || ul >= sizeof(d->url) || words[1][0] != '/')
+            return parser_fail_at(ps, ps->line_no, "use_as_dictionary URL must start with '/' and fit buffer");
+        if (!ml || ml >= sizeof(d->match) || words[2][0] != '/')
+            return parser_fail_at(ps, ps->line_no, "use_as_dictionary match pattern must start with '/'");
+        /* Same-origin URL pathname pattern without regex groups (RFC 9842 §2.1.1). */
+        for (k = 0; k < ml; k++) {
+            unsigned char c = (unsigned char)words[2][k];
+            if (c < 0x21 || c > 0x7e || c == '"' || c == '\\' || c == '(' ||
+                c == ')' || c == '[' || c == ']' || c == '?' || c == '+' ||
+                c == ':' || c == '{' || c == '}')
+                return parser_fail_at(ps, ps->line_no, "use_as_dictionary match pattern must not use regex/regexp-group syntax");
+        }
+        for (k = 0; k < ul; k++) {
+            unsigned char c = (unsigned char)words[1][k];
+            if (c < 0x21 || c > 0x7e || c == '<' || c == '>' || c == '"')
+                return parser_fail_at(ps, ps->line_no, "use_as_dictionary URL has invalid characters");
+        }
+        strcpy(d->url, words[1]);
+        strcpy(d->match, words[2]);
+        d->id[0] = 0;
+        if (n == 4) {
+            il = strlen(words[3]);
+            if (!il || il >= sizeof(d->id))
+                return parser_fail_at(ps, ps->line_no, "use_as_dictionary id must be 1..1024 characters");
+            for (k = 0; k < il; k++) {
+                unsigned char c = (unsigned char)words[3][k];
+                if (c < 0x20 || c > 0x7e)
+                    return parser_fail_at(ps, ps->line_no, "use_as_dictionary id must be printable ASCII");
+            }
+            strcpy(d->id, words[3]);
+        }
+        site->dict_rule_count++;
     } else if (!strcmp(words[0], "gzip")) {
         if (!site) site = &cfg->sites[0];
         if (n != 2 || (strcmp(words[1], "0") && strcmp(words[1], "1"))) BAD_VALUE();
@@ -1098,6 +1141,7 @@ int config_load(const char *path, Config *cfg, char *error, size_t error_len) {
                 cfg->sites[cfg->site_count].tls_listen_count = 0;
                 cfg->sites[cfg->site_count].route_count = 0;
                 cfg->sites[cfg->site_count].early_hint_count = 0;
+                cfg->sites[cfg->site_count].dict_rule_count = 0;
                 cfg->sites[cfg->site_count].early_hint_line = 0;
                 /* Own-scope line markers (not inherited from global). */
                 cfg->sites[cfg->site_count].http2_max_streams_line = 0;
