@@ -30,6 +30,18 @@ static void site_defaults(Site *site) {
     site->cache_entries = 512;
     site->cache_revalidate = 1;
     site->cache_max_age = 0;
+    site->gzip = 1;
+    site->gzip_level = 6;
+    site->gzip_min_size = 256;
+    site->gzip_max_size = 4u * 1024u * 1024u;
+    strcpy(site->gzip_types,
+           "text/plain text/html text/css text/javascript "
+           "application/javascript application/json application/xml "
+           "text/xml image/svg+xml application/wasm "
+           "application/manifest+json application/rss+xml "
+           "application/atom+xml");
+    site->precompressed = 1;
+    site->prefer_precompressed = 1;
     site->max_connections = 1024;
     site->header_timeout = 15;
     site->backend_timeout = 30;
@@ -719,6 +731,44 @@ static int apply_directive(Parser *ps, char **words, int n) {
         if (!site) site = &cfg->sites[0];
         if (!words[1][0] || strchr(words[1], '/') || strchr(words[1], '\\') ||
             copy_string(site->index, sizeof(site->index), words[1])) BAD_VALUE();
+    } else if (!strcmp(words[0], "gzip")) {
+        if (!site) site = &cfg->sites[0];
+        if (n != 2 || (strcmp(words[1], "0") && strcmp(words[1], "1"))) BAD_VALUE();
+        site->gzip = words[1][0] == '1';
+    } else if (!strcmp(words[0], "precompressed") || !strcmp(words[0], "gzip_static")) {
+        if (!site) site = &cfg->sites[0];
+        if (n != 2 || (strcmp(words[1], "0") && strcmp(words[1], "1"))) BAD_VALUE();
+        site->precompressed = words[1][0] == '1';
+    } else if (!strcmp(words[0], "prefer_precompressed")) {
+        if (!site) site = &cfg->sites[0];
+        if (n != 2 || (strcmp(words[1], "0") && strcmp(words[1], "1"))) BAD_VALUE();
+        site->prefer_precompressed = words[1][0] == '1';
+    } else if (!strcmp(words[0], "gzip_level")) {
+        if (!site) site = &cfg->sites[0];
+        if (n != 2 || parse_uint(words[1], 9, &site->gzip_level) || !site->gzip_level) BAD_VALUE();
+    } else if (!strcmp(words[0], "gzip_min_size")) {
+        if (!site) site = &cfg->sites[0];
+        if (n != 2 || parse_size(words[1], &site->gzip_min_size)) BAD_VALUE();
+    } else if (!strcmp(words[0], "gzip_max_size")) {
+        if (!site) site = &cfg->sites[0];
+        if (n != 2 || parse_size(words[1], &site->gzip_max_size)) BAD_VALUE();
+    } else if (!strcmp(words[0], "gzip_types") || !strcmp(words[0], "mime_gzip_types")) {
+        size_t k, used = 0;
+        if (!site) site = &cfg->sites[0];
+        if (n < 2) FAIL("gzip_types expects at least one MIME type");
+        site->gzip_types[0] = 0;
+        for (k = 1; k < (size_t)n; k++) {
+            size_t wl = strlen(words[k]), j;
+            if (!wl || used + wl + 2 >= sizeof(site->gzip_types)) BAD_VALUE();
+            for (j = 0; j < wl; j++) {
+                unsigned char ch = (unsigned char)words[k][j];
+                if (ch <= 0x20 || ch >= 0x7f || ch == ';' || ch == ',') BAD_VALUE();
+            }
+            if (used) site->gzip_types[used++] = ' ';
+            memcpy(site->gzip_types + used, words[k], wl);
+            used += wl;
+            site->gzip_types[used] = 0;
+        }
     } else if (!strcmp(words[0], "cache_size")) {
         REQUIRE(2);
         if (!site) site = &cfg->sites[0];
@@ -1245,4 +1295,34 @@ Route *config_route(const Site *site, const char *path) {
         }
     }
     return (Route *)best;
+}
+
+int config_gzip_mime(const Site *site, const char *mime) {
+    const char *p;
+    size_t blen, i;
+    if (!site || !site->gzip || !mime) return 0;
+    blen = strcspn(mime, ";");
+    while (blen > 0 && (mime[blen - 1] == ' ' || mime[blen - 1] == '\t')) blen--;
+    while (*mime == ' ') { mime++; if (blen) blen--; }
+    if (!blen) return 0;
+    p = site->gzip_types;
+    while (*p) {
+        const char *t;
+        size_t tl;
+        while (*p == ' ' || *p == '\t') p++;
+        if (!*p) break;
+        t = p;
+        while (*p && *p != ' ' && *p != '\t') p++;
+        tl = (size_t)(p - t);
+        if (tl == blen) {
+            for (i = 0; i < blen; i++) {
+                char a = mime[i], b = t[i];
+                if (a >= 'A' && a <= 'Z') a = (char)(a + 32);
+                if (b >= 'A' && b <= 'Z') b = (char)(b + 32);
+                if (a != b) break;
+            }
+            if (i == blen) return 1;
+        }
+    }
+    return 0;
 }
