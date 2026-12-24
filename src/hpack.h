@@ -11,8 +11,8 @@ typedef struct {
 
 /* Dynamic table entry (same layout as HHeader). */
 typedef struct {
-    const char *name;
-    const char *value;
+    char *name;
+    char *value;
 } HDynamicEntry;
 
 /* HPACK table: static entries (RFC 7541 Appendix A) plus a bounded
