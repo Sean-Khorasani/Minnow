@@ -1123,6 +1123,14 @@ if [ "$TLS_PQ_AUTH" = 1 ]; then
             bad "dual-cert default selects ML-DSA-65 certificate"
         fi
         pq_out=$(echo | timeout 5 "$PQ_OPENSSL" s_client \
+            -connect 127.0.0.1:18102 -tls1_3 -sigalgs mldsa65 2>&1) || true
+        if printf '%s' "$pq_out" | grep -qF "Peer signature type: mldsa65" \
+           && printf '%s' "$pq_out" | grep -qF "New, TLSv1.3"; then
+            ok "dual-cert default serves ML-DSA-65 without SNI"
+        else
+            bad "dual-cert default serves ML-DSA-65 without SNI"
+        fi
+        pq_out=$(echo | timeout 5 "$PQ_OPENSSL" s_client \
             -connect 127.0.0.1:18102 -servername alpha.local -tls1_3 \
             -sigalgs mldsa65 2>&1) || true
         if printf '%s' "$pq_out" | grep -qF "Peer signature type: mldsa65" \
