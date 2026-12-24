@@ -86,6 +86,10 @@ typedef struct {
     int http2_line;              /* line of the `http2` directive */
     int http2_prior_knowledge_line;
     int http2_max_streams_line;
+    unsigned early_hints;  /* 1 = enable 103 early hints, 0 = disabled */
+    char redirect_url[MF_PATH_LEN];  /* HTTP->HTTPS redirect target (optional) */
+    int redirect_line;
+
     int http2_max_header_list_line;
     size_t cache_bytes;
     size_t cache_file_max;
