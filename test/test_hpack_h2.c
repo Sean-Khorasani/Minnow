@@ -488,9 +488,15 @@ static int test_h2_parse_errors(void) {
         EXPECT_ERR(set_odd, sizeof(set_odd), H2_ERR_FRAME_SIZE_ERROR);
     }
     {
-        /* SETTINGS ENABLE_PUSH=1 from client */
-        uint8_t ep[15] = {0, 0, 6, H2_FRAME_SETTINGS, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 1};
+        /* SETTINGS ENABLE_PUSH=2 invalid; ENABLE_PUSH=0/1 legal from client */
+        uint8_t ep[15] = {0, 0, 6, H2_FRAME_SETTINGS, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 2};
         EXPECT_ERR(ep, sizeof(ep), H2_ERR_PROTOCOL_ERROR);
+        uint8_t ep0[15] = {0, 0, 6, H2_FRAME_SETTINGS, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0};
+        H2Conn *hc = http2_conn_create(100, 65536);
+        size_t cc = 0; H2Frame ff;
+        if (http2_frame_parse(hc, ep0, sizeof(ep0), &cc, &ff) != 1 ||
+            hc->peer_enable_push != 0) ok = 0;
+        http2_conn_destroy(hc);
     }
     {
         /* SETTINGS INITIAL_WINDOW_SIZE > 2^31-1 */
