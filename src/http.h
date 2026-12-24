@@ -19,7 +19,11 @@ typedef struct {
     const char *body;
     size_t body_len;
     size_t header_len;
+    size_t wire_len;        /* wire octets consumed (incl. chunk framing) */
     int minor;
+    int chunked;            /* Transfer-Encoding: chunked (decoded in place) */
+    int expect_continue;    /* Expect: 100-continue requested */
+    int cache_no_cache;     /* Cache-Control no-cache/max-age=0/no-store or Pragma */
     int keep_alive;
     int priority_urgency;  /* 0-7 (default 7) */
     int priority_incremental;  /* non-negative */
