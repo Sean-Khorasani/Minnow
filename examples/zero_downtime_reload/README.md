@@ -2,7 +2,7 @@
 
 One Minnow process (`workers 2`) serves `http://127.0.0.1:8092/` from
 `site-a/`. Reloading `webserver-reloaded.conf` swaps the root to `site-b/`
-and switches request logs from Common Log Format to JSON without a restart
+and switches request logs from Combined Log Format to JSON without a restart
 and without dropping requests or closing live connections.
 
 ## Run
@@ -37,8 +37,8 @@ Config logging is in the two files:
 - `webserver.conf`: `log_level info`, `log_format common`
 - `webserver-reloaded.conf`: `log_level info`, `log_format json`
 
-Reloading config B changes request lines from CLF to one JSON object per
-line; reloading config A changes them back.
+Reloading config B changes request lines from Combined Log Format to one
+JSON object per line; reloading config A changes them back.
 
 Runtime logging (shared across both workers via the SHM control block):
 
