@@ -310,6 +310,7 @@ const MfTlsCapability *mf_tls_context_create(MfTlsContext **ctx_out,
     cap.mldsa = 0;          /* Mbed TLS 3.6.5 has no ML-DSA authentication */
     cap.alpn = 1;
     cap.resumption = ctx->ticket_ready;
+    cap.cert_compression = 0;
     *ctx_out = ctx;
     if (capability_out) *capability_out = &cap;
     return &cap;
@@ -326,6 +327,12 @@ int mf_tls_context_add_cert(MfTlsContext *ctx, const MfTlsCertSource *source,
     unsigned k;
 
     if (!ctx || !source) {
+    if (source->cert_compression) {
+        if (error && error_len)
+            snprintf(error, error_len,
+                     "tls_cert_compression (RFC 8879) is not supported on mbedTLS; requires OpenSSL >= 4.0 with zlib");
+        return -1;
+    }
         if (error && error_len) snprintf(error, error_len, "null context or source");
         return -1;
     }
