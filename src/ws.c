@@ -172,7 +172,7 @@ WsTunnel *ws_create(const Route *route, const HttpRequest *request,
     char combined[256];
     int key_len, n;
 
-    if (!request->minor || !slice_ieq(request->method, "GET") && !slice_ieq(request->method, "CONNECT")) {
+    if (!request->minor || (!slice_ieq(request->method, "GET") && !slice_ieq(request->method, "CONNECT"))) {
         *status = 400;
         return NULL;
     }
