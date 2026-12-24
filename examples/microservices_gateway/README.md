@@ -54,31 +54,31 @@ the canary vhost overrides `log_format json`:
 
     tail -f /tmp/minnow/gateway.log
 
-A request to `stable.local` is logged in Combined Log Format (client IP,
-actual `Referer`/`User-Agent`, trailing `req_id=`); a request to
-`canary.local` is logged as one JSON object per line.
+A request to `stable.local` is logged in `common` format (client IP,
+timestamp, request, status, bytes, real `Referer`/`User-Agent` — or `""`
+when absent — and trailing `req_id=`, with no `-` placeholder columns);
+a request to `canary.local` is logged as one JSON object per line.
 
 Runtime control is enabled on `/tmp/minnow-gateway-admin.sock` (workers=2;
 changes are stored in the shared control block so every worker sees them
-immediately):
+immediately). Use `--admin` (or export `MFWS_ADMIN` in the same shell):
 
-    export MFWS_ADMIN=/tmp/minnow-gateway-admin.sock
+    export MFWS_ADMIN=/tmp/minnow-gateway-admin.sock   # or use --admin on each call
 
-    ./webserver ping
+    ./webserver --admin /tmp/minnow-gateway-admin.sock log_level debug
     ./webserver log_level                 # show current runtime level
     ./webserver log_level silent          # suppress request logs on all workers
     ./webserver log_level info            # restore request logs
-    ./webserver log_level debug
     ./webserver log_format                # show current runtime format
     ./webserver log_format json           # override all sites to JSON lines
-    ./webserver log_format common         # override all sites to CLF
+    ./webserver log_format common         # override all sites to common format
     ./webserver status stable.local       # resolved config (incl. log_level/format)
 
 To change logging in the **config**, edit `log_level` / `log_format` (global
 or inside a `server { }` block) in `webserver.conf` and restart, or apply a
 config-only change with `reload`:
 
-    ./webserver reload "$PWD/examples/microservices_gateway/webserver.conf"
+    ./webserver --admin /tmp/minnow-gateway-admin.sock reload "$PWD/examples/microservices_gateway/webserver.conf"
 
 Runtime admin values take precedence for request logs until the server is
 restarted; removing the runtime override is done by restarting.
@@ -88,9 +88,9 @@ restarted; removing the runtime override is done by restarting.
 `webserver-reloaded.conf` keeps the same listeners, TLS policy, site count
 and cache/timing settings, but changes the canary vhost's `root` to
 `canary-v2/` and drops its per-site `log_format` override. Reload it while
-serving:
+serving (use `--admin` when you do not export `MFWS_ADMIN`):
 
-    ./webserver reload "$PWD/examples/microservices_gateway/webserver-reloaded.conf"
+    ./webserver --admin /tmp/minnow-gateway-admin.sock reload "$PWD/examples/microservices_gateway/webserver-reloaded.conf"
 
 Then:
 
