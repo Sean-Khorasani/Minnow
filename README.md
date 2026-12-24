@@ -7,9 +7,11 @@ FastCGI, Node/apps via HTTP reverse proxy or WebSocket tunnel, SSE streaming
 passthrough). Linux-first (epoll + sendfile), with `_WIN32` guards kept for a
 future Windows build.
 
-**Current Status**: Phase 4 (HTTP/2) in progress. HTTP/1.1 fully functional with TLS,
-post-quantum cryptography, and backend offloading. HTTP/2 support partially
-implemented with HPACK and frame parsing.
+**Current Status**: Phase 4 (HTTP/2) core multiplexer working end-to-end.
+HTTP/1.1 and HTTP/2 (static, proxy, FastCGI, SSE, large-file streaming, flow
+control, HPACK) are functional with TLS 1.2/1.3, post-quantum cryptography and
+backend offloading; Extended CONNECT WebSocket over h2 and h2 priority/trailer
+extras remain in Phase 4.
 
 ## Build
 
@@ -26,10 +28,9 @@ implemented with HPACK and frame parsing.
 
 The default build vendors mbedTLS with a minimal server-only profile (TLS 1.2
 + 1.3, AEAD suites, classical + patched ML-KEM groups) and links it statically
-(binary ~750 KiB unstripped / ~646 KiB stripped, ~7.9 MiB idle RSS for a
-1-worker static config; no shared TLS libraries).
+(binary ~771 KiB unstripped / ~666 KiB stripped, no shared TLS libraries).
 `TLS_BACKEND=openssl` drops the vendored archive and links OpenSSL dynamically
-(measured with OpenSSL 4.1.1: ~186 KiB unstripped / ~166 KiB stripped plus
+(measured with OpenSSL 4.1.1: ~207 KiB unstripped / ~186 KiB stripped plus
 `libssl`/`libcrypto`; verified against system OpenSSL 3.0.13 and OpenSSL 4.1.1
 via `OPENSSL_PREFIX`). Both builds implement the same `src/tls_api.h` contract
 and pass the same test suite.
@@ -346,18 +347,20 @@ implementing HTTP:
 Frame masking, fragmentation, ping/pong and subprotocols are left to the
 backend app (see `examples/ws-chat/server.js` for a zero-dependency server).
 
-### HTTP/2 Support (Phase 4 - In Progress)
+### HTTP/2 Support (Phase 4 — core streams working, extras in progress)
 
-HTTP/2 (RFC 9113) is **in active development and not yet end-to-end
-interoperable**. Keep `http2 0` (default) and `tls_alpn http/1.1` (default)
-for production traffic until the stream engine lands.
+HTTP/2 (`http2 1`) enables concurrent HTTP/2 streams over TLS via ALPN `h2`
+and over cleartext via prior-knowledge preface (`http2_prior_knowledge 1`,
+RFC 9113 §3.3) or `Upgrade: h2c` compatibility for clients like curl `--http2`.
+HTTP/1.1 and HTTP/2 clients coexist on the same listeners.
 
 **Configuration directives:**
 
-    http2 0                       # default off (experimental Phase 4)
-    http2_max_streams 100         # maximum concurrent streams (1-8192)
-    http2_max_header_list 64k     # maximum header list size
-    http2_prior_knowledge 1       # h2c prior-knowledge (requires http2 1)
+    http2 0                       # default off; set 1 to enable HTTP/2 on site
+    http2_max_streams 128         # peer-initiated concurrent stream cap (1-8192)
+    http2_max_header_list 64k     # decoded header-list size cap
+    http2_prior_knowledge 1       # h2c prior-knowledge preface (requires http2 1)
+    tls_alpn h2,http/1.1          # ALPN protocols; h2 entry requires http2 1
 
 `tls_alpn` entries containing `h2` now **require `http2 1`** in the same
 resolved site scope (fail-closed config error otherwise) so ALPN can never
@@ -365,46 +368,50 @@ negotiate `h2` while the connection parser expects HTTP/1.1. `http2_max_*`
 line markers are per-scope so global knobs do not leak false validation
 errors into unrelated `server { }` blocks.
 
-**Completed and unit-tested (Phase 4 foundations):**
+**Working end-to-end (covered in `test/run_tests.sh` and `test/h2_probe.py`):**
 
-- ✅ **HPACK (RFC 7541)** (`src/hpack.c`): prefixed integers with overflow
-  protection, Huffman encoder and decoder (Appendix B codes, EOS forbidden in
-  data, strict <8-bit all-ones padding validation), static table 1–61 and
-  dynamic table with exact size accounting (+32 overhead), eviction,
-  SETTINGS-driven size limits and Dynamic Table Size Update instructions,
-  incremental / without-indexing / never-indexed literals in both directions,
-  and RFC 9113 §8.3 request pseudo-header validation.
-- ✅ **HTTP/2 frame codec** (`src/http2.c`): correct 24-bit payload length
-  framing, zero-length frame support, all RFC 9113 frame payload rules
-  (PADDED/PRIORITY stripping, SETTINGS pair validation/application,
-  WINDOW_UPDATE overflow checks, RST_STREAM/GOAWAY/PING length and stream-id
-  rules), unknown frame types ignored per §4.1, clean `1 / 0 / -1`
-  parsed/incomplete/error return contract, and outbound frame builders
-  (SETTINGS, PING, RST_STREAM, GOAWAY, WINDOW_UPDATE, HEADERS/CONTINUATION
-  with HPACK and max-frame-size splitting).
-- ✅ **Unit & RFC vector tests**: `test/test_hpack_h2.c` (run in-suite and via
-  `make test-codecs`) verifies all 16 official RFC 7541 Appendix C header
-  blocks (headers, dynamic table sizes and entry lists, including 256-octet
-  response eviction tables), byte-exact C.3/C.4 encoder output, plus integer,
-  Huffman, validation and frame edge cases. Also passes under ASan/UBSan with
-  leak detection during development.
+- ✅ **Full RFC 7541 HPACK** (`src/hpack.c`): Huffman encode/decode, dynamic
+  table with exact size accounting (+32 overhead), eviction, SETTINGS table
+  size limits and Dynamic Table Size Update instructions, all four field
+  representations; verified byte-for-byte against all 16 official RFC 7541
+  Appendix C vectors (including encoder byte-exactness for C.3/C.4).
+- ✅ **HTTP/2 frame codec & builders** (`src/http2.c`): RFC 9113 framing,
+  PADDED/PRIORITY stripping, SETTINGS validation/application, WINDOW_UPDATE
+  overflow checks, unknown frame tolerance, SETTINGS ACK, PING ACK, RST_STREAM,
+  GOAWAY, HEADERS + CONTINUATION splitting for outbound responses.
+- ✅ **Stream multiplexer & flow control** (`src/server.c`): per-connection
+  bounded stream table, HEADERS+CONTINUATION assembly, DATA request body
+  accumulation with connection/stream WINDOW_UPDATE receive flow control,
+  response DATA flow control respecting connection and stream send windows
+  and peer `MAX_FRAME_SIZE`, HPACK kept in sync across refused streams,
+  concurrent-stream cap enforcement (`REFUSED_STREAM`), stream error isolation
+  (`RST_STREAM`) vs connection errors (`GOAWAY`), and Rapid Reset budgets
+  (CVE-2023-44487 -> `ENHANCE_YOUR_CALM`). `SETTINGS_HEADER_TABLE_SIZE`
+  reduction from peer emits the required table-size update on next response.
+- ✅ **Dispatch integration**: static files (in-memory and large-file
+  `pread`/sendfile-class streaming), HTTP reverse proxy (GET/POST bodies and
+  upstream 4xx/5xx status passthrough), FastCGI (query strings and POST bodies),
+  SSE streaming (`text/event-stream` delivered as live DATA frames without
+  closing the TCP connection afterward) and `103 Early Hints` over h2. Runs
+  across multiple `SO_REUSEPORT` workers and logs `HTTP/2` in request lines.
+- ✅ **Multi-protocol ALPN**: fixed OpenSSL ALPN wire builder length math so
+  `tls_alpn h2,http/1.1` builds valid ALPN wire format; `http2 1` with
+  `tls_alpn h2,http/1.1` serves both HTTP/2 and HTTP/1.1 on one TLS port.
 
-**Still incomplete (Phase 4 remaining work):**
+**Still remaining in Phase 4 (extras/hardening):**
 
-- 🔄 **Stream multiplexer & response framing**: per-stream state mapping h2
-  streams onto static/proxy/FastCGI/WS dispatch, and emitting HTTP/2
-  HEADERS/DATA response frames instead of HTTP/1.1 wire bytes. Today's h2
-  connection bridge is transitional only — `curl --http2` / `--http2` prior
-  knowledge does **not** complete requests yet.
-- 🔄 **h2 DATA request bodies**, CONTINUATION header-block assembly across
-  multiple frames, connection/stream flow-control windows on send/recv.
-- 🔄 **h2c**: prior-knowledge preface handling before any partial preface
-  bytes hit the HTTP/1.1 parser, and full `Upgrade: h2` (`HTTP2-Settings`,
-  101 then h2 framing with stream 1 semantics).
-- 🔄 **Protocol hardening & extras**: SETTINGS server frame + ACK on connect,
-  PING ACK, Rapid Reset (CVE-2023-44487) / CONTINUATION flood budgets,
-  Extended CONNECT WebSocket over h2 (RFC 8441), h2 103/trailers, RFC 9218
-  priority handling, and end-to-end curl/raw-frame h2 integration tests.
+- 🔄 **WebSocket over h2**: RFC 8441 Extended CONNECT (`:protocol = websocket`)
+  through `src/ws.c` (`ENABLE_CONNECT_PROTOCOL` SETTINGS negotiation) — `ws`
+  routes currently answer non-h2 WebSocket upgrades only.
+- 🔄 **Priority & trailers extras**: RFC 9218 `Priority` urgency weighting in
+  response scheduling (headers are parsed and accepted; scheduling is FIFO)
+  and forwarding client h2 trailers upstream as HTTP/1 trailers. Server push
+  is disabled (`PUSH_PROMISE` refused), as recommended by RFC 9113.
+- 🔄 **External conformance suite**: run `h2spec`/`nghttp` interop and full
+  fuzz-lite corpus over the h2 frame/HPACK/CONTINUATION parsers (Phase 7 gate).
+
+Runnable demo: `examples/http2_demo/` (`sh examples/http2_demo/start.sh`),
+with browser protocol badge and parallel-vs-sequential fetch timings.
 
 ### Runtime control and stats
 
@@ -483,10 +490,10 @@ against a server on `127.0.0.1:18091`.
 - WebSocket tunnels (`src/ws.c`) share the same loop: backend connect,
   preamble, 101 flush and both byte pumps are nonblocking with bounded
   pending buffers (`c2b`/`b2c`, 1 MiB each).
-- HTTP/2 codec (`src/http2.c`, `src/hpack.c`): RFC 9113 frame parser and
-  frame builders plus RFC 7541 HPACK (Huffman + dynamic table) implemented
-  and unit-tested against RFC vectors; stream multiplexer and HTTP/2
-  response framing still in progress.
+- HTTP/2 (`src/http2.c`, `src/hpack.c` + `src/server.c`): RFC 9113 frame
+  codec/builders, RFC 7541 HPACK (Huffman + dynamic table) and a stream
+  multiplexer with flow control mapping onto static/proxy/FastCGI/SSE
+  dispatch; Extended CONNECT WS and priority weighting still to come.
 - Closed connections are reaped after the whole epoll batch: one batch can
   carry events for both the client and backend fd of the same connection.
 - The header-block end search uses an SSE2 SIMD scan on x86-64 with a
@@ -494,8 +501,8 @@ against a server on `127.0.0.1:18091`.
 
 ## Testing
 
-`make test` runs `test/run_tests.sh` (156 checks with the default mbedTLS
-backend, 145 with `TLS_BACKEND=openssl` on OpenSSL 3.0.13, 169 on OpenSSL
+`make test` runs `test/run_tests.sh` (192 checks with the default mbedTLS
+backend, 181 with `TLS_BACKEND=openssl` on OpenSSL 3.0.13, 205 on OpenSSL
 4.1.1 when a PQ-capable OpenSSL 3.5+ CLI is available; the extra checks are
 backend-aware): it starts a Node proxy backend, a
 Python FastCGI responder, the Node WebSocket chat backend and a Python SSE
@@ -523,7 +530,14 @@ redirect directive and zero-downtime reload propagation/validation on
 (official HPACK byte streams, Huffman coding, table evictions and size
 updates) and HTTP/2 frame parser/builder edge cases; config/HTTP checks also
 verify `tls_alpn h2` fail-closed validation and `early-hints` 103→200 delivery
-and per-site `0` override.
+and per-site `0` override. HTTP/2 end-to-end tests run curl `--http2`,
+`--http2-prior-knowledge` and HTTPS ALPN h2 (static, 300 KB streaming, proxy
+POST 200 KB and 404 passthrough, FastCGI GET/POST, two workers) plus
+`test/h2_probe.py` (17 wire checks: multiplexed concurrent streams,
+CONTINUATION assembly, receive flow control, HPACK table-shrink and refused-
+stream state sync, concurrent-stream `REFUSED_STREAM`, Rapid Reset /
+CONTINUATION / oversize-frame / invalid-settings / idle-RST / PUSH_PROMISE
+GOAWAY codes, PING/SETTINGS ACKs and SSE-then-next-stream connection reuse).
 
 The TLS section runs `test/tls_probe.py` against name-vhost HTTPS listeners
 using the fixtures in `test/tls/` (ECDSA alpha, RSA beta, wildcard, encrypted
@@ -565,12 +579,13 @@ against both builds with:
 
 ## Sample applications
 
-All thirteen samples live under [`examples/`](examples/README.md), each in its
+All fourteen samples live under [`examples/`](examples/README.md), each in its
 own folder with a README, config and run scripts. Web apps have two scripts —
 `start-backend.sh` and `start-frontend.sh` (the C webserver is the front door
 serving the UI and offloading to the backend); the static gallery, TLS demos,
 microservices gateway and zero-downtime reload demo ship a `start.sh` (plus
-helper probe/reload scripts where useful). The all-in-one demo hosts every app
+helper probe/reload scripts where useful). The HTTP/2 demo ships a `start.sh`.
+The all-in-one demo hosts every app
 front door from ONE webserver process via `server { }` blocks.
 
 | Port | Example | What it shows |
@@ -585,6 +600,7 @@ front door from ONE webserver process via `server { }` blocks.
 | 8087 | `examples/sinatra-linkloom/` | Linkloom link shortener: Ruby 3.2 Sinatra + WEBrick + SQLite backend on 4003, C server proxies `/api` + `/r`, redirect audit trail |
 | 8092 | `examples/zero_downtime_reload/` | Zero-downtime reload demo: `reload` swaps `site-a/` → `site-b/` and `common` → JSON request logs without dropping requests; `reload-demo.sh` streams traffic through a live reload |
 | 8094, 8444 | `examples/tls_pq_demo/` | HTTP→HTTPS redirect 8094 → HTTPS 8444; SNI vhosts for ECDSA P-256/P-384 and RSA-2048/3072; hybrid/raw ML-KEM groups; with an OpenSSL ≥ 3.5 build + `webserver-pq.conf`, `mldsa44.local` is the default (and `localhost`) dual-cert vhost plus ML-DSA-65/87 vhosts (ML-DSA cert needs client ML-DSA signature support; otherwise classical fallback); per-site JSON logging, runtime logging control and `probe.sh` |
+| 8096, 8446 | `examples/http2_demo/` | HTTP/2 (`http2 1`, RFC 7541 HPACK) over h2c prior knowledge + `Upgrade: h2c` on 8096 and TLS ALPN `h2` on 8446 with HTTP/1.1 fallback; parallel fetch timing UI, `start.sh` |
 | 8095, 8445 | `examples/microservices_gateway/` | HTTP→HTTPS redirect 8095 → 8445; one TLS API gateway with SNI vhosts `stable.local`/`canary.local` proxying two Python JSON microservices on 9101/9102; per-site logs, runtime logging; zero-downtime `reload` promotes `canary-v2/` |
 | 8443 | `examples/tls_demo/` | HTTPS + SNI demo: one process, alpha.local (ECDSA P-256, TLS 1.2+) and beta.local (RSA-2048, tls_min_version 1.3), ALPN, self-signed cert generator |
 | 8080-8087, 8090-8091 | `examples/all-in-one/` | Multi-site demo: ONE config, ONE process, ten front doors — all app front doors 8080-8087 plus name vhosts on 8090 (a.local/b.local/*.local) and `strict_host 421` on 8091 |
@@ -640,10 +656,9 @@ at these rates. Idle keep-alive connections are reaped after
   to backends); `Transfer-Encoding` requests are rejected 501.
 - One upstream connection per client request (no upstream connection pool).
 - Backend addresses must be literal IPs; no DNS resolution.
-- HTTP/2 (RFC 9113) support is in progress (Phase 4). HPACK (RFC 7541) and
-  the HTTP/2 frame codec pass official RFC unit vectors, but HTTP/2 stream
-  multiplexing and HTTP/2 response framing are not yet complete — leave
-  `http2 0` and default `tls_alpn http/1.1` enabled for real traffic.
+- HTTP/2 (`http2 1`) multiplexes streams with HPACK and flow control and
+  runs through static/proxy/FastCGI/SSE dispatch; Extended CONNECT WebSocket
+  over h2 (RFC 8441) and RFC 9218 priority weighting are not implemented yet.
   HTTP/3 (QUIC) is not implemented yet.
 - Built-in TLS 1.2/1.3 uses the fixed AES-256/128-GCM and ChaCha20-Poly1305
   suites. TLS 1.3 key exchange uses the fixed group order above
