@@ -60,6 +60,8 @@ static uint64_t cfg_reload_gen_seen = 0; /* SHM config generation already applie
 static MfTlsContext *tls_ctx;
 static const MfTlsCapability *tls_cap;
 static int admin_fd = -1;    /* unix admin control socket listener */
+static char admin_socket_path[MF_PATH_LEN];
+static pid_t server_main_pid; /* original pre-fork PID (removes bound socket) */
 static volatile sig_atomic_t stopping;
 static unsigned active_conns;
 
@@ -2037,7 +2039,11 @@ static void worker_loop(void) {
         tls_ctx = NULL;
         tls_cap = NULL;
     }
-    if (admin_fd >= 0) close(admin_fd);
+    if (admin_fd >= 0) { close(admin_fd); admin_fd = -1; }
+    /* Only the original master unlinks the shared listener path on graceful
+     * exit, so children exiting earlier never cut off the remaining workers. */
+    if (server_main_pid && getpid() == server_main_pid && admin_socket_path[0])
+        unlink(admin_socket_path);
     close(ep_fd);
 }
 
@@ -2216,7 +2222,13 @@ static int admin_client_mode(int argc, char **argv) {
     }
     strncat(line, "\n", sizeof(line) - strlen(line) - 1);
     if (mf_admin_request(path, line, &reply)) {
-        fprintf(stderr, "webserver: %s\n", strerror(errno));
+        int e = errno;
+        fprintf(stderr, "webserver: cannot connect to admin socket '%s': %s%s\n",
+                path, strerror(e),
+                e == ECONNREFUSED ? " (no server listening; stale socket file)" : "");
+        fprintf(stderr, "hint: pass --admin <socket> or set MFWS_ADMIN=<socket> "
+                        "matching the server's admin_listen (see startup log "
+                        "'admin control socket: ...')\n");
         return 1;
     }
     if (reply.len) {
@@ -2372,6 +2384,21 @@ int main(int argc, char **argv) {
     unsigned i;
 
     config_defaults(&cfg);
+    /* Explicit target socket option: webserver --admin <socket> <verb> [arg]
+     * (or -a). Overrides MFWS_ADMIN and avoids needing an env var or guessing
+     * among multiple running instances. */
+    if (argc > 1 && (!strcmp(argv[1], "--admin") || !strcmp(argv[1], "-a"))) {
+        if (argc < 4 || !is_admin_verb(argv[3])) {
+            fprintf(stderr, "usage: %s --admin <socket> <command> [arg]\n",
+                    argv[0]);
+            return 2;
+        }
+        if (setenv("MFWS_ADMIN", argv[2], 1)) {
+            perror("setenv");
+            return 1;
+        }
+        return admin_client_mode(argc - 2, argv + 2);
+    }
     if (argc > 1 && is_admin_verb(argv[1]) && access(argv[1], R_OK) != 0)
         return admin_client_mode(argc, argv);
     if (argc > 1) {
@@ -2434,8 +2461,15 @@ int main(int argc, char **argv) {
      * inherited by every worker. Failure is non-fatal: the server runs
      * without runtime control. */
     mf_ctl_init();
-    if (cfg.admin_listen)
+    server_main_pid = getpid();
+    if (cfg.admin_listen) {
         admin_fd = mf_admin_listen(cfg.admin_path[0] ? cfg.admin_path : NULL);
+        if (admin_fd >= 0) {
+            const char *ap = cfg.admin_path[0] ? cfg.admin_path
+                                               : mf_admin_socket_path();
+            snprintf(admin_socket_path, sizeof(admin_socket_path), "%s", ap);
+        }
+    }
     for (i = 1; i < cfg.workers; i++) {
         pid_t pid = fork();
         if (pid == 0) break;
