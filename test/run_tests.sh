@@ -60,7 +60,7 @@ setsid nohup "$WS" "$TMPCONF" >$TMP/ws.log 2>&1 </dev/null &
 WS_PID=$!
 
 cleanup() {
-    kill $WS_PID $NODE_PID $FCGI_PID $WS_BE_PID $SSE_BE_PID ${VHOST_PID:-} ${TLS_PIDS:-} ${REDIR_PID:-} ${RELOAD_PID:-} ${LOG_PID:-} ${LOGSITE_PID:-} ${EH_PID:-} ${H2_PID:-} 2>/dev/null || true
+    kill $WS_PID $NODE_PID $FCGI_PID $WS_BE_PID $SSE_BE_PID ${VHOST_PID:-} ${TLS_PIDS:-} ${REDIR_PID:-} ${RELOAD_PID:-} ${LOG_PID:-} ${LOGSITE_PID:-} ${EH_PID:-} ${H2_PID:-} ${UC_PID:-} 2>/dev/null || true
     wait 2>/dev/null || true
     rm -rf static/alpha static/wild static/gamma "${TLSROOT:-$DIR/static/tls}/alpha/big.bin" static/big.bin static/reval.txt
 }
@@ -1680,6 +1680,49 @@ for grp in range-single-small range-suffix-100 range-open-ended range-large-stre
     esac
 done
 fuser -k 18120/tcp 18121/tcp 18122/tcp 18123/tcp >/dev/null 2>&1 || true
+
+# --- Expect: 100-continue, chunked TE, smuggling & Cache-Control (workers=1) ---
+echo
+echo "--- HTTP upload, chunked decoding & cache control ---"
+UCROOT=$TMP/ucroot
+UCCC=$TMP/uccache
+mkdir -p "$UCROOT" "$UCCC"
+cp "$DIR/static/index.html" "$UCROOT/index.html"
+printf 'cache-v1\n' > "$UCCC/cc.txt"
+UCCONF=$TMP/ucserver.conf
+cat > "$UCCONF" <<EOF
+workers 1
+admin_listen none
+server {
+    listen 127.0.0.1:18140
+    root $UCROOT
+    index index.html
+    proxy /node 127.0.0.1:3000
+    fastcgi /php 127.0.0.1:9000 /index.php
+}
+server {
+    listen 127.0.0.1:18141
+    root $UCCC
+    index index.html
+    cache_revalidate 0
+    cache_max_age 30
+    cache_file_max 64k
+}
+EOF
+setsid nohup "$WS" "$UCCONF" >$TMP/ucserver.log 2>&1 </dev/null &
+UC_PID=$!
+for i in 1 2 3 4 5 6 7 8 9 10; do
+    curl -s -o /dev/null -m 1 http://127.0.0.1:18140/ && break
+    sleep 0.2
+done
+UC_OUT=$(python3 test/upload_cache_probe.py 18140 18141 "$UCCC" 2>$TMP/ucprobe.err || true)
+for grp in expect-100-interim-before-body expect-100-curl-libcurl-post expect-100-omitted-when-body-arrived expect-unsupported-417 expect-oversize-cl-413-no-100 expect-100-chunked-body chunked-basic-decoded chunked-extensions-and-uppercase-hex chunked-trailers-forwarded-upstream chunked-forbidden-trailer-400 te-cl-smuggling-400-and-close duplicate-transfer-encoding-400 transfer-encoding-list-400 non-chunked-transfer-coding-501 chunked-invalid-hex-size-400 chunked-bad-data-terminator-400 chunked-trailer-obs-fold-400 chunked-fastcgi-body-decoded pipelined-after-chunked-body-wire-offset fragmented-chunked-100-and-trailers cache-no-cache-forces-origin-revalidate cache-max-age-zero-and-quoted-forces-revalidate cache-no-store-and-pragma-fallback-revalidate cache-pragma-with-cc-ignored-and-quoted-safe cache-refresh-updates-body-and-length; do
+    case "$UC_OUT" in
+        *"UC-PASS $grp"*) ok "upload/cache: $grp" ;;
+        *) bad "upload/cache: $grp ($(printf '%s' "$UC_OUT" | grep 'UC-FAIL' | head -4 | tr '\n' ';'))" ;;
+    esac
+done
+fuser -k 18140/tcp 18141/tcp >/dev/null 2>&1 || true
 
 # --- HTTP->HTTPS redirect (config directive 'redirect') ------------------
 echo
