@@ -58,12 +58,12 @@ while [ "$i" -lt 40 ]; do
         echo "  curl -sk --resolve canary.local:8445:127.0.0.1 https://canary.local:8445/api/health"
         echo
         echo "  logs: tail -f $LOGDIR/gateway.log"
-        echo "  runtime logging (workers=2, shared):"
-        echo "    export MFWS_ADMIN=$ADMIN"
-        echo "    $ROOT/webserver log_level debug"
-        echo "    $ROOT/webserver log_format json"
+        echo "  runtime logging (workers=2, shared, via --admin socket):"
+        echo "    $ROOT/webserver --admin $ADMIN log_level debug"
+        echo "    $ROOT/webserver --admin $ADMIN log_format json"
+        echo "    $ROOT/webserver --admin $ADMIN log_level"
         echo "  zero-downtime canary promotion:"
-        echo "    $ROOT/webserver reload $HERE/webserver-reloaded.conf"
+        echo "    $ROOT/webserver --admin $ADMIN reload $HERE/webserver-reloaded.conf"
         exit 0
     fi
     i=$((i + 1))
