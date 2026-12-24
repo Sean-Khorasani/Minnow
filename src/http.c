@@ -169,6 +169,10 @@ int http_parse(HttpRequest *r, const char *data, size_t len,
             r->if_none_match = value;
         } else if (slice_ieq(name, "content-type")) {
             r->content_type = value;
+        } else if (slice_ieq(name, "referer")) {
+            if (!r->referer.p) r->referer = value;
+        } else if (slice_ieq(name, "user-agent")) {
+            if (!r->user_agent.p) r->user_agent = value;
         } else if (slice_ieq(name, "priority")) {
             if (!value.n) return 400;
             size_t i = 0;
