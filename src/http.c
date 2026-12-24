@@ -167,6 +167,16 @@ int http_parse(HttpRequest *r, const char *data, size_t len,
             if (contains_token(value, "keep-alive")) keep_alive = 1;
         } else if (slice_ieq(name, "if-none-match")) {
             r->if_none_match = value;
+        } else if (slice_ieq(name, "if-match")) {
+            if (!r->if_match.p) r->if_match = value;
+        } else if (slice_ieq(name, "if-modified-since")) {
+            if (!r->if_modified_since.p) r->if_modified_since = value;
+        } else if (slice_ieq(name, "if-unmodified-since")) {
+            if (!r->if_unmodified_since.p) r->if_unmodified_since = value;
+        } else if (slice_ieq(name, "if-range")) {
+            if (!r->if_range.p) r->if_range = value;
+        } else if (slice_ieq(name, "range")) {
+            if (!r->range.p) r->range = value;
         } else if (slice_ieq(name, "content-type")) {
             r->content_type = value;
         } else if (slice_ieq(name, "referer")) {
@@ -177,7 +187,7 @@ int http_parse(HttpRequest *r, const char *data, size_t len,
             if (!value.n) return 400;
             size_t i = 0;
             while (i < value.n && value.p[i] == ' ') i++;
-            int urgency = 7;
+            int urgency = 3; /* RFC 9218 §4 default urgency */
             int incremental = 0;
             if (i < value.n && value.p[i] == 'u') {
                 i++;
@@ -321,23 +331,63 @@ void http_format_date(uint64_t epoch, char output[30]) {
     }
 }
 
-int http_parse_date(Slice value, uint64_t *epoch) {
-    char text[64], weekday[4], month[4];
-    struct tm tm;
-    time_t result;
-    int day, year, hour, minute, second;
+static int parse_month_name3(const char *m) {
     static const char *months = "JanFebMarAprMayJunJulAugSepOctNovDec";
-    const char *found;
-    if (value.n >= sizeof(text)) return -1;
+    const char *p;
+    if (!m || strlen(m) != 3) return -1;
+    for (p = months; *p; p += 3)
+        if (!memcmp(p, m, 3)) return (int)(p - months) / 3;
+    return -1;
+}
+
+/* Parse HTTP-date (RFC 9110 §5.6.7): IMF-fixdate (preferred), plus obsolete
+ * RFC 850 and ANSI C asctime formats for tolerance. Rejects trailing junk,
+ * bad month names, and out-of-range calendar values (round-trip check). */
+int http_parse_date(Slice value, uint64_t *epoch) {
+    char text[64], wd[20], month[4];
+    struct tm tm, chk;
+    time_t result;
+    int day = 0, year = 0, hour = 0, minute = 0, second = 0, mon = -1, n = 0;
+
+    if (!epoch || !value.p || !value.n || value.n >= sizeof(text)) return -1;
     memcpy(text, value.p, value.n);
     text[value.n] = 0;
+    memset(month, 0, sizeof(month));
+
+    /* 1) IMF-fixdate: "Sun, 06 Nov 1994 08:49:37 GMT" */
+    if (sscanf(text, "%7[^,], %d %3s %d %d:%d:%d GMT%n",
+               wd, &day, month, &year, &hour, &minute, &second, &n) == 7 &&
+        (size_t)n == value.n && strlen(wd) == 3) {
+        mon = parse_month_name3(month);
+    }
+    /* 2) RFC 850: "Sunday, 06-Nov-94 08:49:37 GMT" */
+    if (mon < 0) {
+        char m2[4] = {0};
+        day = year = hour = minute = second = 0; n = 0;
+        if (sscanf(text, "%15[^,], %d-%3[^-]-%d %d:%d:%d GMT%n",
+                   wd, &day, m2, &year, &hour, &minute, &second, &n) == 7 &&
+            (size_t)n == value.n) {
+            mon = parse_month_name3(m2);
+            if (mon >= 0 && year >= 0 && year < 100)
+                year += (year < 70) ? 2000 : 1900;
+        }
+    }
+    /* 3) ANSI C asctime: "Sun Nov  6 08:49:37 1994" */
+    if (mon < 0) {
+        char m3[4] = {0};
+        day = year = hour = minute = second = 0; n = 0;
+        if (sscanf(text, "%3s %3s %d %d:%d:%d %d%n",
+                   wd, m3, &day, &hour, &minute, &second, &year, &n) == 7 &&
+            (size_t)n == value.n) {
+            mon = parse_month_name3(m3);
+        }
+    }
+    if (mon < 0 || day < 1 || day > 31 || year < 1 || hour < 0 || hour > 23 ||
+        minute < 0 || minute > 59 || second < 0 || second > 60)
+        return -1;
     memset(&tm, 0, sizeof(tm));
-    if (sscanf(text, "%3s, %d %3s %d %d:%d:%d GMT", weekday, &day, month,
-               &year, &hour, &minute, &second) != 7) return -1;
-    found = strstr(months, month);
-    if (!found || (found - months) % 3) return -1;
     tm.tm_mday = day;
-    tm.tm_mon = (int)(found - months) / 3;
+    tm.tm_mon = mon;
     tm.tm_year = year - 1900;
     tm.tm_hour = hour;
     tm.tm_min = minute;
@@ -348,6 +398,14 @@ int http_parse_date(Slice value, uint64_t *epoch) {
     result = timegm(&tm);
 #endif
     if (result < 0) return -1;
+#ifdef _WIN32
+    if (gmtime_s(&chk, &result)) return -1;
+#else
+    if (!gmtime_r(&result, &chk)) return -1;
+#endif
+    if (chk.tm_year != year - 1900 || chk.tm_mon != mon || chk.tm_mday != day ||
+        chk.tm_hour != hour || chk.tm_min != minute || chk.tm_sec != second)
+        return -1;
     *epoch = (uint64_t)result;
     return 0;
 }
