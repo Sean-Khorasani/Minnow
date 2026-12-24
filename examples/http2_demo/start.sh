@@ -41,6 +41,23 @@ if [ ! -s "$CERTS/h2.crt" ] || [ ! -s "$CERTS/h2.key" ]; then
 fi
 
 cp "$HERE/site/index.html" "$SITE/index.html"
+# Phase 5 sample assets:
+#   style.css  -> dynamically gzip-compressed by Minnow
+#   app.js     -> precompressed app.js.gz sidecar (generated with Python gzip)
+cat > "$SITE/style.css" <<'CSSEOF'
+/* Minnow HTTP/2 + gzip demo stylesheet */
+body { font-family: system-ui, sans-serif; margin: 2rem; color: #1c2733; background: #f8fafc; }
+h1 { color: #0f766e; font-size: 1.6rem; }
+.card { border: 1px solid #cbd5e1; border-radius: 8px; padding: 1rem 1.25rem; margin: 1rem 0; background: #ffffff; }
+CSSEOF
+python3 - "$SITE" <<'PYEOF'
+import gzip, sys
+site = sys.argv[1]
+js = ('// Minnow HTTP/2 compression demo module\n'
+      'export function greet(name) { return `Hello, ${name}, from compressed HTTP/2!`; }\n') * 80
+open(site + '/app.js', 'w', encoding='utf-8').write(js)
+open(site + '/app.js.gz', 'wb').write(gzip.compress(js.encode('utf-8'), compresslevel=9, mtime=0))
+PYEOF
 # Deterministic 256 KiB binary for download/multiplexing timing tests.
 python3 -c "import sys; p=sys.argv[1]; data=bytes((i % 251) for i in range(262144)); open(p,'wb').write(data)" \
     "$SITE/big.bin" 2>/dev/null || python3 -c "open('$SITE/big.bin','wb').write(b'Z'*262144)"
@@ -61,6 +78,11 @@ server {
     http2 1
     http2_prior_knowledge 1
     http2_max_streams 128
+    gzip 1
+    gzip_level 6
+    gzip_min_size 256
+    precompressed 1
+    prefer_precompressed 1
 }
 
 server {
@@ -74,6 +96,11 @@ server {
     index index.html
     http2 1
     http2_max_streams 128
+    gzip 1
+    gzip_level 6
+    gzip_min_size 256
+    precompressed 1
+    prefer_precompressed 1
 }
 EOF
 
@@ -93,6 +120,8 @@ while [ "$i" -lt 40 ]; do
         echo
         echo "  curl: curl --http2-prior-knowledge -o /dev/null -w 'version=%{http_version}' http://127.0.0.1:$HTTP_PORT/"
         echo "  curl: curl -k --http2 -o /dev/null -w 'version=%{http_version}' https://127.0.0.1:$HTTPS_PORT/"
+        echo "  gzip: curl --http2-prior-knowledge --compressed -D- -o /dev/null http://127.0.0.1:$HTTP_PORT/style.css"
+        echo "  sidecar .gz: curl --http2-prior-knowledge -H 'Accept-Encoding: gzip' -D- -o /dev/null http://127.0.0.1:$HTTP_PORT/app.js"
         echo "  logs: tail -f $LOG"
         echo "  log_level: $ROOT/webserver --admin $SOCK log_level debug"
         echo "  stop: fuser -k $HTTP_PORT/tcp $HTTPS_PORT/tcp"
