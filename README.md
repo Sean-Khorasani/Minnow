@@ -7,6 +7,10 @@ FastCGI, Node/apps via HTTP reverse proxy or WebSocket tunnel, SSE streaming
 passthrough). Linux-first (epoll + sendfile), with `_WIN32` guards kept for a
 future Windows build.
 
+**Current Status**: Phase 4 (HTTP/2) in progress. HTTP/1.1 fully functional with TLS,
+post-quantum cryptography, and backend offloading. HTTP/2 support partially
+implemented with HPACK and frame parsing.
+
 ## Build
 
     make                        # -> ./webserver (vendored mbedTLS 3.6.5, static)
@@ -21,9 +25,9 @@ future Windows build.
 
 The default build vendors mbedTLS with a minimal server-only profile (TLS 1.2
 + 1.3, AEAD suites, classical + patched ML-KEM groups) and links it statically
-(binary ~703 KiB, ~602 KiB stripped, no shared TLS libraries).
+(binary ~716 KiB, ~616 KiB stripped, no shared TLS libraries).
 `TLS_BACKEND=openssl` drops the vendored archive and links OpenSSL dynamically
-(binary ~139 KiB, ~122 KiB stripped with OpenSSL 4.1.1, plus
+(binary ~142 KiB, ~125 KiB stripped with OpenSSL 3.0.13, plus
 `libssl`/`libcrypto`; verified against system OpenSSL 3.0.13 and OpenSSL 4.1.1
 via `OPENSSL_PREFIX`). Both builds implement the same `src/tls_api.h` contract
 and pass the same test suite.
@@ -65,6 +69,30 @@ directory.
     backend_timeout 30        # seconds per backend request phase
     max_header 16k
     max_body 1m               # request bodies are bounded and buffered
+
+    log_level info            # verbosity: silent|error|warn|info|debug
+    log_format common         # output format: common (CLF) or json
+
+### Logging
+
+Startup output (stderr) always shows the server's identity and listener
+addresses:
+
+    minnow/0.1 starting: workers=1 max_connections=1024
+    listening on 0.0.0.0:8080 (tls=0)
+    admin control socket: /tmp/mfws-admin-1000.sock
+
+Every completed request also produces one log line (Common Log Format
+by default; `log_format json` switches to one JSON object per line):
+
+    3f2a9c01 - - [24/Dec/2026:12:00:00 -0700] "GET / HTTP/1.1" 200 4375 "-" "-"
+
+Request IDs are 16 hex characters. A client may supply its own via the
+`X-Request-Id` request header (values longer than 16 characters are
+ignored); the same ID is echoed back in the `X-Request-Id` response
+header. Verbosity can be changed at runtime with the admin command
+`log_level [silent|error|warn|info|debug]` (the CLI form works too:
+`./webserver log_level debug`).
 
 ### Multi-site hosting (`server { }` blocks)
 
@@ -111,7 +139,7 @@ file's directory, and are validated fail-closed with line-numbered errors:
     tls_cert certs/server.crt   # PEM or DER certificate (chains allowed)
     tls_key certs/server.key    # PEM or DER private key (unencrypted)
     tls_min_version 1.2         # default 1.2; or 1.3; never below 1.2
-    tls_alpn http/1.1           # only http/1.1 is available today
+    tls_alpn http/1.1           # default http/1.1; or h2,http/1.1 for HTTP/2
     tls_tickets 1               # default 1; 0 disables all resumption
     tls_crl crl.pem             # PEM/DER CRL loaded into the verify store
     tls_ocsp_staple ocsp.der    # static DER OCSP response (OpenSSL backend)
@@ -125,10 +153,9 @@ pair (dual-certificate mode); missing/malformed/encrypted/wrong-type
 (non-ML-DSA) material, mismatched PQ cert/key and a lone PQ directive abort
 startup. Config errors name the file and line, and relative paths resolve
 against the config file's directory. Encrypted private keys, missing files,
-malformed CRLs, ALPN protocols other than `http/1.1`, and TLS directives
-without `tls_listen` abort startup. Directives for features not implemented
-yet fail closed too (`tls_sct`, `tls_early_data 1`, `tls_ech_config`,
-`tls_ech_key`).
+malformed CRLs, and TLS directives without `tls_listen` abort startup.
+Directives for features not implemented yet fail closed too (`tls_sct`,
+`tls_early_data 1`, `tls_ech_config`, `tls_ech_key`).
 
 Protocol profile (fixed, explicit preference order, never library defaults):
 
@@ -143,7 +170,7 @@ Protocol profile (fixed, explicit preference order, never library defaults):
   groups `MLKEM768` (0x0201), `MLKEM512` (0x0200), `MLKEM1024` (0x0202).
   P-521, FFDHE and unlisted groups are rejected. TLS 1.2 uses classical
   groups only.
-- **ALPN**: server preference `http/1.1`; a client offering no overlap gets a
+- **ALPN**: server preference `http/1.1` or `h2,http/1.1`; a client offering no overlap gets a
   fatal `no_application_protocol` alert (RFC 7301).
 - **SNI**: each `tls_listen` socket picks the site's certificate by exact
   `server_name`, then single-label wildcard, then `default_server`, then first
@@ -267,6 +294,40 @@ implementing HTTP:
 Frame masking, fragmentation, ping/pong and subprotocols are left to the
 backend app (see `examples/ws-chat/server.js` for a zero-dependency server).
 
+### HTTP/2 Support (Phase 4 - In Progress)
+
+HTTP/2 (RFC 9113) support is partially implemented as part of Phase 4.
+Basic frame parsing and HPACK compression are working, with full integration
+in progress.
+
+**Configuration directives:**
+
+    http2 1                       # enable HTTP/2 on this site
+    http2_max_streams 100         # maximum concurrent streams (1-8192)
+    http2_max_header_list 64k     # maximum header list size
+    http2_prior_knowledge 1       # enable h2c prior-knowledge mode
+
+**Current HTTP/2 implementation status:**
+
+- ✅ **Frame parsing**: All HTTP/2 frame types implemented (DATA, HEADERS, PRIORITY, SETTINGS, PING, WINDOW_UPDATE, RST_STREAM, GOAWAY, CONTINUATION, PUSH_PROMISE)
+- ✅ **HPACK compression**: RFC 7541 compliant with static table (61 entries) and bounded dynamic table
+- ✅ **ALPN negotiation**: TLS `tls_alpn h2,http/1.1` for HTTPS HTTP/2
+- ✅ **Configuration parsing**: All HTTP/2 directives validated fail-closed
+- ✅ **Header validation**: RFC 9113 §8.3 pseudo-header validation
+- 🔄 **Stream mapping**: Basic stream abstraction mapping h2 streams to existing dispatch (in progress)
+- 🔄 **h2c support**: Prior-knowledge and Upgrade detection (in progress)
+- 🔄 **Extended features**: 103 Early Hints, response trailers, RFC 9218 Priority (planned)
+
+**Limitations during Phase 4 development:**
+
+- Request bodies on h2 streams are not yet wired (HEADERS with END_STREAM only)
+- Extended CONNECT for WebSocket over h2 is partial
+- Trailer parsing and flow control integration are in progress
+- Full end-to-end HTTP/2 request handling requires completion of stream abstraction
+
+**Test coverage:** HTTP/2 frame parser and HPACK have unit-level validation.
+Full protocol integration tests will be added as the stream mapping completes.
+
 ### Runtime control and stats
 
 Runtime control is enabled by default. It creates a mode-0600 Unix socket
@@ -289,6 +350,8 @@ when it is not a readable config path):
     ./webserver resume <site>        # back to running (alias: enable)
     ./webserver drain <site>         # drain state: new requests get 503
     ./webserver undrain <site>       # back to running
+    ./webserver log_level [silent|error|warn|info|debug]
+                                     # change log verbosity at runtime
     ./webserver quit                 # graceful shutdown of all workers
 
 `<site>` is a site index or a `server_name` from the config. Pausing or
@@ -316,6 +379,9 @@ against a server on `127.0.0.1:18091`.
 - WebSocket tunnels (`src/ws.c`) share the same loop: backend connect,
   preamble, 101 flush and both byte pumps are nonblocking with bounded
   pending buffers (`c2b`/`b2c`, 1 MiB each).
+- HTTP/2 support (`src/http2.c`, `src/hpack.c`): Frame parser and HPACK
+  compression implemented; stream abstraction mapping to existing dispatch
+  in progress.
 - Closed connections are reaped after the whole epoll batch: one batch can
   carry events for both the client and backend fd of the same connection.
 - The header-block end search uses an SSE2 SIMD scan on x86-64 with a
@@ -360,7 +426,13 @@ groups plus retained classical groups, default hybrid preference, HRR,
 unsupported-group rejection, malformed key-share `illegal_parameter` probes,
 TLS 1.2 rejection of PQ-only groups, dual-cert ML-DSA vs classical selection
 with SNI isolation, relative PQ path resolution, and fail-closed wrong-type/
-mismatched/encrypted/malformed PQ material. `make test-pq` and
+mismatched/encrypted/malformed PQ material.
+
+**HTTP/2 testing** (Phase 4): Frame parser and HPACK compression have
+unit-level validation. Full protocol integration tests will be added as
+stream mapping completes.
+
+`make test-pq` and
 `make test-dsa` run the reduced NIST ACVP KAT subsets (42 ML-KEM and 79
 ML-DSA checks across all parameter sets). The script needs `openssl` CLI in
 addition to node/python3; PQ negotiation/dual-cert tests use a PQ-capable
@@ -390,9 +462,10 @@ webserver process via `server { }` blocks.
 | 8084 | `examples/sse-dashboard/` | Live metrics dashboard via SSE `/events` + `/api`, Node backend on 4001 |
 | 8085 | `examples/static-gallery/` | Seven static showcase pages served from cache: Canvas game, WebGL shader, Web Audio synth, SVG/SMIL orrery, 827-byte Wasm Mandelbrot kernel, offline-first encrypted PWA vault, retro 1996 homepage |
 | 8443 | `examples/tls_demo/` | HTTPS + SNI demo: one process, alpha.local (ECDSA P-256, TLS 1.2+) and beta.local (RSA-2048, tls_min_version 1.3), ALPN, self-signed cert generator |
+| 8444 | `examples/tls_pq_demo/` | Post-quantum TLS demo: ML-KEM groups and ML-DSA dual-cert authentication with OpenSSL ≥ 3.5 |
 | 8086 | `examples/fastapi-inventory/` | Parts Bin stock inventory: Python 3.12 FastAPI + Uvicorn + SQLite (WAL) backend on 4002, C server proxies `/api`, transactional stock adjustments |
 | 8087 | `examples/sinatra-linkloom/` | Linkloom link shortener: Ruby 3.2 Sinatra + WEBrick + SQLite backend on 4003, C server proxies `/api` + `/r`, redirect audit trail |
-| 8080-8087, 8090, 8091 | `examples/all-in-one/` | Multi-site demo: ONE config, ONE process, ten front doors — name vhosts (a.local/b.local/*.local), strict_host 421, and every app above behind one front door |
+| 8080-8087, 8090, 8091, 8443-8444 | `examples/all-in-one/` | Multi-site demo: ONE config, ONE process, ten front doors — name vhosts (a.local/b.local/*.local), strict_host 421, and every app above behind one front door |
 
 Each script is idempotent, frees only the port it owns, starts its process
 detached with `setsid nohup`, and waits until that port answers. Logs go to
@@ -433,14 +506,13 @@ at these rates. Idle keep-alive connections are reaped after
   to backends); `Transfer-Encoding` requests are rejected 501.
 - One upstream connection per client request (no upstream connection pool).
 - Backend addresses must be literal IPs; no DNS resolution.
-- HTTP/2 (RFC 9113) is served on the same port via ALPN `h2` (config
-  `http2 1`), plus h2c prior-knowledge and Upgrade; request bodies on
-  h2 streams are not yet wired (HEADERS with END_STREAM only), and
-  Extended CONNECT/`RST_STREAM`/trailer parsing is partial. HTTP/3
-  (QUIC) is not implemented. Built-in TLS 1.2/1.3 uses the fixed
-  AES-256/128-GCM and ChaCha20-Poly1305 suites. TLS 1.3 key exchange uses the
-  fixed group order above (hybrid/raw ML-KEM plus X25519/P-256/P-384,
-  capability-gated); TLS 1.2 keeps the classical groups only.
+- HTTP/2 (RFC 9113) support is in progress (Phase 4). Frame parsing and
+  HPACK compression are implemented; stream mapping to existing dispatch
+  is under development. HTTP/3 (QUIC) is not implemented yet.
+- Built-in TLS 1.2/1.3 uses the fixed AES-256/128-GCM and ChaCha20-Poly1305
+  suites. TLS 1.3 key exchange uses the fixed group order above
+  (hybrid/raw ML-KEM plus X25519/P-256/P-384, capability-gated); TLS 1.2
+  keeps the classical groups only.
 - Post-quantum authentication (`tls_cert_pq`/`tls_key_pq`) requires the
   OpenSSL ≥ 3.5 backend; mbedTLS and older OpenSSL fail closed at startup.
   Raw ML-KEM groups follow a working-group draft (values isolated in
