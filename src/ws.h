@@ -26,6 +26,13 @@ typedef struct WsTunnel WsTunnel;
 WsTunnel *ws_create(const Route *route, const HttpRequest *request,
                     const char *raw_headers, const char *client_addr,
                     const MfClient *client, int *status);
+/* Extended CONNECT over HTTP/2 (RFC 8441): no HTTP/1 Upgrade or
+ * Sec-WebSocket-Key/Accept handshake — :protocol pseudo-header carries
+ * protocol selection. Caller sends HTTP/2 :status 200 HEADERS once ws_ready.
+ * Uses Slice target for MFWS/1 preamble and MfClient callbacks for client I/O. */
+WsTunnel *ws_create_h2(const Route *route, Slice target,
+                       const char *client_addr, const MfClient *client,
+                       int *status);
 int ws_fd(const WsTunnel *ws);
 int ws_want_backend(const WsTunnel *ws);  /* WS_EV_READ | WS_EV_WRITE */
 int ws_event(WsTunnel *ws, int events);    /* 1 = done, 0 = continue */
