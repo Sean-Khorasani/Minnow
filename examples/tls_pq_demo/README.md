@@ -268,3 +268,23 @@ done
 
 See the main [README](../../README.md#post-quantum-tls) for the capability
 matrix, fail-closed rules and TLS directives.
+
+
+## TLS certificate compression (RFC 8879, zlib-enabled OpenSSL builds)
+
+When `webserver` is linked against an OpenSSL ≥ 4.0 built with `zlib` or
+`zlib-dynamic` (`./webserver --tls-features` prints `cert_compression_zlib=1`),
+`start.sh` writes a runtime config under `/tmp/minnow/` that adds
+`tls_cert_compression 1` to every TLS vhost above without modifying the tracked
+`.conf` files. All `probe.sh` checks (38/38) continue to pass because clients
+that do not advertise `compress_certificate` (or use OpenSSL 3.0) receive normal
+uncompressed certificates. On non-zlib or mbedTLS builds `start.sh` uses the
+original `.conf` unchanged. Verify compressed handshake messages with a matching
+`zlib`-enabled `openssl` client:
+
+```sh
+$HOME/.local/openssl-4.1.1-zlib/bin/openssl s_client \
+    -connect 127.0.0.1:8444 -servername mldsa65.local -tls1_3 -msg \
+    -sigalgs mldsa65 </dev/null 2>&1 | grep CompressedCertificate
+# (run with LD_LIBRARY_PATH=$HOME/.local/openssl-4.1.1-zlib/lib)
+```
