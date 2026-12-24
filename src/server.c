@@ -282,6 +282,18 @@ static const char *status_text(int status) {
     }
 }
 
+static void send_early_hint(Conn *c, const char *link, const char *resource) {
+    Buffer *out = &c->out;
+    buffer_free(out);
+    buffer_printf(out, "HTTP/1.1 103 Early Hints\r\n"
+                       "Link: <%s>; rel=preload; as=\"%s\"\r\n\r\n",
+                  resource, link);
+    c->state = 2;
+    c->ctl_status = 103;
+    c->ctl_bytes = 0;
+    conn_update(c);
+}
+
 static void send_error(Conn *c, int status) {
     const char *text = status_text(status);
     Buffer *out = &c->out;
