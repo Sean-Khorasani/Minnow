@@ -17,6 +17,21 @@ check() { # check <desc> <expected> <actual>
     if [ "$2" = "$3" ]; then ok "$1"; else bad "$1 (expected [$2], got [$3])"; fi
 }
 
+# admin_send <socket> <command>: send one line to a unix admin socket.
+admin_send() {
+    python3 -c '
+import socket, sys
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.connect(sys.argv[1])
+s.sendall((sys.argv[2] + chr(10)).encode())
+s.settimeout(2)
+try:
+    sys.stdout.write(s.recv(4096).decode())
+except Exception:
+    pass
+' "$1" "$2"
+}
+
 PORT=$(sed -n 's/^listen [0-9.]*:\([0-9]*\).*/\1/p' "$CONF" | head -1)
 BASE="http://127.0.0.1:$PORT"
 
@@ -45,7 +60,7 @@ setsid nohup "$WS" "$TMPCONF" >$TMP/ws.log 2>&1 </dev/null &
 WS_PID=$!
 
 cleanup() {
-    kill $WS_PID $NODE_PID $FCGI_PID $WS_BE_PID $SSE_BE_PID ${VHOST_PID:-} ${TLS_PIDS:-} 2>/dev/null || true
+    kill $WS_PID $NODE_PID $FCGI_PID $WS_BE_PID $SSE_BE_PID ${VHOST_PID:-} ${TLS_PIDS:-} ${REDIR_PID:-} ${RELOAD_PID:-} 2>/dev/null || true
     wait 2>/dev/null || true
     rm -rf static/alpha static/wild static/gamma "${TLSROOT:-$DIR/static/tls}/alpha/big.bin" static/big.bin static/reval.txt
 }
@@ -1188,6 +1203,46 @@ case "$REDIRECT_HDR" in
     *) bad "redirect Location header (got: $(printf '%s' "$REDIRECT_HDR" | grep -i '^location'))" ;;
 esac
 kill $REDIR_PID 2>/dev/null || true
+
+# --- config reload (zero-downtime) ----------------------------------------
+echo
+echo "--- config reload ---"
+RELOAD_A=$TMP/reload_a
+RELOAD_B=$TMP/reload_b
+mkdir -p "$RELOAD_A" "$RELOAD_B"
+printf 'A\n' > "$RELOAD_A/index.html"
+printf 'B\n' > "$RELOAD_B/index.html"
+RELOAD_CONF=$TMP/reload.conf
+RELOAD_ADMIN_SOCK=/tmp/mfws-admin-reload-test.sock
+cat > "$RELOAD_CONF" << EOF
+workers 1
+admin_listen $RELOAD_ADMIN_SOCK
+listen 127.0.0.1:18087
+root $RELOAD_A
+index index.html
+EOF
+setsid nohup "$WS" "$RELOAD_CONF" >$TMP/reload_ws.log 2>&1 </dev/null &
+RELOAD_PID=$!
+for i in 1 2 3 4 5 6 7 8 9 10; do curl -s -o /dev/null -m 1 http://127.0.0.1:18087/ && break; sleep 0.2; done
+RELOAD_OUT=$(curl -s -m 2 http://127.0.0.1:18087/)
+check "reload initial root A" "A" "$RELOAD_OUT"
+sed "s|$RELOAD_A|$RELOAD_B|" "$RELOAD_CONF" > "$TMP/reload2.conf"
+RELOAD_REPLY=$(admin_send "$RELOAD_ADMIN_SOCK" "reload $TMP/reload2.conf")
+case "$RELOAD_REPLY" in
+    *"OK config reloaded"*) ok "reload command reply" ;;
+    *) bad "reload command reply (got: $RELOAD_REPLY)" ;;
+esac
+RELOAD_OUT2=$(curl -s -m 2 http://127.0.0.1:18087/)
+check "reload new root B" "B" "$RELOAD_OUT2"
+sed "s|18087|18088|" "$RELOAD_CONF" > "$TMP/reload3.conf"
+RELOAD_REPLY2=$(admin_send "$RELOAD_ADMIN_SOCK" "reload $TMP/reload3.conf")
+case "$RELOAD_REPLY2" in
+    *"ERR"*) ok "reload rejects listener change" ;;
+    *) bad "reload rejects listener change (got: $RELOAD_REPLY2)" ;;
+esac
+fuser -k 18087/tcp >/dev/null 2>&1 || true
+rm -f "$RELOAD_ADMIN_SOCK"
+
 
 # --- ML-KEM known-answer tests (NIST ACVP vector subset) --------------------
 echo
