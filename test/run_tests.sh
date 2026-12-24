@@ -60,7 +60,7 @@ setsid nohup "$WS" "$TMPCONF" >$TMP/ws.log 2>&1 </dev/null &
 WS_PID=$!
 
 cleanup() {
-    kill $WS_PID $NODE_PID $FCGI_PID $WS_BE_PID $SSE_BE_PID ${VHOST_PID:-} ${TLS_PIDS:-} ${REDIR_PID:-} ${RELOAD_PID:-} ${LOG_PID:-} ${LOGSITE_PID:-} 2>/dev/null || true
+    kill $WS_PID $NODE_PID $FCGI_PID $WS_BE_PID $SSE_BE_PID ${VHOST_PID:-} ${TLS_PIDS:-} ${REDIR_PID:-} ${RELOAD_PID:-} ${LOG_PID:-} ${LOGSITE_PID:-} ${EH_PID:-} 2>/dev/null || true
     wait 2>/dev/null || true
     rm -rf static/alpha static/wild static/gamma "${TLSROOT:-$DIR/static/tls}/alpha/big.bin" static/big.bin static/reval.txt
 }
@@ -1428,6 +1428,116 @@ else
 fi
 fuser -k 18093/tcp >/dev/null 2>&1 || true
 rm -f "$LOGSITE_SOCK"
+
+# --- HTTP/2 frame codec + HPACK unit vectors --------------------------------
+echo
+echo "--- HTTP/2 / HPACK codec unit tests ---"
+if "${CC:-cc}" -O2 -Wall -Wextra -Isrc \
+    test/test_hpack_h2.c src/hpack.c src/http2.c src/util.c \
+    -o "$TMP/test_hpack_h2" >$TMP/test_hpack_h2_build.log 2>&1; then
+    ok "HPACK + HTTP/2 codec unit test compiles warning-free"
+    UNIT_OUT=$("$TMP/test_hpack_h2" 2>$TMP/test_hpack_h2.err || true)
+    for grp in hpack-int hpack-huffman hpack-rfc-vectors hpack-errors hpack-validate \
+               h2-frame-parse-valid h2-frame-parse-errors h2-frame-build-roundtrip; do
+        case "$UNIT_OUT" in
+            *"UNIT-PASS $grp"*) ok "codec unit group $grp" ;;
+            *) bad "codec unit group $grp ($(cat $TMP/test_hpack_h2.err | head -3))" ;;
+        esac
+    done
+else
+    bad "HPACK + HTTP/2 codec unit test compiles warning-free ($(cat $TMP/test_hpack_h2_build.log | head -3))"
+    for grp in 1 2 3 4 5 6 7 8; do bad "codec unit group #$grp (build failed)"; done
+fi
+
+# Config validation + 103 Early Hints regression tests (RFC 9113 §10 / 103).
+echo
+echo "--- HTTP config validation & 103 Early Hints ---"
+# tls_alpn h2 without http2 1 must fail closed with line-numbered error.
+TLS_ALPN_NO_H2=$TMP/alpn_h2_noh2.conf
+cat > "$TLS_ALPN_NO_H2" <<EOF
+server {
+    tls_listen 127.0.0.1:18112
+    tls_cert $DIR/test/tls/alpha.crt
+    tls_key $DIR/test/tls/alpha.key
+    tls_alpn h2,http/1.1
+}
+EOF
+if "$WS" "$TLS_ALPN_NO_H2" >/dev/null 2>$TMP/alpn_h2_noh2.err; then
+    bad "tls_alpn h2 without http2 1 rejected at startup"
+else
+    if grep -q "tls_alpn with h2 requires http2 1" $TMP/alpn_h2_noh2.err; then
+        ok "tls_alpn h2 without http2 1 fails closed"
+    else
+        bad "tls_alpn h2 without http2 1 fails closed (got: $(cat $TMP/alpn_h2_noh2.err))"
+    fi
+fi
+
+# h2c Upgrade header without http2 1 must not switch protocol (ordinary 200).
+curl -s -o /dev/null -w '' "$BASE/" >/dev/null
+H2UP_CODE=$(curl -s -o /dev/null -w '%{http_code}' \
+    -H 'Connection: Upgrade, keep-alive' -H 'Upgrade: h2' -H 'HTTP2-Settings: AAMAAABkAAQAAP__' \
+    "$BASE/")
+check "Upgrade: h2 rejected for h2 upgrade handling on non-http2 site" 200 "$H2UP_CODE"
+
+# early-hints 0 overrides global early-hints 1, and early-hints 1 emits BOTH
+# the 103 interim response and the real 200 final response.
+EH_ROOT=$TMP/ehroot
+mkdir -p "$EH_ROOT"
+printf 'early-hints-body\n' > "$EH_ROOT/index.html"
+EH_CONF=$TMP/eh.conf
+cat > "$EH_CONF" <<EOF
+workers 2
+listen 127.0.0.1:18088
+root $EH_ROOT
+index index.html
+early-hints 1
+early_hint "</style.css>; rel=preload; as=style"
+server {
+    listen 127.0.0.1:18112
+    root $EH_ROOT
+    index index.html
+    early-hints 0
+}
+server {
+    listen 127.0.0.1:18113
+    root $EH_ROOT
+    index index.html
+    early-hints 1
+}
+EOF
+setsid nohup "$WS" "$EH_CONF" >$TMP/eh.log 2>&1 </dev/null &
+EH_PID=$!
+for i in 1 2 3 4 5 6 7 8 9 10; do
+    curl -s -o /dev/null -m 1 http://127.0.0.1:18088/ && break
+    sleep 0.2
+done
+EH_OUT=$(curl -s -i --max-time 3 http://127.0.0.1:18088/ | tr -d '\r' || true)
+case "$EH_OUT" in
+    *"HTTP/1.1 103 Early Hints"*'Link: </style.css>; rel=preload; as=style'*"HTTP/1.1 200 OK"*"early-hints-body"*)
+        ok "early-hints 1 sends 103 with configured Link then real 200 body" ;;
+    *)
+        bad "early-hints 1 sends 103 with configured Link then real 200 body (got: $(printf '%s' "$EH_OUT" | head -8 | tr '\n' '|'))" ;;
+esac
+EH_REQLINK=$(curl -s -i --max-time 3 -H 'Link: </other.css>; rel=preload' http://127.0.0.1:18113/ | tr -d '\r' || true)
+case "$EH_REQLINK" in
+    *"HTTP/1.1 103 Early Hints"*"Link: </other.css>; rel=preload"*"HTTP/1.1 200 OK"*"early-hints-body"*)
+        ok "early-hints 1 emits 103 for Link and then final 200 response" ;;
+    *)
+        bad "early-hints 1 emits 103 for Link and then final 200 response" ;;
+esac
+EH_NOHINT=$(curl -s -i --max-time 3 http://127.0.0.1:18113/ | tr -d '\r' || true)
+case "$EH_NOHINT" in
+    *"103 Early Hints"*) bad "early-hints sends no empty 103 without Link hints" ;;
+    *"HTTP/1.1 200 OK"*early-hints-body*) ok "early-hints sends no empty 103 without Link hints" ;;
+    *) bad "early-hints sends no empty 103 without Link hints" ;;
+esac
+EH_OFF=$(curl -s -i --max-time 3 -H 'Link: </other.css>; rel=preload' http://127.0.0.1:18112/ | tr -d '\r' || true)
+case "$EH_OFF" in
+    *"103 Early Hints"*) bad "per-site early-hints 0 overrides global early-hints 1" ;;
+    *"HTTP/1.1 200 OK"*early-hints-body*) ok "per-site early-hints 0 overrides global early-hints 1" ;;
+    *) bad "per-site early-hints 0 overrides global early-hints 1" ;;
+esac
+fuser -k 18088/tcp 18112/tcp 18113/tcp >/dev/null 2>&1 || true
 
 # --- HTTP->HTTPS redirect (config directive 'redirect') ------------------
 echo
