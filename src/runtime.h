@@ -32,6 +32,8 @@
 #define MF_CTL_MAGIC 0x4d4643544c3031ULL /* "MFCTL01" */
 #define MF_CTL_MAX_CONNS 4096
 #define MF_CTL_MAX_WORKERS 256
+#define MF_LOG_OVERRIDE_LEVEL  1u
+#define MF_LOG_OVERRIDE_FORMAT 2u
 
 typedef enum {
     MF_SITE_RUNNING = 0,
@@ -54,6 +56,14 @@ typedef struct {
      * re-reads the config file and swaps its own copy. */
     char config_path[MF_PATH_LEN];
     uint64_t config_gen;
+    /* Runtime logging state shared by every worker (logging.c):
+     * log_level/log_format are the current global values; the bits in
+     * log_override (MF_LOG_OVERRIDE_*) mark values explicitly changed via
+     * the admin socket, which then override per-site config for request
+     * logs. */
+    volatile uint32_t log_level;
+    volatile uint32_t log_format;
+    volatile uint32_t log_override;
     /* Per-site control + stats. */
     struct {
         volatile uint32_t state;   /* SiteState */
