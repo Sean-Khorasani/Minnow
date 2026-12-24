@@ -65,7 +65,8 @@ directory.
     cache_file_max 128k      # files <= this are cached fully in RAM;
                              # larger files are served fd-only via sendfile
     cache_entries 512         # bounded LRU entry count
-    cache_revalidate 1        # restat on every hit (cheap correctness)
+    cache_revalidate 1        # restat freshness; 0 serves cached until evicted
+                              # (request Cache-Control: no-cache still refreshes)
     cache_max_age 0           # Cache-Control max-age to emit (0 = none)
 
     max_connections 1024      # per worker
@@ -177,6 +178,53 @@ HTTP/1.1 and HTTP/2 (and HTTPS):
 - `If-Range` accepts a strong entity-tag exact match or an HTTP-date exactly
   matching `Last-Modified`; a mismatch or `W/` weak tag ignores `Range` and
   serves full `200` content (never `412`).
+
+### Uploads: `Expect: 100-continue` and chunked `Transfer-Encoding`
+
+- **`Expect: 100-continue`** (RFC 9110 §10.1.1): once complete valid headers
+  are parsed and the body is still incomplete, Minnow immediately writes an
+  interim `HTTP/1.1 100 Continue` without disturbing response state and keeps
+  reading the request body. If the body already arrived with the headers no
+  `100` is sent (final response directly). Over-limit `Content-Length`
+  (`max_body`) answers `413` immediately without `100`. Expectations other
+  than `100-continue` (or `Expect` on HTTP/1.0) answer `417 Expectation Failed`.
+- **`Transfer-Encoding: chunked` decoding** (RFC 9112 §7.1): chunked request
+  bodies are decoded in place with a read-only validation pass followed by a
+  forward compaction pass, so partial reads across arbitrary TCP/TLS segments
+  retry safely and pipelined keep-alive requests after the final chunk are
+  preserved exactly (`wire_len` tracks raw wire octets consumed).
+  - Chunk extensions (`chunk-ext` after `;`, BWS allowed) are accepted and
+    ignored; chunk data CRLF and chunk-size hex syntax are strictly checked.
+  - Trailer sections are parsed, and forbidden framing trailers
+    (`Content-Length`, `Transfer-Encoding`, `Trailer`, `Host`, `Connection`)
+    and `obs-fold` lines are rejected with `400`. Valid client trailers are
+    forwarded by HTTP `proxy` routes to upstream HTTP/1.1 backends using
+    chunked framing and a `Trailer:` header (FastCGI passes the decoded body
+    with exact `CONTENT_LENGTH`).
+  - Request-smuggling rules: `Transfer-Encoding` + `Content-Length` together
+    → `400` (connection closed); duplicate `Transfer-Encoding` headers → `400`;
+    comma-separated `Transfer-Encoding` lists → `400`; non-chunked single
+    transfer codings (`gzip`) → `501`; invalid hex sizes, bad chunk CRLFs or
+    numeric `Content-Length` overflow → `400`. Responses to header/TE parse
+    errors close the connection so pipelined smuggled bytes are never served.
+
+### Cache-Control request handling (`no-cache` / stale cache refresh)
+
+When `cache_revalidate 0` is configured, static hits normally serve from
+memory without stat-ing the file. Request cache-control directives still let
+clients force freshness from disk:
+
+- `Cache-Control: no-cache`, `Cache-Control: max-age=0` (also `max-age="0"`)
+  or `Cache-Control: no-store` force `entry_refresh()` revalidation against
+  the current file before serving (via `cache_lookup_ex`).
+- `Pragma: no-cache` triggers the same revalidation **only** when no
+  `Cache-Control` header is present (RFC 9111 §5.4: `Cache-Control` wins even
+  if `Pragma` arrives earlier on the header line).
+- Directive scanning is quote-aware (`Cache-Control: custom="no-cache"` is
+  not mistaken for the `no-cache` directive).
+- Refreshed entries update body bytes, `Content-Length`, `ETag`,
+  `Last-Modified` and `304` validators; static cache is per worker process
+  (each SO_REUSEPORT worker owns its own cache instance).
 
 ### Multi-site hosting (`server { }` blocks)
 
@@ -547,8 +595,8 @@ against a server on `127.0.0.1:18091`.
 
 ## Testing
 
-`make test` runs `test/run_tests.sh` (233 checks with the default mbedTLS
-backend, 222 with `TLS_BACKEND=openssl` on OpenSSL 3.0.13, 246 on OpenSSL
+`make test` runs `test/run_tests.sh` (258 checks with the default mbedTLS
+backend, 247 with `TLS_BACKEND=openssl` on OpenSSL 3.0.13, 271 on OpenSSL
 4.1.1 when a PQ-capable OpenSSL 3.5+ CLI is available; the extra checks are
 backend-aware): it starts a Node proxy backend, a
 Python FastCGI responder, the Node WebSocket chat backend and a Python SSE
@@ -592,6 +640,16 @@ suffix, open-ended, coalesced and multipart ranges, large-file streaming
 slices, 416/malformed handling, over h2c and TLS-h2; `If-Match` strong vs
 `If-None-Match` weak, `If-Modified-Since`, `If-Unmodified-Since` including
 RFC 850 dates and invalid-date tolerance, precedence matrix, `If-Range`).
+`test/upload_cache_probe.py` adds 25 upload/chunked/cache checks (raw 100-continue
+handshake timing before body send, curl `Expect` libcurl interop, 100 omission
+when body already sent, oversized CL 413 without 100, chunked extensions,
+chunked trailers forwarded upstream, FastCGI chunked body decode, pipelined
+request after chunk trailer wire offset, TCP-fragmented chunk/100/trailers,
+`TE+CL` smuggling 400 + connection close, duplicate/list `Transfer-Encoding`
+400, non-chunked coding 501, bad hex/CRLF/forbidden-trailer/obs-fold 400s, and
+`Cache-Control` `no-cache`/`max-age=0`/`no-store`/`Pragma` freshness and
+quote-safety checks on `cache_revalidate 0`). The PHP `php-guestbook` sample is
+also exercised with chunked and `Expect: 100-continue` form POSTs end-to-end.
 
 The TLS section runs `test/tls_probe.py` against name-vhost HTTPS listeners
 using the fixtures in `test/tls/` (ECDSA alpha, RSA beta, wildcard, encrypted
@@ -706,8 +764,11 @@ at these rates. Idle keep-alive connections are reaped after
 
 ## Limits
 
-- Request bodies are bounded by `max_body` and fully buffered (no streaming
-  to backends); `Transfer-Encoding` requests are rejected 501.
+- Request bodies are bounded by `max_body` and fully buffered before dispatch
+  (no streaming upload relay to upstreams yet). `Transfer-Encoding: chunked`
+  is decoded in place; non-chunked transfer codings are `501`, TE+CL / duplicate
+  or comma-list `Transfer-Encoding` are `400` (connection closed). Static cache
+  is per worker process.
 - One upstream connection per client request (no upstream connection pool).
 - Backend addresses must be literal IPs; no DNS resolution.
 - HTTP/2 (`http2 1`) multiplexes streams with HPACK and flow control and
