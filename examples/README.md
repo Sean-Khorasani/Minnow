@@ -46,7 +46,7 @@ safe to re-run. Runtime logs go to `/tmp/minnow/`.
 Logging is inspectable in every example, both from config and at runtime:
 
 - `tls_pq_demo` and `microservices_gateway` configure per-site logging
-  (`log_format json` on one vhost, Common Log Format on the rest); edit
+  (`log_format json` on one vhost, Combined Log Format on the rest); edit
   `log_level` / `log_format` globally or inside a `server { }` block and
   restart or `reload`.
 - `microservices_gateway`, `tls_pq_demo` and `zero_downtime_reload` expose an
