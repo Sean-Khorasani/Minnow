@@ -70,8 +70,9 @@ directory.
     max_header 16k
     max_body 1m               # request bodies are bounded and buffered
 
-    log_level info            # verbosity: silent|error|warn|info|debug
-    log_format common         # output format: common (CLF) or json
+    log_level info            # default verbosity: silent|error|warn|info|debug
+    log_format common         # default format: common (CLF) or json
+                              # (both also allowed per server { } block)
 
 ### Logging
 
@@ -82,17 +83,25 @@ addresses:
     listening on 0.0.0.0:8080 (tls=0)
     admin control socket: /tmp/mfws-admin-1000.sock
 
-Every completed request also produces one log line (Common Log Format
-by default; `log_format json` switches to one JSON object per line):
+Every completed request produces one log line unless filtered by the
+site's `log_level`. Global `log_level` / `log_format` are defaults every
+`server { }` block inherits; either directive may also appear inside a
+block to override one vhost. Common Log Format is the default;
+`log_format json` switches that site's lines to one JSON object per line:
 
     3f2a9c01 - - [24/Dec/2026:12:00:00 -0700] "GET / HTTP/1.1" 200 4375 "-" "-"
+    {"ts":"[24/Dec/2026:12:00:00 -0700]","level":"info","req_id":"3f2a9c01","client":"127.0.0.1","method":"GET","target":"/","proto":"HTTP/1.1","status":200,"bytes":4375,"referer":"-","ua":"-"}
 
 Request IDs are 16 hex characters. A client may supply its own via the
 `X-Request-Id` request header (values longer than 16 characters are
 ignored); the same ID is echoed back in the `X-Request-Id` response
-header. Verbosity can be changed at runtime with the admin command
-`log_level [silent|error|warn|info|debug]` (the CLI form works too:
-`./webserver log_level debug`).
+header. Runtime logging commands (`log_level` and `log_format`) update
+shared-memory state seen immediately by every worker; once set, a runtime
+override takes precedence over per-site config (and over reloaded config)
+until the server restarts. `./webserver log_level` / `./webserver
+log_format` report the current runtime values; `./webserver status <site>`
+shows that site's resolved config values. For example,
+`./webserver log_level debug` or `./webserver log_format json`.
 
 ### Multi-site hosting (`server { }` blocks)
 
@@ -242,8 +251,10 @@ bodies, SSE streams and WebSocket tunnels — goes through the same encrypted
 `MfClient` path; `sendfile()` is used for cleartext connections only.
 `tls_crl` parsing/serving is active, but enforcing client-certificate chains
 (mTLS) is not implemented yet. See `examples/tls_demo/` for a runnable
-two-vhost SNI HTTPS demo on `:8443` and `test/tls_probe.py` for the automated
-matrix.
+two-vhost SNI HTTPS demo on `:8443`, `examples/tls_pq_demo/` for the
+HTTP→HTTPS redirect + classical/ML-DSA SNI showcase on `:8094`/`:8444`
+(with `probe.sh`, per-site logging and runtime logging control), and
+`test/tls_probe.py` for the automated matrix.
 
 ### Offloading routes (longest prefix match wins)
 
@@ -351,7 +362,9 @@ when it is not a readable config path):
     ./webserver drain <site>         # drain state: new requests get 503
     ./webserver undrain <site>       # back to running
     ./webserver log_level [silent|error|warn|info|debug]
-                                     # change log verbosity at runtime
+                                     # runtime verbosity (all workers)
+    ./webserver log_format [common|json]
+                                     # runtime request log format (all workers)
     ./webserver reload [path]       # re-read the config file (hot reload)
     ./webserver quit                 # graceful shutdown of all workers
 
@@ -372,7 +385,8 @@ must be unchanged; live connections keep their site identity (index)
 and their Site*/Cache* pointers are re-validated against the new site
 table. Everything else per-site (root, index, server_name list,
 strict_host, routes, HTTP/2 settings, early_hints, redirect URL,
-log_level/log_format) may change and takes effect immediately.
+log_level/log_format) may change and takes effect immediately (a runtime
+log_level/log_format override, once set, still wins until restart).
 
 The swap propagates to every worker process: the admin command stores
 the config path and bumps a generation counter in the shared control
@@ -408,8 +422,8 @@ against a server on `127.0.0.1:18091`.
 
 ## Testing
 
-`make test` runs `test/run_tests.sh` (105 checks with the default mbedTLS
-backend, 94 with `TLS_BACKEND=openssl` on OpenSSL 3.0.13, 117 on OpenSSL
+`make test` runs `test/run_tests.sh` (134 checks with the default mbedTLS
+backend, 123 with `TLS_BACKEND=openssl` on OpenSSL 3.0.13, 146 on OpenSSL
 4.1.1 when a PQ-capable OpenSSL 3.5+ CLI is available; the extra checks are
 backend-aware): it starts a Node proxy backend, a
 Python FastCGI responder, the Node WebSocket chat backend and a Python SSE
@@ -423,7 +437,14 @@ accept, welcome, broadcast, reactions, fragmented frames, ping/pong,
 presence/rename, leave) plus 426/400/502 handshake edges, live SSE
 de-chunking/passthrough (`test/sse_probe.py`) plus an abrupt-disconnect
 storm regression (`test/sse_backend.py`), and name-based vhosts with
-strict_host 421 semantics on 18090/18092.
+strict_host 421 semantics on 18090/18092. Logging coverage checks
+X-Request-Id echo/log IDs, CLF/JSON request lines (including proxied
+backend response status/body-byte logging), config `log_format json`,
+per-site `log_level`/`log_format` (common, JSON and suppressed sites), and
+runtime `log_level`/`log_format` propagation across two workers (override
+bits, silent suppression, per-site override precedence), plus the HTTP
+redirect directive and zero-downtime reload propagation/validation on
+18083/18087.
 
 The TLS section runs `test/tls_probe.py` against name-vhost HTTPS listeners
 using the fixtures in `test/tls/` (ECDSA alpha, RSA beta, wildcard, encrypted
@@ -465,12 +486,13 @@ against both builds with:
 
 ## Sample applications
 
-All ten samples live under [`examples/`](examples/README.md), each in its own
-folder with a README, config and run scripts. Web apps have two scripts —
+All thirteen samples live under [`examples/`](examples/README.md), each in its
+own folder with a README, config and run scripts. Web apps have two scripts —
 `start-backend.sh` and `start-frontend.sh` (the C webserver is the front door
-serving the UI and offloading to the backend); the static gallery and TLS demo
-have one `start.sh`. The all-in-one demo hosts every front door from ONE
-webserver process via `server { }` blocks.
+serving the UI and offloading to the backend); the static gallery, TLS demos,
+microservices gateway and zero-downtime reload demo ship a `start.sh` (plus
+helper probe/reload scripts where useful). The all-in-one demo hosts every app
+front door from ONE webserver process via `server { }` blocks.
 
 | Port | Example | What it shows |
 |------|---------|---------------|
@@ -480,23 +502,36 @@ webserver process via `server { }` blocks.
 | 8083 | `examples/ws-chat/` | WebSocket chat: `ws` route on 8083, raw RFC 6455 frame backend on 4000, modern glass UI |
 | 8084 | `examples/sse-dashboard/` | Live metrics dashboard via SSE `/events` + `/api`, Node backend on 4001 |
 | 8085 | `examples/static-gallery/` | Seven static showcase pages served from cache: Canvas game, WebGL shader, Web Audio synth, SVG/SMIL orrery, 827-byte Wasm Mandelbrot kernel, offline-first encrypted PWA vault, retro 1996 homepage |
-| 8443 | `examples/tls_demo/` | HTTPS + SNI demo: one process, alpha.local (ECDSA P-256, TLS 1.2+) and beta.local (RSA-2048, tls_min_version 1.3), ALPN, self-signed cert generator |
-| 8444 | `examples/tls_pq_demo/` | Post-quantum TLS demo: ML-KEM groups and ML-DSA dual-cert authentication with OpenSSL ≥ 3.5 |
-| 8095, 8445 | `examples/microservices_gateway/` | HTTP→HTTPS redirect on 8095; one HTTPS front door with name-based vhosts (stable.local / canary.local) on 8445 |
 | 8086 | `examples/fastapi-inventory/` | Parts Bin stock inventory: Python 3.12 FastAPI + Uvicorn + SQLite (WAL) backend on 4002, C server proxies `/api`, transactional stock adjustments |
 | 8087 | `examples/sinatra-linkloom/` | Linkloom link shortener: Ruby 3.2 Sinatra + WEBrick + SQLite backend on 4003, C server proxies `/api` + `/r`, redirect audit trail |
-| 8080-8087, 8090, 8091, 8443-8444 | `examples/all-in-one/` | Multi-site demo: ONE config, ONE process, ten front doors — name vhosts (a.local/b.local/*.local), strict_host 421, and every app above behind one front door |
+| 8092 | `examples/zero_downtime_reload/` | Zero-downtime reload demo: `reload` swaps `site-a/` → `site-b/` and CLF → JSON request logs without dropping requests; `reload-demo.sh` streams traffic through a live reload |
+| 8094, 8444 | `examples/tls_pq_demo/` | HTTP→HTTPS redirect 8094 → HTTPS 8444; SNI vhosts for ECDSA P-256/P-384 and RSA-2048/3072; hybrid/raw ML-KEM groups; with an OpenSSL ≥ 3.5 build + `webserver-pq.conf`, all three ML-DSA-44/65/87 dual-certificate vhosts; per-site JSON logging, runtime logging control and `probe.sh` |
+| 8095, 8445 | `examples/microservices_gateway/` | HTTP→HTTPS redirect 8095 → 8445; one TLS API gateway with SNI vhosts `stable.local`/`canary.local` proxying two Python JSON microservices on 9101/9102; per-site logs, runtime logging; zero-downtime `reload` promotes `canary-v2/` |
+| 8443 | `examples/tls_demo/` | HTTPS + SNI demo: one process, alpha.local (ECDSA P-256, TLS 1.2+) and beta.local (RSA-2048, tls_min_version 1.3), ALPN, self-signed cert generator |
+| 8080-8087, 8090-8091 | `examples/all-in-one/` | Multi-site demo: ONE config, ONE process, ten front doors — all app front doors 8080-8087 plus name vhosts on 8090 (a.local/b.local/*.local) and `strict_host 421` on 8091 |
 
-Each script is idempotent, frees only the port it owns, starts its process
+Each script is idempotent, frees only the ports it owns, starts its process
 detached with `setsid nohup`, and waits until that port answers. Logs go to
-`/tmp/minnow/`. Typical run from the repository root (after
-`make`):
+`/tmp/minnow/`. Typical run from the repository root (after `make`):
 
 ```sh
 sh examples/webui/start-backend.sh
 sh examples/webui/start-frontend.sh
 # open http://127.0.0.1:8080/
+
+sh examples/tls_pq_demo/start.sh       # probe: sh examples/tls_pq_demo/probe.sh
+sh examples/microservices_gateway/start.sh
+sh examples/zero_downtime_reload/start.sh
+sh examples/zero_downtime_reload/reload-demo.sh
 ```
+
+Logging is editable in config (`log_level` / `log_format`, global or per
+site) and at runtime on each demo's admin socket; the `tls_pq_demo`,
+`microservices_gateway` and `zero_downtime_reload` READMEs list the exact
+commands (`MFWS_ADMIN=... ./webserver log_level ...`, `log_format ...`,
+`status <site>` and config `reload`). `tls_pq_demo` and
+`microservices_gateway` include self-signed certs/cert generation for local
+HTTPS demos.
 
 No npm install is needed to run any sample: the Node backends use only core
 modules and the webui's `frontend/dist` bundle is prebuilt (its
