@@ -48,6 +48,12 @@ typedef struct {
     pid_t master_pid;
     uint32_t worker_count;
     pid_t workers[MF_CTL_MAX_WORKERS];
+    /* Zero-downtime config reload: the config file path and a
+     * generation counter. A reload sets the path (once) and bumps
+     * config_gen; every worker notices the change in its loop,
+     * re-reads the config file and swaps its own copy. */
+    char config_path[MF_PATH_LEN];
+    uint64_t config_gen;
     /* Per-site control + stats. */
     struct {
         volatile uint32_t state;   /* SiteState */
@@ -85,6 +91,10 @@ int mf_ctl_init(void);
 
 /* Sets the admin socket path used by CLI verbs (client mode). */
 void mf_admin_set_path(const char *path);
+
+/* Publishes a config file path for zero-downtime reloads: stores the
+ * path and bumps config_gen in the shared control block. */
+void mf_ctl_set_config(const char *path);
 
 /* Creates the admin listener (unix socket at path, 0600) and binds it.
  * Called once in main() before fork; workers inherit the fd. Returns the
