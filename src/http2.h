@@ -72,8 +72,19 @@ typedef struct {
     uint32_t goaway_error;
 } H2Frame;
 
-/* Per-connection h2 state (opaque to server.c). */
-typedef struct H2Conn H2Conn;
+/* Per-connection h2 state. Defined here so server.c can access fields. */
+struct H2Conn {
+    unsigned max_streams;       /* concurrent stream cap from site config */
+    size_t max_header_list;     /* header-list cap from site config */
+    uint32_t connection_window; /* connection-level flow-control window */
+    uint32_t last_error;        /* last H2 connection error code */
+    uint32_t last_stream_id_by_peer;
+    unsigned open_streams;
+    int goaway_sent;
+    int goaway_received;
+    int settings_ack_pending;
+    Hpack hpack;                /* per-connection header table for decoding */
+};
 
 /*
  * Detects the h2 client preface in the first bytes of a cleartext
@@ -88,10 +99,10 @@ int http2_preface_partial(const char *data, size_t len);
  * Creates h2 connection state. Returns NULL on allocation failure.
  * max_streams / max_header_list come from the site config.
  */
-H2Conn *http2_conn_create(unsigned max_streams, size_t max_header_list);
+struct H2Conn *http2_conn_create(unsigned max_streams, size_t max_header_list);
 
 /* Frees h2 state (no-op when NULL). */
-void http2_conn_destroy(H2Conn *h2);
+void http2_conn_destroy(struct H2Conn *h2);
 
 /*
  * Parses one h2 frame from the connection input. Returns:
@@ -101,10 +112,10 @@ void http2_conn_destroy(H2Conn *h2);
  *
  * On success the parsed frame is described in *out.
  */
-int http2_frame_parse(H2Conn *h2, const char *data, size_t len,
+int http2_frame_parse(struct H2Conn *h2, const char *data, size_t len,
                       size_t *consumed, H2Frame *out);
 
 /* Last connection error (H2 error code), for diagnostics. */
-unsigned http2_last_error(const H2Conn *h2);
+unsigned http2_last_error(const struct H2Conn *h2);
 
 #endif /* MF_HTTP2_H */
