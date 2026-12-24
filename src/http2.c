@@ -108,7 +108,9 @@ static int apply_settings_pair(H2Conn *h2, uint16_t id, uint32_t val) {
         h2->peer_max_header_list_size = val;
         return 0;
     case H2_SETTINGS_ENABLE_CONNECT_PROTOCOL:
-        if (val > 1) return -1;
+        /* RFC 8441 §3: 0 or 1, and sender MUST NOT revert 1 -> 0. */
+        if (val > 1 || (h2->peer_enable_connect_protocol && val == 0))
+            return -1;
         h2->peer_enable_connect_protocol = (int)val;
         return 0;
     default:
