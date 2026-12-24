@@ -97,6 +97,14 @@ typedef struct {
     unsigned log_format;           /* MF_LOG_FORMAT_COMMON or MF_LOG_FORMAT_JSON */
 
     int http2_max_header_list_line;
+    /* Phase 5 compression & precompressed sidecars (per-site, inheritable). */
+    int gzip;                    /* dynamic gzip compression enabled */
+    unsigned gzip_level;         /* compressor effort 1..9 */
+    size_t gzip_min_size;        /* min uncompressed size for dynamic gzip */
+    size_t gzip_max_size;        /* max uncompressed size for dynamic gzip */
+    char gzip_types[512];        /* space-separated MIME types */
+    int precompressed;           /* .br/.zst/.gz sidecars enabled */
+    int prefer_precompressed;    /* prefer .gz sidecar over dynamic gzip */
     size_t cache_bytes;
     size_t cache_file_max;
     unsigned cache_entries;
@@ -135,4 +143,6 @@ int address_equal(const Address *a, const Address *b);
  * (same site index, so Site* identities are preserved). */
 int mf_cfg_reload(const char *path, char *err, size_t err_len);
 const char *mf_config_path(void);
+/* 1 if Content-Type mime (may carry "; charset=...") matches site->gzip_types. */
+int config_gzip_mime(const Site *site, const char *mime);
 #endif
