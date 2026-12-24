@@ -15,6 +15,8 @@ typedef struct {
     size_t header_len;
     int minor;
     int keep_alive;
+    int priority_urgency;  /* 0-7 (default 7) */
+    int priority_incremental;  /* non-negative */
 } HttpRequest;
 
 typedef struct { const char *p, *end; } HttpHeaderIter;
