@@ -503,7 +503,8 @@ for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
     sleep 0.2
 done
 
-TLS_BANNER=$(head -1 $TMP/ws_tls.log)
+# Startup logging (minnow ... starting) may precede the tls: banner.
+TLS_BANNER=$(grep -m1 "^tls:" $TMP/ws_tls.log)
 case "$TLS_BANNER" in
     *OpenSSL*) TLS_BACKEND_NAME=openssl ;;
     *mbedTLS*) TLS_BACKEND_NAME=mbedtls ;;
@@ -1153,6 +1154,24 @@ if [ "$TLS_PQ_AUTH" = 1 ]; then
         echo "skip - ML-DSA dual-cert tests need an OpenSSL 3.5+ s_client"
     fi
 fi
+
+# --- Logging subsystem ------------------------------------------------------
+echo
+echo "--- Logging ---"
+
+# Startup messages (minnow ... starting, listening on).
+if grep -q "^minnow/" "$TMP/ws.log"; then ok "startup log: minnow starting"; else bad "startup log: minnow starting"; fi
+if grep -q "listening on" "$TMP/ws.log"; then ok "startup log: listening on"; else bad "startup log: listening on"; fi
+
+# X-Request-Id request header is echoed in the response, and the value is
+# used as the request ID in the request log.
+XID_OUT=$(curl -s -D - -o /dev/null -H "X-Request-Id: log-test-42" "$BASE/" | tr -d '\r' | grep -i "^X-Request-Id: log-test-42" || true)
+check "X-Request-Id request header echoed in response" "X-Request-Id: log-test-42" "$XID_OUT"
+sleep 0.5
+if grep -q "^log-test-42 - - \[" "$TMP/ws.log"; then ok "request log uses client-supplied request ID"; else bad "request log uses client-supplied request ID"; fi
+
+# Request/response log lines (Common Log Format) exist.
+if grep -qE '^[0-9a-f-]+ - - \[[^]]+\] "[A-Z]+ [^ "]+ HTTP/[0-9.]+" [0-9]+ [0-9]+' "$TMP/ws.log"; then ok "request log line (Common Log Format)"; else bad "request log line (Common Log Format)"; fi
 
 # --- ML-KEM known-answer tests (NIST ACVP vector subset) --------------------
 echo
