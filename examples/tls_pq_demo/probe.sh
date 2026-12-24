@@ -74,8 +74,13 @@ PROBE_OSSL=$OSSL
 probe_tls() {
     p_host=$1
     shift
-    PROBE_OUT=$(echo | timeout 5 "$PROBE_OSSL" s_client \
-        -connect "127.0.0.1:$HTTPS_PORT" -servername "$p_host" "$@" 2>&1 || true)
+    if [ -n "$p_host" ]; then
+        PROBE_OUT=$(echo | timeout 5 "$PROBE_OSSL" s_client \
+            -connect "127.0.0.1:$HTTPS_PORT" -servername "$p_host" "$@" 2>&1 || true)
+    else
+        PROBE_OUT=$(echo | timeout 5 "$PROBE_OSSL" s_client \
+            -connect "127.0.0.1:$HTTPS_PORT" "$@" 2>&1 || true)
+    fi
     PROBE_CERT=$(printf '%s\n' "$PROBE_OUT" | "$PROBE_OSSL" x509 -noout -text 2>/dev/null || true)
 }
 has_out()  { case "$PROBE_OUT" in *"$1"*) return 0 ;; *) return 1 ;; esac; }
@@ -102,6 +107,14 @@ for host in ecdsa.local ec384.local rsa.local rsa3072.local; do
 done
 
 # --- Classical certificate algorithms --------------------------------------
+# Default HTTPS URL (browser visiting https://127.0.0.1:8444/): no DNS SNI.
+# Classical config uses ecdsa.local; pq config defaults to mldsa44.local's
+# ECDSA fallback slot for classical-only clients.
+probe_tls "" -tls1_3 -sigalgs ecdsa_secp256r1_sha256
+if [ "$MODE" = pq ]; then DEF_CN='CN=mldsa44.local'; else DEF_CN='CN=ecdsa.local'; fi
+check_true "no-SNI default HTTPS serves expected ECDSA vhost ($DEF_CN)" \
+    "$(works has_both "$DEF_CN" 'Peer signature type: ecdsa_secp256r1_sha256')"
+
 probe_tls ecdsa.local -tls1_3
 check_true "ecdsa.local presents ECDSA P-256 cert (TLS 1.3)" \
     "$(works has_cert_both 'Public Key Algorithm: id-ecPublicKey' 'ASN1 OID: prime256v1')"
@@ -138,6 +151,18 @@ fi
 # --- ML-DSA dual-certificate vhosts (all three FIPS 204 sets) --------------
 if [ "$MODE" = pq ]; then
     PROBE_OSSL=$PQ_OSSL
+    # Browser default URL without SNI (https://127.0.0.1:8444/) and the
+    # SNI localhost alias must both hit the default ML-DSA-44 dual-cert site.
+    probe_tls "" -tls1_3 -sigalgs mldsa44
+    check_true "no-SNI default selects ML-DSA-44 for ML-DSA-capable client" \
+        "$(works has_both 'Public Key Algorithm: ML-DSA-44' 'Peer signature type: mldsa44')"
+    probe_tls localhost -tls1_3 -sigalgs mldsa44
+    check_true "SNI localhost selects ML-DSA-44 on default dual-cert site" \
+        "$(works has_both 'Public Key Algorithm: ML-DSA-44' 'Peer signature type: mldsa44')"
+    probe_tls localhost -tls1_3 -sigalgs ecdsa_secp256r1_sha256
+    check_true "SNI localhost classical-only client gets ECDSA fallback" \
+        "$(works has_both 'Public Key Algorithm: id-ecPublicKey' 'Peer signature type: ecdsa_secp256r1_sha256')"
+
     # host, ML-DSA sigalg, certificate label, classical fallback sigalg,
     # classical certificate marker, TLS 1.2 classical cert marker.
     for spec in \
