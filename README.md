@@ -86,12 +86,20 @@ addresses:
 Every completed request produces one log line unless filtered by the
 site's `log_level`. Global `log_level` / `log_format` are defaults every
 `server { }` block inherits; either directive may also appear inside a
-block to override one vhost. Common Log Format is the default;
-`log_format json` switches that site's lines to one JSON object per line:
+block to override one vhost. `log_format common` (the default) emits
+Combined Log Format with a trailing request-id field; `log_format json`
+switches that site's lines to one JSON object per line:
 
-    3f2a9c01 - - [24/Dec/2026:12:00:00 -0700] "GET / HTTP/1.1" 200 4375 "-" "-"
-    {"ts":"[24/Dec/2026:12:00:00 -0700]","level":"info","req_id":"3f2a9c01","client":"127.0.0.1","method":"GET","target":"/","proto":"HTTP/1.1","status":200,"bytes":4375,"referer":"-","ua":"-"}
+    127.0.0.1 - - [24/Dec/2026:12:00:00 -0700] "GET / HTTP/1.1" 200 4375 "https://example.test/" "curl/8.5.0" req_id=3f2a9c01
+    {"ts":"[24/Dec/2026:12:00:00 -0700]","level":"info","req_id":"3f2a9c01","client":"127.0.0.1","method":"GET","target":"/","proto":"HTTP/1.1","status":200,"bytes":4375,"referer":"https://example.test/","ua":"curl/8.5.0"}
 
+The Common line carries the client address, the two standard `-`
+placeholders for RFC 1413 ident and authenticated user (Minnow runs
+neither ident nor HTTP auth), the quoted request line, status, body bytes,
+the actual `Referer` and `User-Agent` request headers (`-` when absent),
+and `req_id=`. Timestamps use local time with the numeric offset; quoted
+header and request fields are escaped and bounded so arbitrary header
+bytes cannot break or forge log lines. JSON logs the same fields by name.
 Request IDs are 16 hex characters. A client may supply its own via the
 `X-Request-Id` request header (values longer than 16 characters are
 ignored); the same ID is echoed back in the `X-Request-Id` response
@@ -422,8 +430,8 @@ against a server on `127.0.0.1:18091`.
 
 ## Testing
 
-`make test` runs `test/run_tests.sh` (134 checks with the default mbedTLS
-backend, 123 with `TLS_BACKEND=openssl` on OpenSSL 3.0.13, 146 on OpenSSL
+`make test` runs `test/run_tests.sh` (136 checks with the default mbedTLS
+backend, 125 with `TLS_BACKEND=openssl` on OpenSSL 3.0.13, 148 on OpenSSL
 4.1.1 when a PQ-capable OpenSSL 3.5+ CLI is available; the extra checks are
 backend-aware): it starts a Node proxy backend, a
 Python FastCGI responder, the Node WebSocket chat backend and a Python SSE
@@ -438,8 +446,10 @@ presence/rename, leave) plus 426/400/502 handshake edges, live SSE
 de-chunking/passthrough (`test/sse_probe.py`) plus an abrupt-disconnect
 storm regression (`test/sse_backend.py`), and name-based vhosts with
 strict_host 421 semantics on 18090/18092. Logging coverage checks
-X-Request-Id echo/log IDs, CLF/JSON request lines (including proxied
-backend response status/body-byte logging), config `log_format json`,
+X-Request-Id echo/log IDs, Combined Log Format and JSON request lines
+(client address, real `Referer`/`User-Agent`, quote/backslash escaping,
+proxied backend response status/body-byte logging), config
+`log_format json`,
 per-site `log_level`/`log_format` (common, JSON and suppressed sites), and
 runtime `log_level`/`log_format` propagation across two workers (override
 bits, silent suppression, per-site override precedence), plus the HTTP
