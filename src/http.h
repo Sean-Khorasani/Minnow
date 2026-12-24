@@ -59,6 +59,12 @@ typedef struct {
     int dcz_q;
 } AcceptEncoding;
 void http_accept_encoding_parse(Slice value, int present, AcceptEncoding *out);
+/* RFC 9842 §2.2 Available-Dictionary: Structured Field Byte Sequence holding
+ * exactly the 32-byte SHA-256 of the raw dictionary. Returns 0 or -1. */
+int http_decode_available_dictionary(Slice value, uint8_t out_hash[32]);
+/* RFC 8941 §3.3.3 Structured Field String (Dictionary-ID). Writes decoded
+ * NUL-terminated string of length *out_len (must be < cap). Returns 0 or -1. */
+int http_parse_sf_string(Slice value, char *out, size_t cap, size_t *out_len);
 int http_decode_path(Slice target, char *output, size_t cap, Slice *query);
 const char *http_mime(const char *path);
 void http_format_date(uint64_t epoch, char output[30]);
