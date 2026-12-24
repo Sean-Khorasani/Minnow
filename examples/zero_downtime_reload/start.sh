@@ -24,12 +24,12 @@ while [ "$i" -lt 40 ]; do
     if curl -sf -m 1 http://127.0.0.1:8092/ | grep -q 'site-a'; then
         echo "zero-downtime reload demo up on http://127.0.0.1:8092/ (site-a)"
         echo "  logs: tail -f $LOG"
-        echo "  runtime logging:"
-        echo "    export MFWS_ADMIN=$SOCK"
-        echo "    $ROOT/webserver log_level debug"
-        echo "    $ROOT/webserver log_format json"
+        echo "  runtime logging (via --admin socket):"
+        echo "    $ROOT/webserver --admin $SOCK log_level debug"
+        echo "    $ROOT/webserver --admin $SOCK log_format json"
+        echo "    $ROOT/webserver --admin $SOCK log_level"
         echo "  reload config B (canary/root swap in place):"
-        echo "    $ROOT/webserver reload $HERE/webserver-reloaded.conf"
+        echo "    $ROOT/webserver --admin $SOCK reload $HERE/webserver-reloaded.conf"
         echo "  zero-failure traffic demo:"
         echo "    sh $HERE/reload-demo.sh"
         exit 0
