@@ -16,6 +16,7 @@ http.createServer((req, res) => {
             res.end(JSON.stringify({
                 method: req.method, url: req.url, addr,
                 body: body.slice(0, 256),
+                trailers: req.trailers || {},
                 headers: {'content-length': req.headers['content-length'] || null}
             }));
         });
