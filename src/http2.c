@@ -82,9 +82,12 @@ static int apply_settings_pair(H2Conn *h2, uint16_t id, uint32_t val) {
         return 0;
     }
     case H2_SETTINGS_ENABLE_PUSH:
-        /* RFC 9113 §6.5.2: server MUST treat ENABLE_PUSH from client as
-         * connection error PROTOCOL_ERROR. */
-        return -1;
+        /* RFC 9113 §6.5.2: clients may send 0 or 1 (their willingness to
+         * receive push); any other value is PROTOCOL_ERROR. Servers never
+         * send 1 (enforced in our settings builder by omitting it). */
+        if (val > 1) return -1;
+        h2->peer_enable_push = (int)val;
+        return 0;
     case H2_SETTINGS_MAX_CONCURRENT_STREAMS:
         h2->peer_max_concurrent_streams = val;
         return 0;
@@ -305,6 +308,7 @@ struct H2Conn *http2_conn_create(unsigned max_streams, size_t max_header_list) {
     h2->peer_max_frame_size = H2_DEFAULT_MAX_FRAME_SIZE;
     h2->peer_max_concurrent_streams = UINT32_MAX;
     h2->peer_header_table_size = 4096;
+    h2->peer_enable_push = 1;
     h2->peer_max_header_list_size = 0;
     h2->connection_window = H2_DEFAULT_WINDOW_SIZE;
     h2->recv_connection_window = H2_DEFAULT_WINDOW_SIZE;
