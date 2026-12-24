@@ -24,6 +24,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <unistd.h>
 
 #include <arpa/inet.h>
@@ -102,7 +103,8 @@ struct Conn {
     int listener;           /* index into listeners[]; -1 until accept */
     int be_fd;             /* backend socket; -1 when none */
     int be_ep_done;        /* be_fd registered with epoll? */
-    uint64_t file_off;     /* sendfile progress for streamed entries */
+    uint64_t file_off;     /* file offset for streamed entries */
+    uint64_t file_rem;     /* file body octets still to stream */
     uint64_t deadline;      /* ms, 0 = none */
     Conn *dl_next;
     int state; /* 0 = request, 1 = backend, 2 = sending */
@@ -141,6 +143,7 @@ static void h2_on_backend_event(Conn *c, uint32_t evts);
 static ssize_t h2_client_write_cb(Conn *c, const char *data, size_t len);
 static void h2_feed_from_c_in(Conn *c);
 static void h2_emit_early_hints(Conn *c);
+static void h2_ws_backend_event(Conn *c, H2Stream *st, uint32_t evts);
 static int h2_upgrade_start(Conn *c, const char *raw101, size_t raw101_len,
                             const char *h2set, size_t h2set_len);
 static void handle_backend_done(Conn *c);
@@ -328,6 +331,8 @@ static const char *status_text(int status) {
     case 405: return "Method Not Allowed";
     case 408: return "Request Timeout";
     case 411: return "Length Required";
+    case 412: return "Precondition Failed";
+    case 416: return "Range Not Satisfiable";
     case 413: return "Content Too Large";
     case 414: return "URI Too Long";
     case 417: return "Expectation Failed";
@@ -564,7 +569,7 @@ static void conn_update(Conn *c) {
             int ww = mf_tls_want_write(c->tls);
             int pending = c->out.len != 0 ||
                           (c->entry && !c->entry->data &&
-                           c->file_off < (uint64_t)c->entry->stat.size);
+                           c->file_rem > 0);
             if (wr) events |= EPOLLIN;
             /* A pending response (or a large streamed file with its header
              * flushed) must arm EPOLLOUT even when the last decrypt pump
@@ -590,19 +595,231 @@ static void conn_update(Conn *c) {
 
 static uint16_t actual_port; /* set from getsockname in main */
 
-static void serve_304(Conn *c, const char *etag) {
+static void serve_304(Conn *c, const CacheEntry *entry) {
     Buffer *out = &c->out;
+    char date[30];
+    http_format_date(entry->stat.mtime_sec, date);
     buffer_free(out);
     const char *reqid = c->req_id[0] ? c->req_id : "-";
     buffer_printf(out, "HTTP/1.1 304 Not Modified\r\n"
                        "ETag: %s\r\n"
-                       "X-Request-Id: %s\r\n"
+                       "Last-Modified: %s\r\n",
+                  entry->etag, date);
+    if (c->cache && c->cache->cache_max_age)
+        buffer_printf(out, "Cache-Control: public, max-age=%u\r\n",
+                      c->cache->cache_max_age);
+    buffer_printf(out, "X-Request-Id: %s\r\n"
                        "Connection: %s\r\n\r\n",
-                  etag, reqid, c->req.keep_alive ? "keep-alive" : "close");
+                  reqid, c->req.keep_alive ? "keep-alive" : "close");
     c->state = 2;
+    c->file_rem = 0;
     c->ctl_status = 304;
     c->ctl_bytes = 0; /* no body */
     conn_update(c);
+}
+
+/* ---------- RFC 9110 preconditions and byte ranges ---------- */
+
+/* RFC 9110 §8.8.3 entity-tag comparison against a request field list.
+ * Handles comma-separated lists (commas inside quotes preserved), optional
+ * W/ weak prefixes, and '*' wildcard. strong != 0 selects strong comparison
+ * (both tags must be non-weak and byte-identical); strong == 0 is weak. */
+static int etag_list_match(Slice list, const char *etag, int strong) {
+    size_t i = 0, el = strlen(etag);
+    int e_weak = (el >= 2 && etag[0] == 'W' && etag[1] == '/');
+    /* Compute opaque-tag pointer/length of current etag cleanly. */
+    size_t e_pos = (e_weak ? 2u : 0u);
+    size_t e_body_off = e_pos + 1; /* past opening quote */
+    size_t e_body_len = (el > e_pos + 2) ? (el - e_pos - 2) : 0;
+
+    while (i < list.n) {
+        size_t tok_start, tok_end;
+        int c_weak = 0;
+        while (i < list.n && (list.p[i] == ' ' || list.p[i] == '\t' || list.p[i] == ',')) i++;
+        if (i >= list.n) break;
+        if (list.p[i] == '*') {
+            size_t j = i + 1;
+            while (j < list.n && (list.p[j] == ' ' || list.p[j] == '\t')) j++;
+            if (j == list.n || list.p[j] == ',') return 1; /* '*' matches */
+        }
+        if (i + 1 < list.n && list.p[i] == 'W' && list.p[i + 1] == '/') {
+            c_weak = 1;
+            i += 2;
+        }
+        if (i >= list.n || list.p[i] != '"') {
+            while (i < list.n && list.p[i] != ',') i++;
+            continue;
+        }
+        i++; /* opening quote */
+        tok_start = i;
+        while (i < list.n && list.p[i] != '"') i++;
+        tok_end = i;
+        if (i < list.n) i++; /* closing quote */
+        while (i < list.n && list.p[i] != ',') i++; /* skip to next list item */
+        if (strong && (c_weak || e_weak)) continue;
+        if (tok_end - tok_start == e_body_len &&
+            (e_body_len == 0 || memcmp(list.p + tok_start, etag + e_body_off, e_body_len) == 0))
+            return 1;
+    }
+    return 0;
+}
+
+typedef struct { uint64_t start, end; } ByteRange;
+
+/* Parse RFC 9110 §14.1 Range header (bytes unit).
+ * Returns 0 = usable ranges (1..8 after merge), 1 = ignore Range header
+ * (unknown unit, malformed syntax, or excessive tiny ranges), 2 = valid
+ * syntax but unsatisfiable on this representation (respond 416). */
+static int parse_range_header(Slice r, uint64_t fsize, ByteRange *out, unsigned *count) {
+    size_t pos = 0, specs = 0, nout = 0;
+    if (r.n < 6 || strncasecmp(r.p, "bytes", 5) || r.p[5] != '=') return 1;
+    pos = 6;
+    while (pos < r.n && (r.p[pos] == ' ' || r.p[pos] == '\t')) pos++;
+    if (pos >= r.n) return 1;
+
+    while (pos < r.n) {
+        size_t st, en, j;
+        uint64_t a = 0, b = 0;
+        int has_b = 0, bad_unsat = 0;
+        while (pos < r.n && (r.p[pos] == ' ' || r.p[pos] == '\t')) pos++;
+        st = pos;
+        while (pos < r.n && r.p[pos] != ',') pos++;
+        en = pos;
+        if (pos < r.n && r.p[pos] == ',') pos++;
+        while (en > st && (r.p[en - 1] == ' ' || r.p[en - 1] == '\t')) en--;
+        if (++specs > 16) return 1; /* excessive range count: ignore safely */
+        if (st == en) return 1;     /* empty member -> malformed */
+
+        j = st;
+        if (r.p[j] == '-') {
+            j++;
+            if (j == en) return 1; /* bare '-' invalid */
+            for (; j < en; j++) {
+                unsigned char ch = (unsigned char)r.p[j];
+                if (ch < '0' || ch > '9' || a > (UINT64_MAX - (ch - '0')) / 10) return 1;
+                a = a * 10 + (ch - '0');
+            }
+            if (a == 0 || fsize == 0) bad_unsat = 1;
+            else {
+                uint64_t len = a < fsize ? a : fsize;
+                a = fsize - len;
+                b = fsize - 1;
+            }
+        } else {
+            for (; j < en && r.p[j] != '-'; j++) {
+                unsigned char ch = (unsigned char)r.p[j];
+                if (ch < '0' || ch > '9' || a > (UINT64_MAX - (ch - '0')) / 10) return 1;
+                a = a * 10 + (ch - '0');
+            }
+            if (j == en || r.p[j] != '-') return 1;
+            j++; /* past '-' */
+            if (j < en) {
+                has_b = 1;
+                for (; j < en; j++) {
+                    unsigned char ch = (unsigned char)r.p[j];
+                    if (ch < '0' || ch > '9' || b > (UINT64_MAX - (ch - '0')) / 10) return 1;
+                    b = b * 10 + (ch - '0');
+                }
+            }
+            if (has_b && b < a) return 1; /* last-byte-pos < first-byte-pos: invalid */
+            if (fsize == 0 || a >= fsize) bad_unsat = 1;
+            else {
+                if (!has_b || b >= fsize) b = fsize - 1;
+            }
+        }
+        if (!bad_unsat) {
+            if (nout >= 8) return 1; /* too many non-mergeable pieces */
+            out[nout].start = a;
+            out[nout].end = b;
+            nout++;
+        }
+    }
+    if (nout == 0) return 2;
+
+    /* Sort by start and merge overlapping/adjacent ranges (RFC 9110 §14.2). */
+    for (size_t i = 1; i < nout; i++) {
+        ByteRange key = out[i];
+        size_t k = i;
+        while (k > 0 && out[k - 1].start > key.start) {
+            out[k] = out[k - 1];
+            k--;
+        }
+        out[k] = key;
+    }
+    {
+        unsigned m = 0, i;
+        for (i = 0; i < nout; i++) {
+            if (m > 0 && (out[m - 1].end == UINT64_MAX ||
+                          out[i].start <= out[m - 1].end + 1)) {
+                if (out[i].end > out[m - 1].end) out[m - 1].end = out[i].end;
+            } else {
+                out[m++] = out[i];
+            }
+        }
+        *count = m;
+    }
+    return *count ? 0 : 2;
+}
+
+static int if_range_allows(Slice ir, const CacheEntry *entry) {
+    if (!ir.p || !ir.n) return 1;
+    if (ir.p[0] == '"') {
+        size_t el = strlen(entry->etag);
+        /* Strong entity-tag exact match; W/ never matches If-Range. */
+        return ir.n == el && !memcmp(ir.p, entry->etag, el) &&
+               !(el >= 2 && entry->etag[0] == 'W');
+    }
+    if (ir.n >= 2 && ir.p[0] == 'W' && ir.p[1] == '/') return 0;
+    {
+        uint64_t epoch = 0;
+        char lm[30];
+        if (http_parse_date(ir, &epoch)) return 0;
+        http_format_date(entry->stat.mtime_sec, lm);
+        return ir.n == strlen(lm) && memcmp(ir.p, lm, ir.n) == 0;
+    }
+}
+
+static void queue_static_status(Conn *c, CacheEntry *entry, int status,
+                                uint64_t range_start, uint64_t range_end,
+                                int include_content_range,
+                                const char *ctype, const char *body) {
+    Buffer *out = &c->out;
+    size_t blen = body ? strlen(body) : 0;
+    const char *mime = ctype ? ctype : http_mime(c->path);
+    char lm[30];
+    http_format_date(entry->stat.mtime_sec, lm);
+    buffer_free(out);
+    if (status == 206)
+        buffer_puts(out, "HTTP/1.1 206 Partial Content\r\n");
+    else
+        buffer_printf(out, "HTTP/1.1 %d %s\r\n", status, status_text(status));
+    buffer_printf(out, "Content-Type: %s\r\n"
+                       "Content-Length: %zu\r\n",
+                  mime, blen);
+    if (include_content_range) {
+        if (status == 416)
+            buffer_printf(out, "Content-Range: bytes */%llu\r\n",
+                          (unsigned long long)entry->stat.size);
+        else
+            buffer_printf(out, "Content-Range: bytes %llu-%llu/%llu\r\n",
+                          (unsigned long long)range_start,
+                          (unsigned long long)range_end,
+                          (unsigned long long)entry->stat.size);
+    }
+    buffer_printf(out, "Accept-Ranges: bytes\r\nETag: %s\r\nLast-Modified: %s\r\n",
+                  entry->etag, lm);
+    if (c->cache && c->cache->cache_max_age)
+        buffer_printf(out, "Cache-Control: public, max-age=%u\r\n",
+                      c->cache->cache_max_age);
+    buffer_printf(out, "X-Request-Id: %s\r\nConnection: %s\r\n\r\n",
+                  c->req_id[0] ? c->req_id : "-",
+                  c->req.keep_alive ? "keep-alive" : "close");
+    if (blen) buffer_append(out, body, blen);
+    c->file_rem = 0;
+    c->file_off = 0;
+    c->state = 2;
+    c->ctl_status = (uint32_t)status;
+    c->ctl_bytes = blen;
 }
 
 /* Returns 1 if the request was fully answered (queued or closed). */
@@ -613,6 +830,8 @@ static int serve_static(Conn *c) {
     size_t root_len;
     int r;
 
+    /* Preconditions only run after method and existence checks (RFC 9110
+     * §13.2.1: non-2xx/412 outcomes take precedence). */
     if (c->req.method.n && !slice_ieq(c->req.method, "GET") &&
         !slice_ieq(c->req.method, "HEAD")) {
         send_error(c, 405);
@@ -620,7 +839,6 @@ static int serve_static(Conn *c) {
         return 1;
     }
 
-    /* Filesystem path = root + decoded URL path (which starts with '/'). */
     root_len = strlen(site->root);
     if (root_len + strlen(c->path) + 1 > sizeof(fs)) {
         send_error(c, 404);
@@ -632,7 +850,6 @@ static int serve_static(Conn *c) {
 
     r = cache_lookup(c->cache, fs, now_ms(), &entry);
     if (r == 403 && site->index[0]) {
-        /* Directory: fall back to the configured index file. */
         size_t len = strlen(fs);
         if (len + 1 + strlen(site->index) < sizeof(fs)) {
             fs[len] = '/';
@@ -646,21 +863,175 @@ static int serve_static(Conn *c) {
         return 1;
     }
 
-    /* Conditional request: ETag match -> 304. */
-    if (c->req.if_none_match.n &&
-        c->req.if_none_match.n == strlen(entry->etag) &&
-        !memcmp(c->req.if_none_match.p, entry->etag, strlen(entry->etag))) {
-        serve_304(c, entry->etag); /* queue the response before releasing */
-        cache_release(c->cache, entry);
-        return 1;
+    /* RFC 9110 §13.2.2 precedence:
+     * 1. If-Match  2. If-Unmodified-Since  3. If-None-Match  4. If-Modified-Since */
+    if (c->req.if_match.p) {
+        if (!etag_list_match(c->req.if_match, entry->etag, 1)) {
+            cache_release(c->cache, entry);
+            send_error(c, 412);
+            conn_update(c);
+            return 1;
+        }
+    } else if (c->req.if_unmodified_since.p) {
+        uint64_t epoch = 0;
+        if (http_parse_date(c->req.if_unmodified_since, &epoch) == 0 &&
+            entry->stat.mtime_sec > epoch) {
+            cache_release(c->cache, entry);
+            send_error(c, 412);
+            conn_update(c);
+            return 1;
+        }
     }
 
+    if (c->req.if_none_match.p) {
+        if (etag_list_match(c->req.if_none_match, entry->etag, 0)) {
+            serve_304(c, entry);
+            cache_release(c->cache, entry);
+            return 1;
+        }
+    } else if (c->req.if_modified_since.p) {
+        uint64_t epoch = 0;
+        if (http_parse_date(c->req.if_modified_since, &epoch) == 0 &&
+            entry->stat.mtime_sec <= epoch) {
+            serve_304(c, entry);
+            cache_release(c->cache, entry);
+            return 1;
+        }
+    }
+
+    /* Byte ranges apply to GET requests only (RFC 9110 §14.1). */
+    if (c->req.range.p && c->req.range.n &&
+        slice_ieq(c->req.method, "GET")) {
+        ByteRange ranges[8];
+        unsigned rcnt = 0, i;
+        int pr = parse_range_header(c->req.range, entry->stat.size, ranges, &rcnt);
+        if (pr == 2) {
+            queue_static_status(c, entry, 416, 0, 0, 1, "text/plain; charset=utf-8",
+                                "Range Not Satisfiable\n");
+            cache_release(c->cache, entry);
+            conn_update(c);
+            return 1;
+        }
+        if (pr == 0 && if_range_allows(c->req.if_range, entry)) {
+            if (rcnt == 1) {
+                uint64_t a = ranges[0].start, b = ranges[0].end;
+                uint64_t rlen = b - a + 1;
+                char date[30], hdr[512];
+                const char *mime = http_mime(fs);
+                int hn;
+                http_format_date(entry->stat.mtime_sec, date);
+                hn = snprintf(hdr, sizeof(hdr),
+                    "HTTP/1.1 206 Partial Content\r\n"
+                    "Content-Type: %s\r\nContent-Length: %llu\r\n"
+                    "Content-Range: bytes %llu-%llu/%llu\r\n"
+                    "Accept-Ranges: bytes\r\nETag: %s\r\nLast-Modified: %s\r\n",
+                    mime, (unsigned long long)rlen,
+                    (unsigned long long)a, (unsigned long long)b,
+                    (unsigned long long)entry->stat.size,
+                    entry->etag, date);
+                buffer_free(&c->out);
+                if (hn > 0) buffer_append(&c->out, hdr, (size_t)hn);
+                if (c->cache && c->cache->cache_max_age)
+                    buffer_printf(&c->out, "Cache-Control: public, max-age=%u\r\n",
+                                  c->cache->cache_max_age);
+                buffer_printf(&c->out, "X-Request-Id: %s\r\nConnection: %s\r\n\r\n",
+                              c->req_id[0] ? c->req_id : "-",
+                              c->req.keep_alive ? "keep-alive" : "close");
+                if (entry->data) {
+                    buffer_append(&c->out, entry->data + a, (size_t)rlen);
+                    cache_release(c->cache, entry);
+                    c->entry = NULL;
+                    c->file_rem = 0;
+                } else {
+                    c->entry = entry;
+                    c->file_off = a;
+                    c->file_rem = rlen;
+                }
+                c->state = 2;
+                c->ctl_status = 206;
+                c->ctl_bytes = rlen;
+                conn_update(c);
+                return 1;
+            }
+            /* Multiple ranges: multipart/byteranges body (RFC 9110 §14.6.1). */
+            {
+                const char *bnd = "MinnowByteRange7f3a91";
+                Buffer mb = {0};
+                uint64_t total_data = 0;
+                int okb = 1;
+                for (i = 0; i < rcnt; i++) {
+                    if (ranges[i].end - ranges[i].start > 32u * 1024u * 1024u ||
+                        total_data > 32u * 1024u * 1024u - (ranges[i].end - ranges[i].start))
+                        { okb = 0; break; }
+                    total_data += ranges[i].end - ranges[i].start + 1;
+                }
+                for (i = 0; okb && i < rcnt; i++) {
+                    uint64_t a = ranges[i].start, b = ranges[i].end, rlen = b - a + 1;
+                    buffer_printf(&mb,
+                        "--%s\r\nContent-Type: %s\r\n"
+                        "Content-Range: bytes %llu-%llu/%llu\r\n\r\n",
+                        bnd, http_mime(fs), (unsigned long long)a,
+                        (unsigned long long)b, (unsigned long long)entry->stat.size);
+                    if (entry->data) {
+                        buffer_append(&mb, entry->data + a, (size_t)rlen);
+                    } else {
+                        uint64_t done = 0;
+                        while (done < rlen) {
+                            char tmp[16384];
+                            uint64_t left = rlen - done;
+                            size_t want = left < sizeof(tmp) ? (size_t)left : sizeof(tmp);
+                            ssize_t n = pread(entry->file, tmp, want, (off_t)(a + done));
+                            if (n > 0) {
+                                if (buffer_append(&mb, tmp, (size_t)n)) { okb = 0; break; }
+                                done += (uint64_t)n;
+                            } else if (n < 0 && errno == EINTR) continue;
+                            else { okb = 0; break; }
+                        }
+                    }
+                    buffer_puts(&mb, "\r\n");
+                }
+                buffer_printf(&mb, "--%s--\r\n", bnd);
+                if (okb) {
+                    char date[30], hdr[512], ctype[128];
+                    int hn;
+                    http_format_date(entry->stat.mtime_sec, date);
+                    snprintf(ctype, sizeof(ctype),
+                             "multipart/byteranges; boundary=%s", bnd);
+                    hn = snprintf(hdr, sizeof(hdr),
+                        "HTTP/1.1 206 Partial Content\r\n"
+                        "Content-Type: %s\r\nContent-Length: %zu\r\n"
+                        "Accept-Ranges: bytes\r\nETag: %s\r\nLast-Modified: %s\r\n",
+                        ctype, mb.len, entry->etag, date);
+                    buffer_free(&c->out);
+                    if (hn > 0) buffer_append(&c->out, hdr, (size_t)hn);
+                    buffer_printf(&c->out, "X-Request-Id: %s\r\nConnection: %s\r\n\r\n",
+                                  c->req_id[0] ? c->req_id : "-",
+                                  c->req.keep_alive ? "keep-alive" : "close");
+                    buffer_append(&c->out, mb.data, mb.len);
+                    c->ctl_bytes = mb.len;
+                    c->ctl_status = 206;
+                    c->state = 2;
+                    c->file_rem = 0;
+                    c->entry = NULL;
+                    cache_release(c->cache, entry);
+                    buffer_free(&mb);
+                    conn_update(c);
+                    return 1;
+                }
+                buffer_free(&mb);
+            }
+        }
+    }
+
+    /* Full 200 response (uncached range failure or unconditional). */
     c->entry = entry;
     c->file_off = 0;
+    c->file_rem = slice_ieq(c->req.method, "HEAD") ? 0 : (uint64_t)entry->stat.size;
     c->state = 2;
-    /* Cached header block carries no blank line or Connection header;
-     * both are request-dependent, so append them here. */
+    /* Cached header block carries no blank line or Connection header. */
+    buffer_free(&c->out);
     buffer_append(&c->out, entry->header, entry->header_len);
+    buffer_puts(&c->out, "Accept-Ranges: bytes\r\n");
     {
         const char *reqid = c->req_id[0] ? c->req_id : "-";
         buffer_printf(&c->out, "X-Request-Id: %s\r\n", reqid);
@@ -668,17 +1039,19 @@ static int serve_static(Conn *c) {
     buffer_puts(&c->out, c->req.keep_alive ? "Connection: keep-alive\r\n\r\n"
                                            : "Connection: close\r\n\r\n");
     if (entry->data) {
-        /* Small file: everything is already in memory. */
         if (!slice_ieq(c->req.method, "HEAD"))
             buffer_append(&c->out, entry->data, entry->stat.size);
-    } else {
-        /* Large file: stream it with sendfile after the header block. */
-        if (slice_ieq(c->req.method, "HEAD"))
+        else
             c->file_off = entry->stat.size;
+    } else {
+        if (slice_ieq(c->req.method, "HEAD")) {
+            c->file_off = entry->stat.size;
+            c->file_rem = 0;
+        }
     }
     c->ctl_status = 200;
     c->ctl_bytes = slice_ieq(c->req.method, "HEAD")
-                       ? 0 : (uint64_t)entry->stat.size; /* body bytes sent */
+                       ? 0 : (uint64_t)entry->stat.size;
     conn_update(c);
     return 1;
 }
@@ -1097,6 +1470,7 @@ static int parse_and_dispatch(Conn *c) {
 #define H2ST_BODY    1
 #define H2ST_READY   2
 #define H2ST_ACTIVE  3
+#define H2ST_TUNNEL  4
 
 struct H2Stream {
     int used;
@@ -1115,6 +1489,19 @@ struct H2Stream {
     Buffer body;             /* request DATA octets */
     int64_t send_window;     /* server -> client stream window */
     int64_t recv_window;     /* client -> server stream window */
+    int is_ws;               /* RFC 8441 Extended CONNECT websocket tunnel */
+    int urgency;             /* RFC 9218 urgency 0..7 (default 3) */
+    WsTunnel *ws;            /* active Extended CONNECT tunnel */
+    MfClient ws_io;          /* sink/source callbacks handed to WsTunnel */
+    int ws_ep_done;
+    int ws_head_sent;        /* :status 200 HEADERS sent to client */
+    int ws_done;             /* tunnel closed; flush then close stream */
+    int end_sent;            /* END_STREAM sent on WS stream */
+    int64_t recv_withheld;   /* WINDOW_UPDATE octets withheld for backpressure */
+    Buffer out_body;         /* WS outbound bytes pending flow windows */
+    size_t out_body_off;
+    Buffer trailers_raw;     /* HTTP/1-style trailer lines for proxy upstream */
+    Conn *conn;              /* owning connection for callbacks */
 };
 
 struct H2Session {
@@ -1153,6 +1540,7 @@ struct H2Session {
 };
 
 static int h2_flush_socket(Conn *c);
+static int h2_flush_socket_impl(Conn *c);
 static void h2_pump_active_body(Conn *c);
 
 static HpackField h2_mkfield(const char *n, size_t nl, const char *v, size_t vl,
@@ -1176,6 +1564,14 @@ static void h2_stream_free_fields(H2Stream *st) {
     st->hdr_count = 0;
     buffer_free(&st->hdr_block);
     buffer_free(&st->body);
+    buffer_free(&st->out_body);
+    buffer_free(&st->trailers_raw);
+    if (st->ws) {
+        if (st->conn && st->ws_ep_done)
+            epoll_ctl(ep_fd, EPOLL_CTL_DEL, ws_fd(st->ws), NULL);
+        ws_destroy(st->ws); /* closes backend fd (removes epoll interest) */
+        st->ws = NULL;
+    }
     memset(st, 0, sizeof(*st));
 }
 
@@ -1205,8 +1601,8 @@ static H2Session *h2_session_alloc(Conn *c, const char *raw_pre, size_t raw_len)
     H2Session *s;
     unsigned cfg_max;
     size_t want_cap;
-    uint16_t ids[3];
-    uint32_t vals[3];
+    uint16_t ids[4];
+    uint32_t vals[4];
     size_t mhl;
     if (!c || !c->site || !c->site->http2) return NULL;
     s = calloc(1, sizeof(*s));
@@ -1233,12 +1629,14 @@ static H2Session *h2_session_alloc(Conn *c, const char *raw_pre, size_t raw_len)
     vals[1] = 4096;
     ids[2] = H2_SETTINGS_MAX_HEADER_LIST_SIZE;
     vals[2] = (uint32_t)mhl;
+    ids[3] = H2_SETTINGS_ENABLE_CONNECT_PROTOCOL;
+    vals[3] = 1;
     if (raw_pre && raw_len && buffer_append(&s->out, raw_pre, raw_len)) {
         h2_session_destroy(s);
         return NULL;
     }
     /* Connection preface from server = SETTINGS frame (RFC 9113 §3.4). */
-    if (http2_pack_settings(&s->out, ids, vals, 3)) {
+    if (http2_pack_settings(&s->out, ids, vals, 4)) {
         h2_session_destroy(s);
         return NULL;
     }
@@ -1328,6 +1726,7 @@ static void h2_reset_conn_request(Conn *c, int log_and_stat) {
     c->ctl_status = 0;
     c->ctl_bytes = 0;
     c->file_off = 0;
+    c->file_rem = 0;
     c->early.len = 0;
     c->in.len = 0;
     memset(&c->req, 0, sizeof(c->req));
@@ -1549,6 +1948,153 @@ static void h2_complete_active(Conn *c) {
     h2_release_stream(c, st);
 }
 
+/* ---- RFC 8441 Extended CONNECT WebSocket tunnels over HTTP/2 ---- */
+
+static ssize_t h2_ws_sink_write(void *ctx, const void *data, size_t len) {
+    H2Stream *st = (H2Stream *)ctx;
+    if (!st || !st->used || !st->is_ws) return -1;
+    if (st->out_body.len - st->out_body_off >= H2_MAX_BODY_QUEUE) return 0;
+    if (buffer_append(&st->out_body, data, len)) return -1;
+    return (ssize_t)len;
+}
+
+static ssize_t h2_ws_sink_read_stub(void *ctx, void *buf, size_t cap) {
+    (void)ctx; (void)buf; (void)cap;
+    return -2;
+}
+
+static void h2_ws_ensure_head_sent(Conn *c, H2Stream *st) {
+    HpackField fields[1];
+    if (st->ws_head_sent || !st->ws || !ws_ready(st->ws)) return;
+    fields[0] = h2_mkcstr(":status", "200", 0);
+    if (!h2_pack_fields(c->h2s, st->id, 0, fields, 1))
+        st->ws_head_sent = 1;
+}
+
+static void h2_pump_ws_out(Conn *c, H2Stream *st) {
+    H2Session *s = c->h2s;
+    size_t pumped = 0;
+    if (!st->ws_head_sent || st->end_sent) return;
+    while (st->out_body_off < st->out_body.len && pumped < 65536) {
+        size_t avail = st->out_body.len - st->out_body_off;
+        int64_t cw = (int64_t)s->fr->connection_window;
+        int64_t sw = st->send_window;
+        size_t n = avail;
+        if (cw <= 0 || sw <= 0) break;
+        if (n > s->fr->peer_max_frame_size) n = s->fr->peer_max_frame_size;
+        if ((int64_t)n > cw) n = (size_t)cw;
+        if ((int64_t)n > sw) n = (size_t)sw;
+        if (http2_pack_frame(&s->out, H2_FRAME_DATA, 0, st->id,
+                             st->out_body.data + st->out_body_off, n))
+            break;
+        st->out_body_off += n;
+        pumped += n;
+        s->fr->connection_window -= (uint32_t)n;
+        st->send_window -= (int64_t)n;
+    }
+}
+
+static void h2_ws_backend_update(Conn *c, H2Stream *st) {
+    struct epoll_event ev;
+    uint32_t events = EPOLLERR | EPOLLHUP;
+    int want;
+    (void)c;
+    if (!st->ws || !st->used) return;
+    want = ws_want_backend(st->ws);
+    if (want & WS_EV_READ) events |= EPOLLIN;
+    if (want & WS_EV_WRITE) events |= EPOLLOUT;
+    memset(&ev, 0, sizeof(ev));
+    ev.events = events;
+    ev.data.ptr = (void *)((uintptr_t)st | 4u); /* tag low bits = 4 */
+    if (epoll_ctl(ep_fd, st->ws_ep_done ? EPOLL_CTL_MOD : EPOLL_CTL_ADD,
+                  ws_fd(st->ws), &ev) == 0)
+        st->ws_ep_done = 1;
+}
+
+/* Returns 1 if stream slot was released (caller must not use st again). */
+static int h2_pump_ws_stream(Conn *c, H2Stream *st) {
+    H2Session *s = c->h2s;
+    if (!st->ws) {
+        h2_release_stream(c, st);
+        return 1;
+    }
+    if (ws_client_writable(st->ws)) st->ws_done = 1;
+    h2_ws_ensure_head_sent(c, st);
+    h2_pump_ws_out(c, st);
+
+    if (st->recv_withheld > 0 && ws_wants_client_read(st->ws)) {
+        uint32_t cr = st->recv_withheld > (int64_t)H2_MAX_WINDOW_SIZE
+                          ? (uint32_t)H2_MAX_WINDOW_SIZE
+                          : (uint32_t)st->recv_withheld;
+        http2_pack_window_update(&s->out, st->id, cr);
+        st->recv_window += (int64_t)cr;
+        st->recv_withheld -= (int64_t)cr;
+    }
+
+    if (st->ws_done && st->out_body_off >= st->out_body.len) {
+        if (st->ws_head_sent) {
+            if (!st->end_sent) {
+                http2_pack_frame(&s->out, H2_FRAME_DATA, H2_FLAG_END_STREAM,
+                                 st->id, NULL, 0);
+                st->end_sent = 1;
+            }
+        } else {
+            h2_status_head_end_stream(c, st, 502);
+        }
+        h2_release_stream(c, st); /* destroys ws and frees out_body */
+        return 1;
+    }
+    if (st->ws && ws_want_backend(st->ws)) h2_ws_backend_update(c, st);
+    return 0;
+}
+
+static void h2_start_ws_tunnel(Conn *c, H2Stream *st) {
+    const char *tp = NULL;
+    size_t tn = 0, i;
+    char path[MF_PATH_LEN];
+    Slice query = {NULL, 0};
+    Route *route;
+    int stt = 0;
+    WsTunnel *ws;
+
+    for (i = 0; i < st->hdr_count; i++) {
+        if (!strcmp(st->hdrs[i].name, ":path")) {
+            tp = st->hdrs[i].value;
+            tn = st->hdrs[i].value_len;
+            break;
+        }
+    }
+    if (!tp || http_decode_path((Slice){tp, tn}, path, sizeof(path), &query))
+        { h2_reject_preactive(c, st, 400, 0); return; }
+    route = config_route(c->site, path);
+    if (!route || route->type != ROUTE_WS)
+        { h2_reject_preactive(c, st, 404, 0); return; }
+    st->conn = c;
+    st->ws_io.ctx = st;
+    st->ws_io.write = h2_ws_sink_write;
+    st->ws_io.read = h2_ws_sink_read_stub;
+    ws = ws_create_h2(route, (Slice){tp, tn}, c->client, &st->ws_io, &stt);
+    if (!ws) { h2_reject_preactive(c, st, stt ? stt : 502, 0); return; }
+    st->ws = ws;
+    st->state = H2ST_TUNNEL;
+    h2_ws_backend_update(c, st);
+}
+
+static void h2_ws_backend_event(Conn *c, H2Stream *st, uint32_t evts) {
+    int wev = 0;
+    H2Session *s = c->h2s;
+    if (!s || c->closing || !st->used || !st->ws) return;
+    if (evts & (EPOLLIN | EPOLLHUP)) wev |= WS_EV_READ;
+    if (evts & EPOLLOUT) wev |= WS_EV_WRITE;
+    if (evts & EPOLLERR) wev |= WS_EV_ERROR;
+    if (ws_event(st->ws, wev)) st->ws_done = 1;
+    h2_pump_ws_stream(c, st);
+    if (!c->closing && c->h2s) {
+        h2_flush_socket_impl(c);
+        h2_conn_update(c);
+    }
+}
+
 static ssize_t h2_stream_sink_write(Conn *c, const char *data, size_t len) {
     H2Session *s = c->h2s;
     size_t queued;
@@ -1582,6 +2128,24 @@ static ssize_t h2_client_write_cb(Conn *c, const char *data, size_t len) {
 
 /* ---- CONTINUATION / header block completion ---- */
 
+static int h2_hdrs_urgency(const HHeader *hdr, size_t count) {
+    size_t i;
+    for (i = 0; i < count; i++) {
+        if (hdr[i].name_len == 8 && !memcmp(hdr[i].name, "priority", 8) &&
+            hdr[i].value) {
+            const char *v = hdr[i].value;
+            size_t n = hdr[i].value_len, k;
+            for (k = 0; k + 2 < n; k++) {
+                if (v[k] == 'u' && v[k + 1] == '=' &&
+                    v[k + 2] >= '0' && v[k + 2] <= '7' &&
+                    (k == 0 || v[k - 1] == ' ' || v[k - 1] == ','))
+                    return v[k + 2] - '0';
+            }
+        }
+    }
+    return 3; /* RFC 9218 default urgency */
+}
+
 static void h2_finish_stream_headers(Conn *c, H2Stream *st) {
     H2Session *s = c->h2s;
     size_t mhl = c->site->http2_max_header_list
@@ -1590,7 +2154,7 @@ static void h2_finish_stream_headers(Conn *c, H2Stream *st) {
     {
         HHeader *hdr = calloc(H2_MAX_HDR_FIELDS, sizeof(*hdr));
         size_t count = 0, i;
-        int has_path = 0;
+        int has_path = 0, has_proto = 0, is_ws = 0;
         if (!hdr) {
             h2_reject_preactive(c, st, 0, H2_ERR_INTERNAL_ERROR);
             return;
@@ -1606,7 +2170,19 @@ static void h2_finish_stream_headers(Conn *c, H2Stream *st) {
             h2_send_goaway_close(c, H2_ERR_COMPRESSION_ERROR);
             return;
         }
-        if (hpack_validate_request(hdr, count, 0)) {
+        for (i = 0; i < count; i++) {
+            if (!strcmp(hdr[i].name, ":protocol")) {
+                has_proto = 1;
+                if (hdr[i].value_len == 9 &&
+                    !memcmp(hdr[i].value, "websocket", 9)) is_ws = 1;
+            }
+        }
+        if (has_proto && !is_ws) {
+            hpack_headers_free(hdr, count); free(hdr);
+            h2_reject_preactive(c, st, 400, 0); /* unsupported :protocol */
+            return;
+        }
+        if (hpack_validate_request(hdr, count, has_proto)) {
             hpack_headers_free(hdr, count);
             free(hdr);
             h2_reject_preactive(c, st, 0, H2_ERR_PROTOCOL_ERROR);
@@ -1655,6 +2231,26 @@ static void h2_finish_stream_headers(Conn *c, H2Stream *st) {
             h2_reject_preactive(c, st, 0, H2_ERR_PROTOCOL_ERROR);
             return;
         }
+        if (is_ws) {
+            const char *ver = NULL;
+            size_t ver_len = 0;
+            for (i = 0; i < count; i++)
+                if (!strcmp(hdr[i].name, "sec-websocket-version")) {
+                    ver = hdr[i].value; ver_len = hdr[i].value_len;
+                }
+            if (st->end_stream) {
+                hpack_headers_free(hdr, count); free(hdr);
+                h2_reject_preactive(c, st, 0, H2_ERR_PROTOCOL_ERROR);
+                return;
+            }
+            if (ver && !(ver_len == 2 && ver[0] == '1' && ver[1] == '3')) {
+                hpack_headers_free(hdr, count); free(hdr);
+                h2_reject_preactive(c, st, 426, 0); /* version mismatch */
+                return;
+            }
+        }
+        st->urgency = h2_hdrs_urgency(hdr, count);
+        st->is_ws = is_ws;
         hpack_headers_free(st->hdrs, st->hdr_count);
         free(st->hdrs);
         st->hdrs = hdr;
@@ -1665,6 +2261,10 @@ static void h2_finish_stream_headers(Conn *c, H2Stream *st) {
 
         if (st->refused) {
             h2_reject_preactive(c, st, 0, H2_ERR_REFUSED_STREAM);
+            return;
+        }
+        if (st->is_ws) {
+            st->state = H2ST_READY;
             return;
         }
         if (st->end_stream) {
@@ -1702,9 +2302,28 @@ static int h2_decode_trailers(Conn *c, H2Stream *st) {
                                 memchr(th[i].value, 0, th[i].value_len)))
             bad = 1;
     }
+    if (!st->is_ws && !bad) {
+        for (i = 0; i < tc; i++) {
+            if (buffer_append(&st->trailers_raw, th[i].name, th[i].name_len) ||
+                buffer_puts(&st->trailers_raw, ": ") ||
+                buffer_append(&st->trailers_raw, th[i].value, th[i].value_len) ||
+                buffer_puts(&st->trailers_raw, "\r\n")) {
+                bad = 1;
+                break;
+            }
+        }
+    }
     hpack_headers_free(th, tc);
     st->hdr_block.len = 0;
     st->hdr_fragments = 0;
+    if (st->is_ws) {
+        if (bad || !st->end_stream) {
+            h2_reject_preactive(c, st, 0, H2_ERR_PROTOCOL_ERROR);
+            return -1;
+        }
+        st->ws_done = 1;
+        return 0;
+    }
     if (bad) {
         h2_reject_preactive(c, st, 0, H2_ERR_PROTOCOL_ERROR);
         return -1;
@@ -1820,8 +2439,12 @@ static void h2_consume_input(Conn *c) {
 
         case H2_FRAME_WINDOW_UPDATE:
             if (f.stream_id == 0) {
-                /* fr->connection_window already increased by parser. */
+                size_t wi;
                 h2_pump_active_body(c);
+                for (wi = 0; wi < s->slot_cap; wi++)
+                    if (s->slots[wi].used && s->slots[wi].is_ws &&
+                        s->slots[wi].state == H2ST_TUNNEL)
+                        h2_pump_ws_out(c, &s->slots[wi]);
             } else {
                 H2Stream *st = h2_find_stream(s, f.stream_id);
                 if (st) {
@@ -1831,6 +2454,7 @@ static void h2_consume_input(Conn *c) {
                     } else {
                         st->send_window = nw;
                         if (s->active == st) h2_pump_active_body(c);
+                        else if (st->is_ws) h2_pump_ws_out(c, st);
                     }
                 } else if (f.stream_id > s->last_stream_id) {
                     h2_send_goaway_close(c, H2_ERR_PROTOCOL_ERROR);
@@ -1874,13 +2498,14 @@ static void h2_consume_input(Conn *c) {
             }
             st = h2_find_stream(s, f.stream_id);
             if (st) {
-                /* Trailers section (only after initial body headers). */
-                if (st->state != H2ST_BODY || st->end_stream ||
-                    st->refused || s->cont_stream_id != 0) {
+                /* Trailers section (after body headers, or tunnel close). */
+                if ((st->state != H2ST_BODY && st->state != H2ST_TUNNEL) ||
+                    st->end_stream || st->refused || s->cont_stream_id != 0) {
                     h2_stream_error(c, st, H2_ERR_PROTOCOL_ERROR);
                     break;
                 }
                 st->trailers = 1;
+                st->end_stream = f.end_stream ? 1 : 0;
             } else {
                 if (f.stream_id <= s->last_stream_id) {
                     h2_send_goaway_close(c, H2_ERR_PROTOCOL_ERROR);
@@ -1987,6 +2612,33 @@ static void h2_consume_input(Conn *c) {
                     return;
                 }
                 break; /* closed stream DATA: ignore after window re-credit */
+            }
+            if (st->is_ws) {
+                if (flow_n > (uint64_t)st->recv_window) {
+                    if (flow_n > 0) {
+                        http2_pack_window_update(&s->out, 0, flow_n);
+                        s->fr->recv_connection_window += flow_n;
+                    }
+                    h2_stream_error(c, st, H2_ERR_FLOW_CONTROL_ERROR);
+                    break;
+                }
+                st->recv_window -= (int64_t)flow_n;
+                if (st->ws && f.data_len) {
+                    if (ws_client_feed(st->ws, (const char *)f.data, f.data_len))
+                        st->ws_done = 1;
+                }
+                if (flow_n > 0) {
+                    http2_pack_window_update(&s->out, 0, flow_n);
+                    s->fr->recv_connection_window += flow_n;
+                    if (st->ws && ws_wants_client_read(st->ws)) {
+                        http2_pack_window_update(&s->out, st->id, flow_n);
+                        st->recv_window += (int64_t)flow_n;
+                    } else if (!st->ws_done) {
+                        st->recv_withheld += (int64_t)flow_n;
+                    }
+                }
+                if (f.end_stream) st->ws_done = 1;
+                break;
             }
             if (!st->headers_done || st->end_stream) {
                 if (flow_n > 0) {
@@ -2150,6 +2802,9 @@ static void h2_start_stream_on_conn(Conn *c, H2Stream *st) {
         c->ctl_bytes = 0;
         if (pr == 0) {
             c->req.keep_alive = 1;
+            if (st->trailers_raw.len)
+                c->req.trailers = (Slice){st->trailers_raw.data,
+                                          st->trailers_raw.len};
             dispatch_request(c);
         } else {
             send_error(c, pr == 1 ? 400 : pr);
@@ -2246,15 +2901,15 @@ static void h2_drive_active(Conn *c) {
             if (c->out.data) c->out.data[0] = 0;
         }
         if (c->entry && !c->entry->data) {
-            while (c->file_off < (uint64_t)c->entry->stat.size &&
+            while (c->file_rem > 0 &&
                    s->active_body.len - s->active_body_off < 65536) {
                 char tmp[16384];
-                uint64_t left = (uint64_t)c->entry->stat.size - c->file_off;
-                size_t want = left < sizeof(tmp) ? (size_t)left : sizeof(tmp);
+                size_t want = c->file_rem < sizeof(tmp) ? (size_t)c->file_rem : sizeof(tmp);
                 ssize_t n = pread(c->entry->file, tmp, want, (off_t)c->file_off);
                 if (n > 0) {
                     if (buffer_append(&s->active_body, tmp, (size_t)n)) return;
                     c->file_off += (uint64_t)n;
+                    c->file_rem -= (uint64_t)n;
                 } else if (n < 0 && errno == EINTR) {
                     continue;
                 } else {
@@ -2262,7 +2917,7 @@ static void h2_drive_active(Conn *c) {
                     break;
                 }
             }
-            if (c->file_off >= (uint64_t)c->entry->stat.size) s->active_eof = 1;
+            if (c->file_rem == 0) s->active_eof = 1;
         } else {
             s->active_eof = 1;
         }
@@ -2322,16 +2977,22 @@ static void h2_run(Conn *c) {
 
     while (!c->closing && !s->close_after_flush) {
         H2Stream *st = NULL;
+        if (++budget > max_budget) break;
         if (!s->active) {
             if (!s->preface_done || !s->fr->settings_received) break;
             if (s->goaway_peer) break;
             for (i = 0; i < s->slot_cap; i++) {
-                if (s->slots[i].used && s->slots[i].state == H2ST_READY) {
-                    st = &s->slots[i];
-                    break;
-                }
+                H2Stream *cand = &s->slots[i];
+                if (!cand->used || cand->state != H2ST_READY) continue;
+                if (!st || cand->urgency < st->urgency ||
+                    (cand->urgency == st->urgency && cand->id < st->id))
+                    st = cand;
             }
             if (!st) break;
+            if (st->is_ws) {
+                h2_start_ws_tunnel(c, st);
+                continue;
+            }
             h2_start_stream_on_conn(c, st);
             if (c->closing) return;
             if (!s->active) continue;
@@ -2339,7 +3000,16 @@ static void h2_run(Conn *c) {
         h2_drive_active(c);
         if (c->closing) return;
         if (s->active) break; /* active request still running */
-        if (++budget > max_budget) break;
+    }
+
+    if (!s->close_after_flush && !c->closing) {
+        for (i = 0; i < s->slot_cap; i++) {
+            if (s->slots[i].used && s->slots[i].is_ws &&
+                s->slots[i].state == H2ST_TUNNEL) {
+                h2_pump_ws_stream(c, &s->slots[i]);
+                if (c->closing) return;
+            }
+        }
     }
 
     if (h2_flush_socket_impl(c)) { conn_close(c); return; }
@@ -2728,6 +3398,8 @@ static void finish_request(Conn *c) {
     c->state = 0;
     memset(&c->req, 0, sizeof(c->req));
     c->file_off = 0;
+    c->file_rem = 0;
+    c->file_rem = 0;
 
     /* Drop the served request from the input buffer, keeping any pipelined
      * remainder for the next parse. */
@@ -2919,11 +3591,10 @@ static void handle_write(Conn *c) {
                 conn_update(c);
                 return;
             }
-            while (c->file_off < (uint64_t)c->entry->stat.size) {
+            while (c->file_rem > 0) {
                 if (!c->out.len) {
                     char tmp[16384];
-                    uint64_t rem = (uint64_t)c->entry->stat.size - c->file_off;
-                    size_t want = rem < sizeof(tmp) ? (size_t)rem : sizeof(tmp);
+                    size_t want = c->file_rem < sizeof(tmp) ? (size_t)c->file_rem : sizeof(tmp);
                     ssize_t n = pread(c->entry->file, tmp, want,
                                       (off_t)c->file_off);
                     if (n > 0) {
@@ -2932,6 +3603,7 @@ static void handle_write(Conn *c) {
                             return;
                         }
                         c->file_off += (uint64_t)n;
+                        c->file_rem -= (uint64_t)n;
                     } else if (n < 0 && errno == EINTR) {
                         continue;
                     } else {
@@ -2969,11 +3641,23 @@ static void handle_write(Conn *c) {
                     return;
                 }
             }
-            n = sendfile(c->fd, (int)c->entry->file, (off_t *)&c->file_off,
-                         (size_t)(c->entry->stat.size - c->file_off));
-            if (n > 0) continue;
+            if (c->file_rem == 0) {
+                finish_request(c); /* file/range fully streamed (or HEAD) */
+                return;
+            }
+            {
+                off_t soff = (off_t)c->file_off;
+                size_t cnt = c->file_rem > (1024u * 1024u)
+                                 ? (1024u * 1024u) : (size_t)c->file_rem;
+                n = sendfile(c->fd, (int)c->entry->file, &soff, cnt);
+                if (n > 0) {
+                    c->file_off += (uint64_t)n;
+                    c->file_rem -= (uint64_t)n;
+                    continue;
+                }
+            }
             if (n == 0) {
-                finish_request(c); /* file fully streamed (or HEAD) */
+                finish_request(c);
                 return;
             }
             if (errno == EINTR) continue;
@@ -3449,7 +4133,7 @@ static void worker_loop(void) {
         }
         dl_sweep();
         for (i = 0; i < n; i++) {
-            if (events[i].data.ptr && ((uintptr_t)events[i].data.ptr & 2)) {
+            if (events[i].data.ptr && (((uintptr_t)events[i].data.ptr & 7u) == 2u)) {
                 /* Listener socket event: data.ptr is (fd << 8) | 2. The
                  * shifted fd keeps small fd values away from any pointer
                  * range, and bit 1 distinguishes them from the backend
@@ -3461,6 +4145,14 @@ static void worker_loop(void) {
                         accept_connections((int)j);
                         break;
                     }
+                continue;
+            }
+            if (events[i].data.ptr &&
+                (((uintptr_t)events[i].data.ptr & 7u) == 4u)) {
+                H2Stream *wst = (H2Stream *)((uintptr_t)events[i].data.ptr &
+                                             ~(uintptr_t)7u);
+                if (wst->conn && !wst->conn->closing && wst->used && wst->ws)
+                    h2_ws_backend_event(wst->conn, wst, events[i].events);
                 continue;
             }
             {
