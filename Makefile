@@ -75,7 +75,7 @@ MBEDTLS_PATCHES := $(wildcard $(MBEDTLS_DIR)/patches/*.patch)
 $(MBEDTLS_A): $(MBEDTLS_DIR)/Makefile $(MBEDTLS_PATCHES) $(MBEDTLS_DIR)/entropy_alt.c $(wildcard $(MBEDTLS_DIR)/library/*.c $(MBEDTLS_DIR)/library/*.h $(MBEDTLS_DIR)/include/mbedtls/*.h)
 	$(MAKE) -C $(MBEDTLS_DIR)
 
-src/%.o: src/%.c src/common.h src/http.h src/util.h src/backend.h src/cache.h src/ws.h src/sha1.h src/tls_api.h src/logging.h src/hpack.h src/http2.h
+src/%.o: src/%.c src/common.h src/http.h src/util.h src/backend.h src/cache.h src/ws.h src/sha1.h src/tls_api.h src/logging.h src/hpack.h src/http2.h src/deflate.h
 	$(CC) $(CFLAGS) -c $< -o $@
 
 src/tls/%.o: src/tls/%.c src/tls_api.h src/common.h $(TLS_STAMP)
@@ -91,11 +91,15 @@ test: $(TARGET)
 	@sh test/run_tests.sh ./$(TARGET) ./$(CONF)
 
 # Standalone RFC 7541 HPACK + RFC 9113 frame codec unit tests (no TLS needed).
-test-codecs: test/test_hpack_h2
+test-codecs: test/test_hpack_h2 test/test_deflate
 	./test/test_hpack_h2
+	./test/test_deflate
 
 test/test_hpack_h2: test/test_hpack_h2.c test/hpack_vectors.h src/hpack.c src/hpack.h src/http2.c src/http2.h src/util.c src/util.h
 	$(CC) $(CFLAGS) -Isrc -o $@ test/test_hpack_h2.c src/hpack.c src/http2.c src/util.c
+
+test/test_deflate: test/test_deflate.c src/deflate.c src/deflate.h src/util.c src/util.h
+	$(CC) $(CFLAGS) -Isrc -o $@ test/test_deflate.c src/deflate.c src/util.c
 
 # ML-KEM known-answer test against the reduced NIST ACVP vector subset.
 test-pq: test/pq/test_pq
@@ -124,5 +128,5 @@ install: $(TARGET)
 	install -m 644 $(CONF) $(DESTDIR)$(PREFIX)/etc/$(TARGET)/$(CONF)
 
 clean:
-	rm -f $(OBJS) src/tls/tls_mbedtls.o src/tls/tls_openssl.o src/header_end_x86_64.o test/pq/test_pq test/pq/test_dsa test/test_hpack_h2 $(TARGET) $(TLS_STAMP)
+	rm -f $(OBJS) src/tls/tls_mbedtls.o src/tls/tls_openssl.o src/header_end_x86_64.o test/pq/test_pq test/pq/test_dsa test/test_hpack_h2 test/test_deflate $(TARGET) $(TLS_STAMP)
 	$(MAKE) -C $(MBEDTLS_DIR) clean
