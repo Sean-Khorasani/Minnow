@@ -15,9 +15,13 @@ import struct
 import sys
 import time
 
+import os
+import json
+
 HTTP_PORT = int(sys.argv[1])
 SMALL_PORT = int(sys.argv[2])
 INDEX_BODY = open(sys.argv[3], 'rb').read()
+WS_ROUTE = sys.argv[4] if len(sys.argv) > 4 else '/ws'
 
 PREFACE = b'PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n'
 
@@ -354,6 +358,192 @@ def run():
     ok = (got_sse and b'"i":5' in sse_body and r.goaway is None and
           bytes(r.data[3]) == INDEX_BODY)
     check_results(results, 'sse-stream-then-next-on-same-conn', ok)
+    s.close()
+
+
+    # --- Phase 4 extras: priority order, trailer forwarding, Ext CONNECT WS ---
+
+    # 17. RFC 9218 urgency ordering of READY streams (distinct urgencies).
+    s = connect_h2(HTTP_PORT)
+    specs = [(1, 7), (3, 0), (5, 5), (7, 1), (9, 3)]
+    batch = b''
+    for sid, u in specs:
+        pname = b'priority'
+        ph = b'\x00' + enc_int(len(pname), 7) + pname + enc_int(3, 7) + b'u=' + str(u).encode()
+        batch += frame(1, 5, sid, req_block('/', 'GET', ph))
+    s.sendall(batch)
+    order_seen = []
+    raw = bytearray()
+    t0 = time.time()
+    s.settimeout(0.5)
+    while len(order_seen) < len(specs) and time.time() - t0 < 4:
+        try:
+            ch = s.recv(65536)
+            if not ch:
+                break
+            raw += ch
+        except socket.timeout:
+            pass
+        while len(raw) >= 9:
+            ln = int.from_bytes(raw[:3], 'big')
+            if len(raw) < 9 + ln:
+                break
+            typ = raw[3]
+            sid = struct.unpack('>I', raw[5:9])[0] & 0x7fffffff
+            del raw[:9 + ln]
+            if typ == 1 and sid not in order_seen:
+                order_seen.append(sid)
+    umap = dict(specs)
+    check_results(results, 'rfc9218-priority-urgency-order',
+                  len(order_seen) == len(specs) and
+                  [umap[x] for x in order_seen] == [0, 1, 3, 5, 7])
+    s.close()
+
+    # 18. Client h2 trailers forwarded to proxy upstream (Node req.trailers).
+    s = connect_h2(HTTP_PORT)
+    body = b'trailer-body-test'
+    hb = req_block('/node/echo', 'POST', lit_hdr(28, str(len(body))))
+    s.sendall(frame(1, 4, 1, hb))       # HEADERS, END_HEADERS (body follows)
+    s.sendall(frame(0, 0, 1, body))     # DATA without END_STREAM
+    tname = b'x-h2-trailer'
+    tval = b'hello-trailer-42'
+    tr = b'\x00' + enc_int(len(tname), 7) + tname + enc_int(len(tval), 7) + tval
+    s.sendall(frame(1, 5, 1, tr))       # trailers HEADERS + END_STREAM|END_HEADERS
+    r = FrameReader(s)
+    r.pump(5.0, [1])
+    check_results(results, 'h2-request-trailers-forwarded-upstream',
+                  1 in r.end and b'"x-h2-trailer":"hello-trailer-42"' in bytes(r.data[1]))
+    s.close()
+
+    # --- RFC 8441 Extended CONNECT WebSocket over h2 ---
+
+    def ws_client_frame(opcode, payload):
+        if isinstance(payload, str):
+            payload = payload.encode()
+        b0 = 0x80 | opcode
+        n = len(payload)
+        if n < 126:
+            hdr = bytes([b0, 0x80 | n])
+        elif n < 65536:
+            hdr = bytes([b0, 0x80 | 126]) + struct.pack('>H', n)
+        else:
+            hdr = bytes([b0, 0x80 | 127]) + struct.pack('>Q', n)
+        mask = os.urandom(4)
+        masked = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+        return hdr + mask + masked
+
+    def parse_ws_frames(buf):
+        frames = []
+        i = 0
+        while i + 2 <= len(buf):
+            b0, b1 = buf[i], buf[i + 1]
+            fin = bool(b0 & 0x80)
+            op = b0 & 0x0f
+            ln = b1 & 0x7f
+            pos = i + 2
+            if ln == 126:
+                if pos + 2 > len(buf):
+                    break
+                ln = struct.unpack('>H', buf[pos:pos + 2])[0]
+                pos += 2
+            elif ln == 127:
+                if pos + 8 > len(buf):
+                    break
+                ln = struct.unpack('>Q', buf[pos:pos + 8])[0]
+                pos += 8
+            if pos + ln > len(buf):
+                break
+            frames.append((op, bytes(buf[pos:pos + ln]), fin))
+            i = pos + ln
+        return frames
+
+    def lit_str(sbytes):
+        sb = sbytes if isinstance(sbytes, bytes) else sbytes.encode()
+        return enc_int(len(sb), 7) + sb
+
+    def ext_connect_hdrs(path):
+        # :method (name index 2) = CONNECT, :scheme (0x86 = http), :path (idx 4),
+        # :authority (idx 1), :protocol literal name, sec-websocket-version 13.
+        m = enc_int(2, 4) + lit_str('CONNECT')
+        proto = b'\x00' + lit_str(b':protocol') + lit_str('websocket')
+        ver = b'\x00' + lit_str('sec-websocket-version') + lit_str('13')
+        return m + b'\x86' + lit_hdr(4, path) + lit_hdr(1, '127.0.0.1') + proto + ver
+
+    # 19. Server SETTINGS advertises ENABLE_CONNECT_PROTOCOL=1.
+    s = connect_h2(HTTP_PORT)
+    s.settimeout(2)
+    init = b''
+    t0 = time.time()
+    while len(init) < 9 and time.time() - t0 < 2:
+        init += s.recv(4096)
+    # First server frame is its connection preface SETTINGS.
+    s_ng = init[0:3]
+    ln0 = int.from_bytes(s_ng, 'big') if len(init) >= 3 else 0
+    while len(init) < 9 + ln0 and ln0 > 0:
+        init += s.recv(4096)
+    got_ecp = False
+    if len(init) >= 9 + ln0 and init[3] == 4:
+        pl = init[9:9 + ln0]
+        for k in range(0, len(pl) - 5, 6):
+            a, v = struct.unpack('>HI', pl[k:k + 6])
+            if a == 8 and v == 1:
+                got_ecp = True
+    check_results(results, 'enable-connect-protocol-advertised', got_ecp)
+
+    # Reuse connection s for full tunnel lifecycle after its server SETTINGS:
+    # (server preface already consumed from s; FrameReader does not require it.)
+    fr = FrameReader(s)
+    s.sendall(frame(1, 4, 1, ext_connect_hdrs(WS_ROUTE)))  # END_HEADERS only
+
+    def ws_frames_for(sid):
+        return parse_ws_frames(bytes(fr.data.get(sid, b'')))
+
+    welcome_ok = fr.pump(4.0, extra_stop=lambda: any(
+        op == 1 and b'"type":"welcome"' in pl for op, pl, _ in ws_frames_for(1))) and \
+        any(op == 1 and b'"type":"welcome"' in pl for op, pl, _ in ws_frames_for(1))
+    s.sendall(frame(0, 0, 1, ws_client_frame(0x9, b'h2ping-123')))
+    fr.pump(4.0, extra_stop=lambda: any(
+        op == 0xa and pl == b'h2ping-123' for op, pl, _ in ws_frames_for(1)))
+    pong_ok = any(op == 0xa and pl == b'h2ping-123' for op, pl, _ in ws_frames_for(1))
+
+    # Concurrent ordinary HTTP GET on stream 3 while tunnel 1 stays open.
+    s.sendall(frame(1, 5, 3, req_block('/')))
+    http_ok = fr.pump(4.0, [3]) and bytes(fr.data.get(3, b'')) == INDEX_BODY
+    # Second ping on still-open tunnel.
+    s.sendall(frame(0, 0, 1, ws_client_frame(0x9, b'second-ping')))
+    fr.pump(4.0, extra_stop=lambda: any(
+        op == 0xa and pl == b'second-ping' for op, pl, _ in ws_frames_for(1)))
+    pong2_ok = any(op == 0xa and pl == b'second-ping' for op, pl, _ in ws_frames_for(1))
+
+    # Orderly tunnel close via DATA END_STREAM, then stream 5 on same socket.
+    s.sendall(frame(0, 1, 1, b''))
+    closed1 = fr.pump(4.0, [1])
+    s.sendall(frame(1, 5, 5, req_block('/')))
+    after_ok = fr.pump(4.0, [5]) and bytes(fr.data.get(5, b'')) == INDEX_BODY
+
+    check_results(results, 'rfc8441-ext-connect-welcome-pingpong',
+                  welcome_ok and pong_ok and 1 in fr.heads and 1 not in fr.rst)
+    check_results(results, 'rfc8441-ws-plus-http-multiplexed',
+                  http_ok and pong2_ok and 1 not in fr.rst and 3 not in fr.rst)
+    check_results(results, 'rfc8441-tunnel-close-and-conn-reuse',
+                  closed1 and after_ok)
+    s.close()
+
+    # 21. RST_STREAM(CANCEL) on tunnel + non-ws path returns HTTP error status.
+    s = connect_h2(HTTP_PORT)
+    s.sendall(frame(1, 4, 1, ext_connect_hdrs(WS_ROUTE)))
+    s.sendall(frame(1, 4, 3, ext_connect_hdrs('/')))
+    r = FrameReader(s)
+    r.pump(3.0, wanted_end=[3])
+    got_nonws_status = (3 in r.heads and 3 in r.end and 3 not in r.rst)
+    # Give tunnel 1 a moment to open, then cancel with RST_STREAM(CANCEL=8).
+    time.sleep(0.15)
+    s.sendall(frame(3, 0, 1, struct.pack('>I', 8)))
+    s.sendall(frame(1, 5, 5, req_block('/')))
+    r.pump(4.0, wanted_end=[5])
+    ok = (got_nonws_status and 5 in r.end and bytes(r.data[5]) == INDEX_BODY and
+          r.goaway is None)
+    check_results(results, 'rfc8441-cancel-and-nonws-path', ok)
     s.close()
 
     return all(results)
