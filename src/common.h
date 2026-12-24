@@ -125,4 +125,11 @@ int config_load(const char *path, Config *cfg, char *error, size_t error_len);
 Route *config_route(const Site *site, const char *path);
 int address_parse(const char *text, Address *address);
 int address_equal(const Address *a, const Address *b);
+
+/* Zero-downtime config reload (server.c). Re-parses the config file and
+ * swaps the global Config. Site count and the listener set must be
+ * unchanged; live connections are re-pointed at the new site table
+ * (same site index, so Site* identities are preserved). */
+int mf_cfg_reload(const char *path, char *err, size_t err_len);
+const char *mf_config_path(void);
 #endif
