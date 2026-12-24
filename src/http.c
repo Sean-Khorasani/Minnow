@@ -277,7 +277,7 @@ int http_parse(HttpRequest *r, const char *data, size_t len,
     ptrdiff_t end;
     const char *line_end, *p, *limit;
     size_t content_length = 0;
-    int have_host = 0, have_length = 0, have_te = 0, have_cc = 0, pragma_nc = 0, close = 0, keep_alive = 0;
+    int have_host = 0, have_length = 0, have_te = 0, have_cc = 0, pragma_nc = 0, close = 0, keep_alive = 0, have_ae = 0;
     memset(r, 0, sizeof(*r));
     if (len > max_header) {
         end = mf_header_end(data, max_header + 1);
@@ -373,6 +373,12 @@ int http_parse(HttpRequest *r, const char *data, size_t len,
             if (!r->if_range.p) r->if_range = value;
         } else if (slice_ieq(name, "range")) {
             if (!r->range.p) r->range = value;
+        } else if (slice_ieq(name, "accept-encoding")) {
+            if (!have_ae++) { r->accept_encoding = value; r->has_accept_encoding = 1; }
+        } else if (slice_ieq(name, "available-dictionary")) {
+            if (!r->available_dictionary.p) r->available_dictionary = value;
+        } else if (slice_ieq(name, "dictionary-id")) {
+            if (!r->dictionary_id.p) r->dictionary_id = value;
         } else if (slice_ieq(name, "content-type")) {
             r->content_type = value;
         } else if (slice_ieq(name, "referer")) {
@@ -488,6 +494,137 @@ int http_decode_path(Slice target, char *output, size_t cap, Slice *query) {
     }
     output[out] = 0;
     return 0;
+}
+
+static int ae_qvalue(const char *p, size_t n) {
+    size_t i = 0;
+    int whole, frac = 0, fdigits = 0;
+    if (!n) return -1;
+    if (p[0] == '"') {
+        if (n < 2 || p[n - 1] != '"') return -1;
+        p++; n -= 2;
+    }
+    while (i < n && (p[i] == ' ' || p[i] == '\t')) i++;
+    n -= i;
+    p += i; i = 0;
+    while (n > i && (p[n - 1] == ' ' || p[n - 1] == '\t')) n--;
+    if (n - i < 1 || n - i > 5) return -1;
+    if (p[i] != '0' && p[i] != '1') return -1;
+    whole = p[i] - '0';
+    i++;
+    if (i < n) {
+        if (p[i] != '.') return -1;
+        i++;
+        while (i < n) {
+            if (p[i] < '0' || p[i] > '9') return -1;
+            if (fdigits < 3) frac = frac * 10 + (p[i] - '0');
+            else if (p[i] != '0') return -1;
+            fdigits++;
+            i++;
+        }
+        if (fdigits > 3) return -1;
+        while (fdigits < 3) { frac *= 10; fdigits++; }
+    }
+    if (whole == 1) return frac == 0 ? 1000 : 0;
+    return frac;
+}
+
+static int ae_tok_eq(const char *p, size_t n, const char *tok) {
+    size_t tl = strlen(tok), i;
+    if (n != tl) return 0;
+    for (i = 0; i < n; i++) {
+        char c = p[i];
+        if (c >= 'A' && c <= 'Z') c = (char)(c + 32);
+        if (c != tok[i]) return 0;
+    }
+    return 1;
+}
+
+void http_accept_encoding_parse(Slice value, int present, AcceptEncoding *out) {
+    int identity = -1, gzip = -1, br = -1, zstd = -1, dcb = -1, dcz = -1, star = -1;
+    size_t pos = 0;
+    int any_token = 0;
+
+    memset(out, 0, sizeof(*out));
+    out->present = present;
+    if (!present) {
+        /* Header absent: identity is what non-negotiating clients expect. */
+        out->identity_q = 1000;
+        out->gzip_q = out->br_q = out->zstd_q = out->dcb_q = out->dcz_q = 0;
+        return;
+    }
+
+    while (pos < value.n) {
+        size_t end = pos, item_start, item_end, tstart, tend;
+        while (end < value.n && value.p[end] != ',') end++;
+        item_start = pos;
+        item_end = end;
+        pos = end + 1;
+        while (item_start < item_end && (value.p[item_start] == ' ' || value.p[item_start] == '\t')) item_start++;
+        while (item_end > item_start && (value.p[item_end - 1] == ' ' || value.p[item_end - 1] == '\t')) item_end--;
+        if (item_start == item_end) continue;
+
+        tstart = item_start;
+        tend = tstart;
+        while (tend < item_end && value.p[tend] != ';' &&
+               value.p[tend] != ' ' && value.p[tend] != '\t') tend++;
+        if (tend == tstart) continue;
+        any_token = 1;
+
+        /* Parse parameters after token for q=... */
+        {
+            int q = 0; /* default when explicit item present but q unparsed */
+            size_t p = tend;
+            int q_seen = 0;
+            while (p < item_end) {
+                size_t ps, pe;
+                while (p < item_end && (value.p[p] == ' ' || value.p[p] == '\t' || value.p[p] == ';')) p++;
+                ps = p;
+                while (p < item_end && value.p[p] != ';') p++;
+                pe = p;
+                while (pe > ps && (value.p[pe - 1] == ' ' || value.p[pe - 1] == '\t')) pe--;
+                /* look for q= (case-insensitive) */
+                {
+                    size_t k = ps;
+                    while (k < pe && (value.p[k] == ' ' || value.p[k] == '\t')) k++;
+                    if (k + 2 <= pe && (value.p[k] == 'q' || value.p[k] == 'Q') && value.p[k + 1] == '=') {
+                        int pq = ae_qvalue(value.p + k + 2, pe - (k + 2));
+                        q = pq < 0 ? 0 : pq;
+                        q_seen = 1;
+                    }
+                }
+            }
+            if (!q_seen) q = 1000;
+            if (ae_tok_eq(value.p + tstart, tend - tstart, "identity")) {
+                if (identity < 0) identity = q;
+            } else if (ae_tok_eq(value.p + tstart, tend - tstart, "gzip") ||
+                       ae_tok_eq(value.p + tstart, tend - tstart, "x-gzip")) {
+                if (gzip < 0) gzip = q;
+            } else if (ae_tok_eq(value.p + tstart, tend - tstart, "br")) {
+                if (br < 0) br = q;
+            } else if (ae_tok_eq(value.p + tstart, tend - tstart, "zstd")) {
+                if (zstd < 0) zstd = q;
+            } else if (ae_tok_eq(value.p + tstart, tend - tstart, "dcb")) {
+                if (dcb < 0) dcb = q;
+            } else if (ae_tok_eq(value.p + tstart, tend - tstart, "dcz")) {
+                if (dcz < 0) dcz = q;
+            } else if (ae_tok_eq(value.p + tstart, tend - tstart, "*")) {
+                if (star < 0) star = q;
+            }
+        }
+    }
+
+    out->identity_q = (identity >= 0) ? identity : ((star == 0) ? 0 : 1000);
+    out->gzip_q  = (gzip  >= 0) ? gzip  : (star >= 0 ? star : 0);
+    out->br_q    = (br    >= 0) ? br    : (star >= 0 ? star : 0);
+    out->zstd_q  = (zstd  >= 0) ? zstd  : (star >= 0 ? star : 0);
+    out->dcb_q   = (dcb   >= 0) ? dcb   : (star >= 0 ? star : 0);
+    out->dcz_q   = (dcz   >= 0) ? dcz   : (star >= 0 ? star : 0);
+    if (!any_token) {
+        /* Present but empty value: only identity is acceptable. */
+        out->identity_q = 1000;
+        out->gzip_q = out->br_q = out->zstd_q = out->dcb_q = out->dcz_q = 0;
+    }
 }
 
 const char *http_mime(const char *path) {
