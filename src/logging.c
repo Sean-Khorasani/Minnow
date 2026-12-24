@@ -8,7 +8,7 @@
  *     workers never contend.
  *   - Request IDs are 16-hex values from a 64-bit atomic counter mixed with
  *     PID + wall-clock time; unique across workers and restarts.
- *   - Common Log Format output by default; optional JSON for log shipping.
+ *   - `common` request lines output by default; optional JSON for log shipping.
  */
 #define _GNU_SOURCE
 #include "logging.h"
@@ -196,9 +196,9 @@ static void logb_clf_escape(LogBuf *b, const char *s, size_t n, size_t max) {
     }
 }
 
+/* Absent values emit nothing between the caller's quotes (""), never "-". */
 static void logb_clf_field(LogBuf *b, const char *s, size_t n, size_t max) {
-    if (!s || n == 0) logb_raw(b, "-", 1);
-    else logb_clf_escape(b, s, n, max);
+    if (s && n) logb_clf_escape(b, s, n, max);
 }
 
 /* JSON-escape s[0..n) into the bounded line buffer. */
@@ -238,9 +238,9 @@ static void logb_json_escape(LogBuf *b, const char *s, size_t n, size_t max) {
     }
 }
 
+/* Absent values emit nothing between the JSON quotes (""), never "-". */
 static void logb_json_field(LogBuf *b, const char *s, size_t n, size_t max) {
-    if (!s || n == 0) logb_raw(b, "-", 1);
-    else logb_json_escape(b, s, n, max);
+    if (s && n) logb_json_escape(b, s, n, max);
 }
 
 /* Write a single complete line to mf_log_fd. One write() call so lines
@@ -355,13 +355,12 @@ void mf_log_request(const char *req_id, const char *client,
         return;
     }
 
-    /* Combined Log Format with a trailing request-id extension:
-     *   client - - [timestamp] "METHOD /path HTTP/1.1" status bytes
+    /* Minnow `common` request format (no placeholder columns):
+     *   client [timestamp] "METHOD /path HTTP/1.1" status bytes
      *          "referer" "user-agent" req_id=<id>
-     * The two "-" fields are RFC 1413 ident and authenticated user; Minnow
-     * does not run an ident service or track HTTP auth users. */
+     * Absent Referer/User-Agent appear as "". */
     logb_clf_field(&b, client, client ? strlen(client) : 0, 64);
-    logb_str(&b, " - - ");
+    logb_raw(&b, " ", 1);
     logb_str(&b, ts);
     logb_str(&b, " \"");
     logb_clf_field(&b, method.p, method.n, 64);
