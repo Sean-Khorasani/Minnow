@@ -61,7 +61,8 @@ void mf_log(MfLogLevel level, const char *fmt, ...)
 void mf_log_request(const char *req_id, const char *client,
                     const char *method, const char *target, const char *proto,
                     int status, uint64_t bytes,
-                    const char *referer, const char *ua);
+                    const char *referer, const char *ua,
+                    unsigned site_level, unsigned site_format);
 
 /* Generate a unique request ID (16 hex chars + NUL) into out (>=17 bytes).
  * Combines a per-process atomic counter with the PID and a timestamp so
@@ -77,5 +78,19 @@ const char *mf_log_level_name(MfLogLevel level);
 
 /* Parse a log format name ("common"|"json"). */
 int mf_log_format_parse(const char *name, MfLogFormat *out);
+
+/* Return the string name of a log format. */
+const char *mf_log_format_name(MfLogFormat format);
+
+/* Current global runtime log level / format (shared by all workers when
+ * the runtime control block is available). */
+MfLogLevel mf_log_get_level(void);
+MfLogFormat mf_log_get_format(void);
+
+/* Change the runtime log level / format. When runtime control is enabled
+ * the new value is stored in shared memory so every worker sees it
+ * immediately; the value also overrides per-site config for request logs. */
+void mf_log_set_runtime_level(MfLogLevel level);
+void mf_log_set_runtime_format(MfLogFormat format);
 
 #endif /* MF_LOGGING_H */
