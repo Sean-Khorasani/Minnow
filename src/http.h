@@ -10,6 +10,7 @@ typedef struct { const char *p; size_t n; } Slice;
 
 typedef struct {
     Slice method, target, host, if_none_match, content_type;
+    Slice referer, user_agent;
     const char *body;
     size_t body_len;
     size_t header_len;
