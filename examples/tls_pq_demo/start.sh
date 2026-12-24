@@ -23,6 +23,34 @@ if [ ! -x "$ROOT/webserver" ]; then
     make -C "$ROOT" >/dev/null
 fi
 
+# When the linked OpenSSL supports RFC 8879 zlib certificate compression,
+# generate a runtime copy of the config under /tmp with tls_cert_compression 1
+# on every TLS server block (tracked configs stay portable to all builds).
+if "$ROOT/webserver" --tls-features 2>/dev/null | grep -q 'cert_compression_zlib=1'; then
+    RUN_CONF="/tmp/minnow/tls_pq_demo_$(basename "$CONF")"
+    mkdir -p /tmp/minnow
+    python3 - "$CONF" "$RUN_CONF" "$HERE" <<'PYEOF'
+import sys
+src, dst, here = sys.argv[1], sys.argv[2], sys.argv[3]
+out = []
+for line in open(src, encoding='utf-8'):
+    s = line.strip()
+    indent = line[:len(line) - len(line.lstrip())]
+    if s.startswith('root '):
+        parts = s.split()
+        if len(parts) >= 2 and not parts[1].startswith('/'):
+            line = '%sroot %s/%s\n' % (indent, here, parts[1])
+    if 'certs/' in line:
+        line = line.replace('certs/', here + '/certs/')
+    out.append(line if line.endswith('\n') else line + '\n')
+    if s.startswith('tls_listen '):
+        out.append('%stls_cert_compression 1\n' % indent)
+open(dst, 'w', encoding='utf-8').write(''.join(out))
+PYEOF
+    CONF="$RUN_CONF"
+    echo "tls_cert_compression 1 enabled on TLS vhosts (RFC 8879 zlib)"
+fi
+
 # Generated certs are reused if present; gen-certs.sh creates any missing pair.
 if [ "$MODE" = pq ]; then
     sh "$HERE/gen-certs.sh" pq >/dev/null
