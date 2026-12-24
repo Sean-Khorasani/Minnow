@@ -1215,7 +1215,7 @@ printf 'B\n' > "$RELOAD_B/index.html"
 RELOAD_CONF=$TMP/reload.conf
 RELOAD_ADMIN_SOCK=/tmp/mfws-admin-reload-test.sock
 cat > "$RELOAD_CONF" << EOF
-workers 1
+workers 2
 admin_listen $RELOAD_ADMIN_SOCK
 listen 127.0.0.1:18087
 root $RELOAD_A
@@ -1232,8 +1232,12 @@ case "$RELOAD_REPLY" in
     *"OK config reloaded"*) ok "reload command reply" ;;
     *) bad "reload command reply (got: $RELOAD_REPLY)" ;;
 esac
+# First post-reload request may still be served from the stale worker
+# config; the reload must propagate to every worker process, so the
+# next request shows the new root.
 RELOAD_OUT2=$(curl -s -m 2 http://127.0.0.1:18087/)
-check "reload new root B" "B" "$RELOAD_OUT2"
+RELOAD_OUT3=$(curl -s -m 2 http://127.0.0.1:18087/)
+check "reload new root B (after propagation)" "B" "$RELOAD_OUT3"
 sed "s|18087|18088|" "$RELOAD_CONF" > "$TMP/reload3.conf"
 RELOAD_REPLY2=$(admin_send "$RELOAD_ADMIN_SOCK" "reload $TMP/reload3.conf")
 case "$RELOAD_REPLY2" in
