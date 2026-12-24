@@ -12,6 +12,10 @@ typedef struct {
     Slice method, target, host, if_none_match, content_type;
     Slice if_match, if_modified_since, if_unmodified_since;
     Slice if_range, range;
+    Slice accept_encoding;          /* first Accept-Encoding field value */
+    int has_accept_encoding;        /* Accept-Encoding header present */
+    Slice available_dictionary;     /* RFC 9842 Available-Dictionary */
+    Slice dictionary_id;            /* RFC 9842 Dictionary-ID */
     Slice referer, user_agent;
     /* Raw HTTP/1 trailer field lines ("name: value\r\n...") forwarded by
      * proxy routes when non-empty (e.g. trailers received over HTTP/2). */
@@ -43,6 +47,18 @@ void http_header_iter_init(const HttpRequest *request, const char *data,
 int http_header_next(HttpHeaderIter *iter, Slice *name, Slice *value);
 int slice_ieq(Slice slice, const char *text);
 int http_header_hop(Slice name);
+
+/* RFC 9110 §12.5.3 Accept-Encoding weights (q * 1000, 0..1000; -1 = unset). */
+typedef struct {
+    int present;
+    int identity_q;
+    int gzip_q;
+    int br_q;
+    int zstd_q;
+    int dcb_q;
+    int dcz_q;
+} AcceptEncoding;
+void http_accept_encoding_parse(Slice value, int present, AcceptEncoding *out);
 int http_decode_path(Slice target, char *output, size_t cap, Slice *query);
 const char *http_mime(const char *path);
 void http_format_date(uint64_t epoch, char output[30]);
