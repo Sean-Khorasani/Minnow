@@ -294,6 +294,22 @@ static void send_early_hint(Conn *c, const char *link, const char *resource) {
     conn_update(c);
 }
 
+static void send_redirect(Conn *c, const char *url) {
+    Buffer *out = &c->out;
+    buffer_free(out);
+    buffer_printf(out, "HTTP/1.1 301 Moved Permanently\r\n"
+                       "Location: %s\r\n"
+                       "Content-Length: 0\r\n"
+                       "Connection: %s\r\n\r\n",
+                  url, c->req.keep_alive ? "keep-alive" : "close");
+    c->state = 2;
+    c->closing = 0; /* queued for write; closed once flushed */
+    c->ctl_status = 301;
+    c->ctl_bytes = 0;
+    dl_clear(c);
+    conn_update(c);
+}
+
 static void send_error(Conn *c, int status) {
     const char *text = status_text(status);
     Buffer *out = &c->out;
@@ -589,6 +605,12 @@ static void dispatch_request(Conn *c) {
             return;
         }
     }
+    /* HTTP to HTTPS redirect (config directive 'redirect'). Applied after
+     * the site block is resolved so per-server redirect URLs work. */
+    if (c->site->redirect_line > 0 && c->site->redirect_url[0]) {
+        send_redirect(c, c->site->redirect_url);
+        return;
+    }
     route = config_route(c->site, c->path);
     if (!route) {
         serve_static(c);
@@ -791,6 +813,11 @@ static int parse_and_dispatch(Conn *c) {
  * dispatch_request() path. Static/proxy/FastCGI/SSE/WS backends are unchanged.
  */
 int h2_process_input(Conn *c) {
+    /* Skip client connection preface (24 bytes) if present */
+    if (c->parsed == 0 && c->in.len >= H2_PREFACE_LEN &&
+        memcmp(c->in.data, H2_PREFACE, H2_PREFACE_LEN) == 0) {
+        c->parsed = H2_PREFACE_LEN;
+    }
     size_t consumed = 0;
     H2Frame frame;
 
@@ -929,6 +956,16 @@ static void handle_request_bytes(Conn *c) {
             conn_close(c);
             return;
         }
+    }
+    /* h2c prior-knowledge detection (RFC 9113 §3.2.1): if the client
+     * sent the 24-byte connection preface and the site enables prior-knowledge,
+     * switch to HTTP/2 and skip the HTTP/1.1 parser. */
+    if (!c->is_h2 && c->site->http2_prior_knowledge &&
+        c->in.len >= H2_PREFACE_LEN &&
+        memcmp(c->in.data, H2_PREFACE, H2_PREFACE_LEN) == 0) {
+        c->is_h2 = 1;
+        c->h2 = http2_conn_create(c->site->http2_max_streams,
+                                   c->site->http2_max_header_list);
     }
     (void)parse_and_dispatch(c);
 }
