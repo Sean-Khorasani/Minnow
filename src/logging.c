@@ -112,54 +112,135 @@ void mf_log_set_runtime_format(MfLogFormat format) {
     __atomic_store_n(&mf_log_format, format, __ATOMIC_RELEASE);
 }
 
-/* Current wall-clock time as [dd/Mon/yyyy:HH:mm:ss +/-ZZZZ]. */
+/* Current local wall-clock time as [dd/Mon/yyyy:HH:mm:ss +/-ZZZZ]. */
 static void log_timestamp(char *out, size_t cap) {
     time_t now = time(NULL);
     struct tm tm;
     static const char *months[] =
         {"Jan","Feb","Mar","Apr","May","Jun",
          "Jul","Aug","Sep","Oct","Nov","Dec"};
-    long tz;
-    int tz_sign, tz_h, tz_m;
-    gmtime_r(&now, &tm);
-    tz = (long)timezone;
-    if (tz < 0) { tz_sign = '+'; tz = -tz; } else { tz_sign = '-'; }
-    tz_h = (int)(tz / 3600);
-    tz_m = (int)((tz % 3600) / 60);
+    long off;
+    int off_h, off_m;
+    char sign;
+    localtime_r(&now, &tm);
+    off = tm.tm_gmtoff;
+    if (off < 0) { sign = '-'; off = -off; } else { sign = '+'; }
+    off_h = (int)(off / 3600);
+    off_m = (int)((off % 3600) / 60);
     snprintf(out, cap, "[%02d/%s/%04d:%02d:%02d:%02d %c%02d%02d]",
              tm.tm_mday, months[tm.tm_mon], tm.tm_year + 1900,
              tm.tm_hour, tm.tm_min, tm.tm_sec,
-             (char)tz_sign, tz_h, tz_m);
+             sign, off_h, off_m);
 }
 
-/* JSON-escape a string into out (cap bytes including NUL). Returns length
- * written (not counting NUL). Never overflows. */
-static size_t json_escape(char *out, size_t cap, const char *s) {
-    size_t o = 0;
-    if (!s) s = "-";
-    for (const char *p = s; *p && o + 1 < cap; p++) {
-        unsigned char c = (unsigned char)*p;
+/* Bounded one-line log builder. Fields are escaped into this buffer so the
+ * final write is still a single complete line (no stack-heavy formatting or
+ * unbounded snprintf truncation). */
+#define MF_LOG_LINE_BUF 4096
+typedef struct {
+    char data[MF_LOG_LINE_BUF];
+    size_t len;
+} LogBuf;
+
+static void logb_raw(LogBuf *b, const char *s, size_t n) {
+    size_t cap = sizeof(b->data) - 1; /* keep room for trailing newline */
+    if (!s || b->len >= cap) return;
+    if (n > cap - b->len) n = cap - b->len;
+    memcpy(b->data + b->len, s, n);
+    b->len += n;
+}
+
+static void logb_str(LogBuf *b, const char *s) {
+    if (s) logb_raw(b, s, strlen(s));
+}
+
+static void logb_num(LogBuf *b, unsigned long long v) {
+    char tmp[32];
+    int n = snprintf(tmp, sizeof(tmp), "%llu", v);
+    if (n > 0) logb_raw(b, tmp, (size_t)n);
+}
+
+static const char log_hex[] = "0123456789abcdef";
+
+/* Append s[0..n) escaped for a quoted Common Log Format field. Quotes and
+ * backslashes are backslash-escaped; control bytes become \n/\r/\t or \xNN
+ * so request headers cannot forge extra log fields/lines. Output is bounded
+ * to max bytes with an ellipsis marker. */
+static void logb_clf_escape(LogBuf *b, const char *s, size_t n, size_t max) {
+    size_t out = 0, i;
+    if (!s) n = 0;
+    for (i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)s[i];
+        char esc[4];
+        size_t elen;
+        if (c == '"') { esc[0] = '\\'; esc[1] = '"'; elen = 2; }
+        else if (c == '\\') { esc[0] = '\\'; esc[1] = '\\'; elen = 2; }
+        else if (c == '\n') { esc[0] = '\\'; esc[1] = 'n'; elen = 2; }
+        else if (c == '\r') { esc[0] = '\\'; esc[1] = 'r'; elen = 2; }
+        else if (c == '\t') { esc[0] = '\\'; esc[1] = 't'; elen = 2; }
+        else if (c < 0x20 || c == 0x7f) {
+            esc[0] = '\\'; esc[1] = 'x';
+            esc[2] = log_hex[c >> 4];
+            esc[3] = log_hex[c & 0x0f];
+            elen = 4;
+        } else {
+            esc[0] = (char)c;
+            elen = 1;
+        }
+        if (out + elen > max) {
+            if (out + 3 <= max) logb_raw(b, "...", 3);
+            return;
+        }
+        logb_raw(b, esc, elen);
+        out += elen;
+    }
+}
+
+static void logb_clf_field(LogBuf *b, const char *s, size_t n, size_t max) {
+    if (!s || n == 0) logb_raw(b, "-", 1);
+    else logb_clf_escape(b, s, n, max);
+}
+
+/* JSON-escape s[0..n) into the bounded line buffer. */
+static void logb_json_escape(LogBuf *b, const char *s, size_t n, size_t max) {
+    size_t out = 0, i;
+    if (!s) n = 0;
+    for (i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)s[i];
+        char esc[8];
+        size_t elen;
         switch (c) {
-        case '"':  if (o + 2 < cap) { out[o++] = '\\'; out[o++] = '"'; } break;
-        case '\\': if (o + 2 < cap) { out[o++] = '\\'; out[o++] = '\\'; } break;
-        case '\n': if (o + 2 < cap) { out[o++] = '\\'; out[o++] = 'n'; } break;
-        case '\r': if (o + 2 < cap) { out[o++] = '\\'; out[o++] = 'r'; } break;
-        case '\t': if (o + 2 < cap) { out[o++] = '\\'; out[o++] = 't'; } break;
-        case '\b': if (o + 2 < cap) { out[o++] = '\\'; out[o++] = 'b'; } break;
-        case '\f': if (o + 2 < cap) { out[o++] = '\\'; out[o++] = 'f'; } break;
+        case '"':  esc[0] = '\\'; esc[1] = '"';  elen = 2; break;
+        case '\\': esc[0] = '\\'; esc[1] = '\\'; elen = 2; break;
+        case '\n': esc[0] = '\\'; esc[1] = 'n';  elen = 2; break;
+        case '\r': esc[0] = '\\'; esc[1] = 'r';  elen = 2; break;
+        case '\t': esc[0] = '\\'; esc[1] = 't';  elen = 2; break;
+        case '\b': esc[0] = '\\'; esc[1] = 'b';  elen = 2; break;
+        case '\f': esc[0] = '\\'; esc[1] = 'f';  elen = 2; break;
         default:
             if (c < 0x20) {
-                if (o + 6 < cap) {
-                    o += (size_t)snprintf(out + o, cap - o, "\\u%04x", c);
-                }
+                esc[0] = '\\'; esc[1] = 'u'; esc[2] = '0'; esc[3] = '0';
+                esc[4] = log_hex[c >> 4];
+                esc[5] = log_hex[c & 0x0f];
+                elen = 6;
             } else {
-                out[o++] = (char)c;
+                esc[0] = (char)c;
+                elen = 1;
             }
             break;
         }
+        if (out + elen > max) {
+            if (out + 3 <= max) logb_raw(b, "...", 3);
+            return;
+        }
+        logb_raw(b, esc, elen);
+        out += elen;
     }
-    out[o] = 0;
-    return o;
+}
+
+static void logb_json_field(LogBuf *b, const char *s, size_t n, size_t max) {
+    if (!s || n == 0) logb_raw(b, "-", 1);
+    else logb_json_escape(b, s, n, max);
 }
 
 /* Write a single complete line to mf_log_fd. One write() call so lines
@@ -216,13 +297,15 @@ void mf_log(MfLogLevel level, const char *fmt, ...) {
 }
 
 void mf_log_request(const char *req_id, const char *client,
-                    const char *method, const char *target, const char *proto,
+                    Slice method, Slice target, const char *proto,
                     int status, uint64_t bytes,
-                    const char *referer, const char *ua,
+                    Slice referer, Slice user_agent,
                     unsigned site_level, unsigned site_format) {
     MfLogLevel cur;
     MfLogFormat fmt;
     uint32_t override;
+    char ts[64];
+    LogBuf b;
 
     if (mf_ctl) {
         override = __atomic_load_n(&mf_ctl->log_override, __ATOMIC_ACQUIRE);
@@ -242,49 +325,60 @@ void mf_log_request(const char *req_id, const char *client,
     }
     if (cur < MF_LOG_INFO) return;
 
+    log_timestamp(ts, sizeof(ts));
+    b.len = 0;
+
     if (fmt == MF_LOG_FORMAT_JSON) {
-        char buf[2048];
-        char ts[64];
-        log_timestamp(ts, sizeof(ts));
-        char e_ts[512], e_rid[512], e_cli[512], e_m[512];
-        char e_t[512], e_p[512], e_ref[512], e_ua[512];
-        json_escape(e_ts, sizeof(e_ts), ts);
-        json_escape(e_rid, sizeof(e_rid), req_id ? req_id : "-");
-        json_escape(e_cli, sizeof(e_cli), client ? client : "-");
-        json_escape(e_m, sizeof(e_m), method ? method : "-");
-        json_escape(e_t, sizeof(e_t), target ? target : "-");
-        json_escape(e_p, sizeof(e_p), proto ? proto : "-");
-        json_escape(e_ref, sizeof(e_ref), referer ? referer : "-");
-        json_escape(e_ua, sizeof(e_ua), ua ? ua : "-");
-        int n = snprintf(buf, sizeof(buf),
-            "{\"ts\":\"%s\",\"level\":\"info\",\"req_id\":\"%s\",\"client\":\"%s\","
-            "\"method\":\"%s\",\"target\":\"%s\",\"proto\":\"%s\","
-            "\"status\":%d,\"bytes\":%llu,\"referer\":\"%s\",\"ua\":\"%s\"}",
-            e_ts, e_rid, e_cli, e_m, e_t, e_p,
-            status, (unsigned long long)bytes, e_ref, e_ua);
-        if (n < 0) return;
-        if ((size_t)n >= sizeof(buf)) n = (int)sizeof(buf) - 1;
-        buf[n++] = '\n';
-        log_write(buf, (size_t)n);
+        logb_str(&b, "{\"ts\":\"");
+        logb_json_field(&b, ts, strlen(ts), 64);
+        logb_str(&b, "\",\"level\":\"info\",\"req_id\":\"");
+        logb_json_field(&b, req_id, req_id ? strlen(req_id) : 0, 64);
+        logb_str(&b, "\",\"client\":\"");
+        logb_json_field(&b, client, client ? strlen(client) : 0, 64);
+        logb_str(&b, "\",\"method\":\"");
+        logb_json_field(&b, method.p, method.n, 64);
+        logb_str(&b, "\",\"target\":\"");
+        logb_json_field(&b, target.p, target.n, 1024);
+        logb_str(&b, "\",\"proto\":\"");
+        logb_json_field(&b, proto, proto ? strlen(proto) : 0, 64);
+        logb_str(&b, "\",\"status\":");
+        logb_num(&b, (unsigned long long)(status < 0 ? 0 : status));
+        logb_str(&b, ",\"bytes\":");
+        logb_num(&b, (unsigned long long)bytes);
+        logb_str(&b, ",\"referer\":\"");
+        logb_json_field(&b, referer.p, referer.n, 512);
+        logb_str(&b, "\",\"ua\":\"");
+        logb_json_field(&b, user_agent.p, user_agent.n, 512);
+        logb_str(&b, "\"}");
+        b.data[b.len++] = '\n';
+        log_write(b.data, b.len);
         return;
     }
 
-    /* Common Log Format:
-     *   req_id - - [timestamp] "METHOD /path HTTP/1.1" status bytes "referer" "ua"
-     */
-    char buf[1024];
-    char ts[64];
-    log_timestamp(ts, sizeof(ts));
-    int n = snprintf(buf, sizeof(buf),
-        "%s - - %s \"%s %s %s\" %d %llu \"%s\" \"%s\"",
-        req_id ? req_id : "-",
-        ts,
-        method ? method : "-", target ? target : "-", proto ? proto : "-",
-        status, (unsigned long long)bytes,
-        referer && referer[0] ? referer : "-",
-        ua && ua[0] ? ua : "-");
-    if (n < 0) return;
-    if ((size_t)n >= sizeof(buf)) n = (int)sizeof(buf) - 1;
-    buf[n++] = '\n';
-    log_write(buf, (size_t)n);
+    /* Combined Log Format with a trailing request-id extension:
+     *   client - - [timestamp] "METHOD /path HTTP/1.1" status bytes
+     *          "referer" "user-agent" req_id=<id>
+     * The two "-" fields are RFC 1413 ident and authenticated user; Minnow
+     * does not run an ident service or track HTTP auth users. */
+    logb_clf_field(&b, client, client ? strlen(client) : 0, 64);
+    logb_str(&b, " - - ");
+    logb_str(&b, ts);
+    logb_str(&b, " \"");
+    logb_clf_field(&b, method.p, method.n, 64);
+    logb_raw(&b, " ", 1);
+    logb_clf_field(&b, target.p, target.n, 2048);
+    logb_raw(&b, " ", 1);
+    logb_clf_field(&b, proto, proto ? strlen(proto) : 0, 32);
+    logb_str(&b, "\" ");
+    logb_num(&b, (unsigned long long)(status < 0 ? 0 : status));
+    logb_raw(&b, " ", 1);
+    logb_num(&b, (unsigned long long)bytes);
+    logb_str(&b, " \"");
+    logb_clf_field(&b, referer.p, referer.n, 512);
+    logb_str(&b, "\" \"");
+    logb_clf_field(&b, user_agent.p, user_agent.n, 512);
+    logb_str(&b, "\" req_id=");
+    logb_clf_field(&b, req_id, req_id ? strlen(req_id) : 0, 64);
+    b.data[b.len++] = '\n';
+    log_write(b.data, b.len);
 }
