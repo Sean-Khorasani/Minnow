@@ -46,14 +46,16 @@ safe to re-run. Runtime logs go to `/tmp/minnow/`.
 Logging is inspectable in every example, both from config and at runtime:
 
 - `tls_pq_demo` and `microservices_gateway` configure per-site logging
-  (`log_format json` on one vhost, Combined Log Format on the rest); edit
-  `log_level` / `log_format` globally or inside a `server { }` block and
-  restart or `reload`.
+  (`log_format json` on one vhost, `common` on the rest); edit `log_level` /
+  `log_format` globally or inside a `server { }` block and restart or `reload`.
+  `common` lines have no `-` placeholder columns; absent headers log as `""`.
 - `microservices_gateway`, `tls_pq_demo` and `zero_downtime_reload` expose an
-  admin socket; use `MFWS_ADMIN=<socket> ./webserver log_level ...` and
-  `./webserver log_format ...` to change request logging across all workers
-  at runtime (overrides per-site config until restart). `./webserver status
-  <site>` prints the resolved per-site config.
+  admin socket; target it explicitly with
+  `./webserver --admin <socket> log_level ...` / `log_format ...` (or set
+  `MFWS_ADMIN=<socket>` first — without either, CLI verbs try the default
+  `/tmp/mfws-admin-<uid>.sock`, which can be stale or another server's socket).
+  Commands override per-site config across all workers until restart.
+  `./webserver --admin <socket> status <site>` prints resolved per-site config.
 - `zero_downtime_reload` switches `log_format common` → `json` via config
   reload (`webserver-reloaded.conf`).
 
