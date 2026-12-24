@@ -27,6 +27,7 @@
  *     worker-side reseed hook calls RAND_poll() as belt-and-suspenders.
  */
 #include "tls_api.h"
+#include "deflate.h"
 #include "common.h"
 #include "util.h"
 
@@ -90,6 +91,8 @@ typedef struct {
     unsigned min_minor;
     int is_default;
     int loaded;
+    int cert_compression;
+    unsigned cert_comp_line;
 } SiteTlsMaterial;
 
 struct MfTlsContext {
@@ -99,6 +102,7 @@ struct MfTlsContext {
     int crl_loaded;
     SiteTlsMaterial *site_mat; /* MF_MAX_SITES entries */
     int default_site;           /* -1 until finalize picks one */
+    SSL_CTX *site_comp_ctx[MF_MAX_SITES]; /* precompressed carrier CTX per site */
     int any_cert;
     unsigned char ticket_keys[80]; /* 16 name + 32 hmac + 32 aes */
     int ticket_ready;
@@ -242,6 +246,19 @@ static int sni_callback(SSL *s, int *al, void *arg) {
         *al = SSL_AD_HANDSHAKE_FAILURE;
         return SSL_TLSEXT_ERR_ALERT_FATAL;
     }
+#if OPENSSL_VERSION_MAJOR >= 4
+    if (ctx->site_comp_ctx[idx]) {
+        /* Carrier SSL_CTX holds only this site's cert/key slots with
+         * precompressed RFC 8879 zlib certs attached on each CERT_PKEY. */
+        SSL_CTX *target = ctx->site_comp_ctx[idx];
+        if (SSL_set_SSL_CTX(s, target) != target) {
+            *al = SSL_AD_INTERNAL_ERROR;
+            return SSL_TLSEXT_ERR_ALERT_FATAL;
+        }
+        conn->site = idx;
+        return SSL_TLSEXT_ERR_OK;
+    }
+#endif
     /* Replace any pre-installed default material: key-type slots left over
      * from the default site would otherwise remain selectable (e.g. the
      * default ECDSA cert could still be chosen for an RSA SNI site). */
@@ -437,6 +454,20 @@ const MfTlsCapability *mf_tls_context_create(MfTlsContext **ctx_out,
 #endif
     cap.alpn = 1;
     cap.resumption = 1;     /* session-ID cache + tickets */
+#if OPENSSL_VERSION_MAJOR >= 4
+    {
+        /* Probe that OpenSSL's certificate-compression support (zlib BIO
+         * filter) is actually compiled in and usable, not just headers. */
+        SSL_CTX *pctx = SSL_CTX_new(TLS_server_method());
+        int algs[2] = {TLSEXT_comp_cert_zlib, 0};
+        if (pctx) {
+            if (SSL_CTX_set1_cert_comp_preference(pctx, algs, 1) == 1)
+                cap.cert_compression = 1;
+            SSL_CTX_free(pctx);
+        }
+        ERR_clear_error();
+    }
+#endif
     *ctx_out = ctx;
     if (capability_out) *capability_out = &cap;
     return &cap;
@@ -464,6 +495,14 @@ int mf_tls_context_add_cert(MfTlsContext *ctx, const MfTlsCertSource *source,
         if (error && error_len) snprintf(error, error_len, "site index out of range");
         return -1;
     }
+#if OPENSSL_VERSION_MAJOR < 4
+    if (source->cert_compression) {
+        if (error && error_len)
+            snprintf(error, error_len,
+                     "tls_cert_compression requires OpenSSL 4.0+ with zlib support");
+        return -1;
+    }
+#endif
     if (!source->cert_path[0] || !source->key_path[0]) {
         if (error && error_len) snprintf(error, error_len, "missing cert or key path");
         return -1;
@@ -587,6 +626,8 @@ int mf_tls_context_add_cert(MfTlsContext *ctx, const MfTlsCertSource *source,
     for (k = 0; k < mat->name_count; k++)
         if (mat->names[k].is_default) mat->is_default = 1;
     mat->min_minor = (source->min_minor == 3) ? 3 : 2;
+    mat->cert_compression = source->cert_compression ? 1 : 0;
+    mat->cert_comp_line = source->cert_comp_line;
     mat->loaded = 1;
     ctx->any_cert = 1;
     return 0;
@@ -831,6 +872,86 @@ int mf_tls_context_set_tickets(MfTlsContext *ctx, int enabled) {
     return 0;
 }
 
+#if OPENSSL_VERSION_MAJOR >= 4
+/* Compress one CERT_PKEY slot with our own zlib compressor (src/deflate.c) and
+ * attach via SSL_CTX_set1_compressed_cert. Uncompressed plaintext for RFC 8879
+ * zlib is the TLS 1.3 Certificate message body (0x00 context length +
+ * u24 certificate_list length + [u24 der_len + DER + u16 ext_len(0)] entries),
+ * matching OpenSSL's ssl_get_cert_to_compress() byte-for-byte. Also handles
+ * provider slots (ML-DSA at index >= SSL_PKEY_NUM) that OpenSSL's built-in
+ * SSL_CTX_compress_certs() loop skips. */
+static int tls_comp_build_slot(SSL_CTX *sc, X509 *x509, EVP_PKEY *pkey, char *why, size_t why_len) {
+    unsigned char *der = NULL, *q;
+    Buffer raw = {0}, gz = {0};
+    uint8_t hdr[7];
+    static const uint8_t ext0[2] = {0x00, 0x00};
+    int dlen, d2, ok = -1;
+
+    if (SSL_CTX_use_PrivateKey(sc, pkey) != 1 ||
+        SSL_CTX_use_certificate(sc, x509) != 1) {
+        snprintf(why, why_len, "failed to install cert/key on compression context");
+        return -1;
+    }
+    dlen = i2d_X509(x509, NULL);
+    if (dlen <= 0 || (uint32_t)dlen > 0xFFFFFCu - 8u) {
+        snprintf(why, why_len, "i2d_X509 length error");
+        return -1;
+    }
+    der = (unsigned char *)OPENSSL_malloc((size_t)dlen);
+    if (!der) {
+        snprintf(why, why_len, "out of memory serializing certificate");
+        return -1;
+    }
+    q = der;
+    d2 = i2d_X509(x509, &q);
+    if (d2 != dlen) {
+        OPENSSL_free(der);
+        snprintf(why, why_len, "i2d_X509 encode mismatch");
+        return -1;
+    }
+    {
+        uint32_t list_len = (uint32_t)dlen + 5u;
+        hdr[0] = 0x00;
+        hdr[1] = (uint8_t)(list_len >> 16);
+        hdr[2] = (uint8_t)(list_len >> 8);
+        hdr[3] = (uint8_t)list_len;
+        hdr[4] = (uint8_t)((uint32_t)dlen >> 16);
+        hdr[5] = (uint8_t)((uint32_t)dlen >> 8);
+        hdr[6] = (uint8_t)(uint32_t)dlen;
+    }
+    if (buffer_append(&raw, hdr, sizeof(hdr)) != 0 ||
+        buffer_append(&raw, der, (size_t)dlen) != 0 ||
+        buffer_append(&raw, ext0, sizeof(ext0)) != 0) {
+        OPENSSL_free(der);
+        buffer_free(&raw);
+        snprintf(why, why_len, "out of memory building certificate_list");
+        return -1;
+    }
+    OPENSSL_free(der);
+    ERR_clear_error();
+
+    if (mf_zlib_compress(raw.data, raw.len, &gz, 9) == 0 && gz.len > 0 &&
+        gz.len < raw.len) {
+        if (SSL_CTX_set1_compressed_cert(sc, TLSEXT_comp_cert_zlib,
+                                         (unsigned char *)gz.data, gz.len,
+                                         raw.len) == 1)
+            ok = 0;
+        else {
+            snprintf(why, why_len, "SSL_CTX_set1_compressed_cert rejected compressed cert");
+            ok = -1;
+        }
+    } else {
+        /* Not smaller than uncompressed: leave comp_cert unset for this slot
+         * so clients receive normal uncompressed Certificate. */
+        ok = 0;
+    }
+    free(gz.data);
+    buffer_free(&raw);
+    ERR_clear_error();
+    return ok;
+}
+#endif
+
 int mf_tls_context_finalize(MfTlsContext *ctx, char *error, size_t error_len) {
     int def = -1, first = -1;
     unsigned i;
@@ -869,6 +990,61 @@ int mf_tls_context_finalize(MfTlsContext *ctx, char *error, size_t error_len) {
             return -1;
         }
     }
+#if OPENSSL_VERSION_MAJOR >= 4
+    for (i = 0; i < MF_MAX_SITES; i++) {
+        SiteTlsMaterial *m = &ctx->site_mat[i];
+        SSL_CTX *sc;
+        int algs[2] = {TLSEXT_comp_cert_zlib, 0};
+        unsigned long orig_opts;
+        char why[200];
+        if (!m->loaded || !m->cert_compression) continue;
+        sc = SSL_CTX_new(TLS_server_method());
+        if (!sc) {
+            if (error && error_len)
+                snprintf(error, error_len, "out of memory creating tls_cert_compression context");
+            return -1;
+        }
+        orig_opts = SSL_CTX_get_options(ctx->ssl_ctx);
+        SSL_CTX_clear_options(sc, 0xffffffffUL);
+        SSL_CTX_set_options(sc, orig_opts);
+        SSL_CTX_set_min_proto_version(sc, SSL_CTX_get_min_proto_version(ctx->ssl_ctx));
+        SSL_CTX_set_max_proto_version(sc, SSL_CTX_get_max_proto_version(ctx->ssl_ctx));
+        SSL_CTX_set_cipher_list(sc, TLS12_CIPHER_LIST);
+        SSL_CTX_set_ciphersuites(sc, TLS13_CIPHER_LIST);
+        SSL_CTX_set1_groups_list(sc, TLS_GROUP_LIST);
+        SSL_CTX_set_alpn_select_cb(sc, alpn_select_cb, ctx);
+        SSL_CTX_set_tlsext_status_cb(sc, ocsp_status_callback);
+        SSL_CTX_set_tlsext_status_arg(sc, ctx);
+        SSL_CTX_set_tlsext_servername_callback(sc, sni_callback);
+        if (SSL_CTX_set1_cert_comp_preference(sc, algs, 1) != 1) {
+            SSL_CTX_free(sc);
+            if (error && error_len)
+                snprintf(error, error_len,
+                         "site %u (config line %u): tls_cert_compression requires OpenSSL built with zlib support (BIO_f_zlib unavailable)",
+                         i, m->cert_comp_line);
+            return -1;
+        }
+        if (tls_comp_build_slot(sc, m->x509, m->pkey, why, sizeof(why)) != 0 ||
+            (m->has_pq && tls_comp_build_slot(sc, m->pq_x509, m->pq_pkey,
+                                              why, sizeof(why)) != 0)) {
+            SSL_CTX_free(sc);
+            if (error && error_len)
+                snprintf(error, error_len,
+                         "site %u (config line %u): tls_cert_compression: %s",
+                         i, m->cert_comp_line, why);
+            return -1;
+        }
+        /* Restore deterministic default key pointer to the classical slot. */
+        if (SSL_CTX_use_PrivateKey(sc, m->pkey) != 1 ||
+            SSL_CTX_use_certificate(sc, m->x509) != 1) {
+            SSL_CTX_free(sc);
+            if (error && error_len)
+                snprintf(error, error_len, "tls_cert_compression default slot restore failed");
+            return -1;
+        }
+        ctx->site_comp_ctx[i] = sc;
+    }
+#endif
     ctx->default_site = def;
     return 0;
 }
@@ -894,6 +1070,12 @@ void mf_tls_context_destroy(MfTlsContext *ctx) {
         }
     }
     free(ctx->site_mat);
+    for (i = 0; i < MF_MAX_SITES; i++) {
+        if (ctx->site_comp_ctx[i]) {
+            SSL_CTX_free(ctx->site_comp_ctx[i]);
+            ctx->site_comp_ctx[i] = NULL;
+        }
+    }
     free(ctx->alpn_wire);
     free(ctx->ocsp_der);
     if (ctx->crl) X509_CRL_free(ctx->crl);
