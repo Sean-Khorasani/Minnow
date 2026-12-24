@@ -1196,23 +1196,33 @@ check "X-Request-Id request header echoed in response" "X-Request-Id: log-test-4
 sleep 0.5
 if grep -q 'req_id=log-test-42$' "$TMP/ws.log"; then ok "request log uses client-supplied request ID"; else bad "request log uses client-supplied request ID"; fi
 
-# Request/response log lines (Combined Log Format with client/referer/ua).
-if grep -qE '^127\.0\.0\.1 - - \[[0-9]{2}/[A-Z][a-z]{2}/[0-9]{4}:[0-9]{2}:[0-9]{2}:[0-9]{2} [+-][0-9]{4}\] "GET / HTTP/1\.1" 200 [0-9]+ "http://example\.test/from\?x=1" "MinnowTestAgent/2\.0" req_id=log-test-42$' "$TMP/ws.log"; then
-    ok "request log line (Combined Log Format with referer/ua)"
+# Request/response log lines (common request format with client/referer/ua).
+if grep -qE '^127\.0\.0\.1 \[[0-9]{2}/[A-Z][a-z]{2}/[0-9]{4}:[0-9]{2}:[0-9]{2}:[0-9]{2} [+-][0-9]{4}\] "GET / HTTP/1\.1" 200 [0-9]+ "http://example\.test/from\?x=1" "MinnowTestAgent/2\.0" req_id=log-test-42$' "$TMP/ws.log"; then
+    ok "request log line (common format with referer/ua)"
 else
-    bad "request log line (Combined Log Format with referer/ua)"
+    bad "request log line (common format with referer/ua)"
 fi
 
 # Quotes/backslashes in header values are escaped so they cannot break or
-# forge Combined Log Format fields.
+# forge common-format fields.
 curl -s -o /dev/null -H "X-Request-Id: log-escape-0001" \
     -H 'Referer: http://example.test/a"b\c' \
     -H 'User-Agent: Quote"Agent\1' "$BASE/"
 sleep 0.2
 if grep -qF '"http://example.test/a\"b\\c" "Quote\"Agent\\1" req_id=log-escape-0001' "$TMP/ws.log"; then
-    ok "CLF escapes quotes/backslashes in referer/user-agent"
+    ok "common log escapes quotes/backslashes in referer/user-agent"
 else
-    bad "CLF escapes quotes/backslashes in referer/user-agent"
+    bad "common log escapes quotes/backslashes in referer/user-agent"
+fi
+
+# No placeholder dashes: no ident/auth columns; absent Referer logs as "".
+curl -s -o /dev/null -H "X-Request-Id: noreferer-00001" \
+    -H "Referer:" -H "User-Agent: PlainClient/1.0" "$BASE/about.html"
+sleep 0.2
+if grep -qE '^127\.0\.0\.1 \[[^]]+\] "GET /about\.html HTTP/1\.1" 200 [0-9]+ "" "PlainClient/1\.0" req_id=noreferer-00001$' "$TMP/ws.log"; then
+    ok "common log has no placeholder dashes (absent referer is \"\")"
+else
+    bad "common log has no placeholder dashes (absent referer is \"\")"
 fi
 
 # Proxied backend responses log the backend's real HTTP status and body bytes.
@@ -1267,6 +1277,14 @@ if grep -q '"referer":"https://ref.example/x","ua":"JsonAgent/1.0"' "$TMP/log_ws
 else
     bad "JSON request log includes referer and user-agent"
 fi
+curl -s -o /dev/null -H "X-Request-Id: cfgjson-00000002" \
+    -H "Referer:" -H "User-Agent: JsonAgent/1.0" http://127.0.0.1:18089/
+sleep 0.2
+if grep '"req_id":"cfgjson-00000002"' "$TMP/log_ws.log" | grep -q '"referer":"","ua":"JsonAgent/1.0"'; then
+    ok "JSON log uses empty string for absent referer (no dash placeholder)"
+else
+    bad "JSON log uses empty string for absent referer (no dash placeholder)"
+fi
 LOG_REPLY=$(admin_send "$LOG_SOCK" "log_format common")
 case "$LOG_REPLY" in
     *"OK log_format=common"*) ok "runtime log_format command reply" ;;
@@ -1277,7 +1295,7 @@ for i in 1 2 3 4; do
 done
 sleep 0.2
 check "runtime log_format common applies to all workers" 4 \
-    "$(grep -cE '^127\.0\.0\.1 - - .*req_id=rtcomm-0000000[1-4]$' "$TMP/log_ws.log" || true)"
+    "$(grep -cE '^127\.0\.0\.1 .*req_id=rtcomm-0000000[1-4]$' "$TMP/log_ws.log" || true)"
 LOG_CLI=$(MFWS_ADMIN="$LOG_SOCK" "$WS" log_level silent || true)
 case "$LOG_CLI" in
     *"OK log_level=silent"*) ok "CLI log_level silent command reply" ;;
@@ -1299,7 +1317,7 @@ for i in 1 2 3 4; do
 done
 sleep 0.2
 check "runtime log_level debug restores logs on all workers" 4 \
-    "$(grep -cE '^127\.0\.0\.1 - - .*req_id=backdbg-0000000[1-4]$' "$TMP/log_ws.log" || true)"
+    "$(grep -cE '^127\.0\.0\.1 .*req_id=backdbg-0000000[1-4]$' "$TMP/log_ws.log" || true)"
 LOG_CLI3=$(MFWS_ADMIN="$LOG_SOCK" "$WS" log_format json || true)
 case "$LOG_CLI3" in
     *"OK log_format=json"*) ok "CLI log_format json command reply" ;;
@@ -1312,6 +1330,20 @@ if grep -q '"req_id":"rtjson-00000001"' "$TMP/log_ws.log"; then
 else
     bad "runtime log_format json switches request log format"
 fi
+ADMIN_FLAG_REPLY=$("$WS" --admin "$LOG_SOCK" log_format common || true)
+case "$ADMIN_FLAG_REPLY" in
+    *"OK log_format=common"*) ok "CLI --admin <socket> option works without MFWS_ADMIN" ;;
+    *) bad "CLI --admin <socket> option works without MFWS_ADMIN (got: $ADMIN_FLAG_REPLY)" ;;
+esac
+curl -s -o /dev/null -H "X-Request-Id: admflag-0000001" http://127.0.0.1:18089/
+sleep 0.2
+check "CLI --admin targets the selected socket" 1 \
+    "$(grep -cE '^127\.0\.0\.1 .*req_id=admflag-0000001$' "$TMP/log_ws.log" || true)"
+BAD_ADMIN_OUT=$(MFWS_ADMIN=/tmp/mfws-no-such-$$.sock "$WS" log_level debug 2>&1 || true)
+case "$BAD_ADMIN_OUT" in
+    *"/tmp/mfws-no-such-$$.sock"*"--admin"*) ok "admin CLI connect failure names socket and --admin hint" ;;
+    *) bad "admin CLI connect failure names socket and --admin hint (got: $BAD_ADMIN_OUT)" ;;
+esac
 fuser -k 18089/tcp >/dev/null 2>&1 || true
 rm -f "$LOG_SOCK"
 
@@ -1358,10 +1390,10 @@ curl -s -m 2 -o /dev/null -H "Host: a.local" -H "X-Request-Id: percommon-00001" 
 curl -s -m 2 -o /dev/null -H "Host: b.local" -H "X-Request-Id: persilent-00001" http://127.0.0.1:18093/
 curl -s -m 2 -o /dev/null -H "Host: c.local" -H "X-Request-Id: perjson-0000001" http://127.0.0.1:18093/
 sleep 0.2
-if grep -qE '^127\.0\.0\.1 - - .*req_id=percommon-00001$' "$TMP/logsite_ws.log"; then
-    ok "per-site log_format common emits CLF request log"
+if grep -qE '^127\.0\.0\.1 .*req_id=percommon-00001$' "$TMP/logsite_ws.log"; then
+    ok "per-site log_format common emits common request log"
 else
-    bad "per-site log_format common emits CLF request log"
+    bad "per-site log_format common emits common request log"
 fi
 check "per-site log_level silent suppresses that site's request log" 0 \
     "$(grep -c 'persilent-00001' "$TMP/logsite_ws.log" || true)"
@@ -1389,7 +1421,7 @@ case "$LOGSITE_REPLY2" in
 esac
 curl -s -m 2 -o /dev/null -H "Host: c.local" -H "X-Request-Id: perovrd-0000001" http://127.0.0.1:18093/
 sleep 0.2
-if grep -qE '^127\.0\.0\.1 - - .*req_id=perovrd-0000001$' "$TMP/logsite_ws.log"; then
+if grep -qE '^127\.0\.0\.1 .*req_id=perovrd-0000001$' "$TMP/logsite_ws.log"; then
     ok "runtime log_format override takes precedence over per-site JSON"
 else
     bad "runtime log_format override takes precedence over per-site JSON"
