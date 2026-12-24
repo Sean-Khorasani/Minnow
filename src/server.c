@@ -4921,6 +4921,7 @@ static int site_reload_safe(const Site *a, const Site *b) {
     /* TLS policy (contexts are built at startup). */
     if (a->tls_min_minor != b->tls_min_minor ||
         a->tls_tickets != b->tls_tickets ||
+        a->tls_cert_compression != b->tls_cert_compression ||
         strcmp(a->tls_alpn, b->tls_alpn) ||
         strcmp(a->tls_crl, b->tls_crl) ||
         strcmp(a->tls_ocsp_staple, b->tls_ocsp_staple) ||
@@ -5123,6 +5124,18 @@ static int setup_tls(void) {
                     (tls_cap && tls_cap->version) ? tls_cap->version : "?");
             goto fail;
         }
+        if (s->tls_cert_compression && (!tls_cap || !tls_cap->cert_compression)) {
+            int line = s->tls_cert_compression_line
+                           ? s->tls_cert_compression_line
+                           : s->tls_listen_line[0];
+            fprintf(stderr,
+                    "tls: site %u (config line %d): tls_cert_compression (RFC 8879 zlib) "
+                    "is not supported by %s %s (requires OpenSSL >= 4.0 built with zlib)\n",
+                    i, line,
+                    (tls_cap && tls_cap->name) ? tls_cap->name : "backend",
+                    (tls_cap && tls_cap->version) ? tls_cap->version : "?");
+            goto fail;
+        }
         {
             MfTlsCertSource src;
             memset(&src, 0, sizeof(src));
@@ -5141,6 +5154,10 @@ static int setup_tls(void) {
                                  ? s->name_count : MF_MAX_NAMES;
             src.min_major = 1;
             src.min_minor = s->tls_min_minor;
+            src.cert_compression = s->tls_cert_compression ? 1 : 0;
+            src.cert_comp_line = (unsigned)(s->tls_cert_compression_line
+                                                ? s->tls_cert_compression_line
+                                                : s->tls_listen_line[0]);
             err[0] = 0;
             if (mf_tls_context_add_cert(tls_ctx, &src, err, sizeof(err))) {
                 fprintf(stderr, "tls: site %u: %s\n", i, err);
@@ -5211,6 +5228,17 @@ int main(int argc, char **argv) {
     unsigned i;
 
     config_defaults(&cfg);
+    if (argc > 1 && !strcmp(argv[1], "--tls-features")) {
+        MfTlsContext *tctx = NULL;
+        const MfTlsCapability *tcap = NULL;
+        mf_tls_context_create(&tctx, &tcap);
+        printf("backend=%s cert_compression_zlib=%d mldsa=%d\n",
+               (tcap && tcap->name) ? tcap->name : "none",
+               (tcap && tcap->cert_compression) ? 1 : 0,
+               (tcap && tcap->mldsa) ? 1 : 0);
+        if (tctx) mf_tls_context_destroy(tctx);
+        return 0;
+    }
     /* Explicit target socket option: webserver --admin <socket> <verb> [arg]
      * (or -a). Overrides MFWS_ADMIN and avoids needing an env var or guessing
      * among multiple running instances. */
