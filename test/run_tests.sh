@@ -1179,20 +1179,39 @@ if grep -q "^minnow/" "$TMP/ws.log"; then ok "startup log: minnow starting"; els
 if grep -q "listening on" "$TMP/ws.log"; then ok "startup log: listening on"; else bad "startup log: listening on"; fi
 
 # X-Request-Id request header is echoed in the response, and the value is
-# used as the request ID in the request log.
-XID_OUT=$(curl -s -D - -o /dev/null -H "X-Request-Id: log-test-42" "$BASE/" | tr -d '\r' | grep -i "^X-Request-Id: log-test-42" || true)
+# logged with the request.
+XID_OUT=$(curl -s -D - -o /dev/null \
+    -H "X-Request-Id: log-test-42" \
+    -H "Referer: http://example.test/from?x=1" \
+    -H "User-Agent: MinnowTestAgent/2.0" "$BASE/" | tr -d '\r' | grep -i "^X-Request-Id: log-test-42" || true)
 check "X-Request-Id request header echoed in response" "X-Request-Id: log-test-42" "$XID_OUT"
 sleep 0.5
-if grep -q "^log-test-42 - - \[" "$TMP/ws.log"; then ok "request log uses client-supplied request ID"; else bad "request log uses client-supplied request ID"; fi
+if grep -q 'req_id=log-test-42$' "$TMP/ws.log"; then ok "request log uses client-supplied request ID"; else bad "request log uses client-supplied request ID"; fi
 
-# Request/response log lines (Common Log Format) exist.
-if grep -qE '^[0-9a-f-]+ - - \[[^]]+\] "[A-Z]+ [^ "]+ HTTP/[0-9.]+" [0-9]+ [0-9]+' "$TMP/ws.log"; then ok "request log line (Common Log Format)"; else bad "request log line (Common Log Format)"; fi
+# Request/response log lines (Combined Log Format with client/referer/ua).
+if grep -qE '^127\.0\.0\.1 - - \[[0-9]{2}/[A-Z][a-z]{2}/[0-9]{4}:[0-9]{2}:[0-9]{2}:[0-9]{2} [+-][0-9]{4}\] "GET / HTTP/1\.1" 200 [0-9]+ "http://example\.test/from\?x=1" "MinnowTestAgent/2\.0" req_id=log-test-42$' "$TMP/ws.log"; then
+    ok "request log line (Combined Log Format with referer/ua)"
+else
+    bad "request log line (Combined Log Format with referer/ua)"
+fi
+
+# Quotes/backslashes in header values are escaped so they cannot break or
+# forge Combined Log Format fields.
+curl -s -o /dev/null -H "X-Request-Id: log-escape-0001" \
+    -H 'Referer: http://example.test/a"b\c' \
+    -H 'User-Agent: Quote"Agent\1' "$BASE/"
+sleep 0.2
+if grep -qF '"http://example.test/a\"b\\c" "Quote\"Agent\\1" req_id=log-escape-0001' "$TMP/ws.log"; then
+    ok "CLF escapes quotes/backslashes in referer/user-agent"
+else
+    bad "CLF escapes quotes/backslashes in referer/user-agent"
+fi
 
 # Proxied backend responses log the backend's real HTTP status and body bytes.
 curl -s -m 2 -H "X-Request-Id: proxylog-0000001" "$BASE/node/hello" > $TMP/proxylog.body
 PROXY_LOG_LEN=$(wc -c < $TMP/proxylog.body | tr -d ' ')
 sleep 0.2
-if grep -q "^proxylog-0000001 .* 200 $PROXY_LOG_LEN " "$TMP/ws.log"; then
+if grep -qE " 200 $PROXY_LOG_LEN .*req_id=proxylog-0000001$" "$TMP/ws.log"; then
     ok "proxy request log status/body bytes (200)"
 else
     bad "proxy request log status/body bytes (200)"
@@ -1200,7 +1219,7 @@ fi
 curl -s -m 2 -o $TMP/proxylog404.body -H "X-Request-Id: proxylog-0000002" "$BASE/node/status/404"
 PROXY_LOG404_LEN=$(wc -c < $TMP/proxylog404.body | tr -d ' ')
 sleep 0.2
-if grep -q "^proxylog-0000002 .* 404 $PROXY_LOG404_LEN " "$TMP/ws.log"; then
+if grep -qE " 404 $PROXY_LOG404_LEN .*req_id=proxylog-0000002$" "$TMP/ws.log"; then
     ok "proxy request log status/body bytes (404)"
 else
     bad "proxy request log status/body bytes (404)"
@@ -1226,12 +1245,19 @@ EOF
 setsid nohup "$WS" "$LOG_CONF" >$TMP/log_ws.log 2>&1 </dev/null &
 LOG_PID=$!
 for i in 1 2 3 4 5 6 7 8 9 10; do curl -s -o /dev/null -m 1 http://127.0.0.1:18089/ && break; sleep 0.2; done
-curl -s -o /dev/null -H "X-Request-Id: cfgjson-00000001" http://127.0.0.1:18089/
+curl -s -o /dev/null -H "X-Request-Id: cfgjson-00000001" \
+    -H "Referer: https://ref.example/x" -H "User-Agent: JsonAgent/1.0" \
+    http://127.0.0.1:18089/
 sleep 0.2
 if grep -q '"req_id":"cfgjson-00000001"' "$TMP/log_ws.log"; then
     ok "config log_format json emits JSON request log"
 else
     bad "config log_format json emits JSON request log"
+fi
+if grep -q '"referer":"https://ref.example/x","ua":"JsonAgent/1.0"' "$TMP/log_ws.log"; then
+    ok "JSON request log includes referer and user-agent"
+else
+    bad "JSON request log includes referer and user-agent"
 fi
 LOG_REPLY=$(admin_send "$LOG_SOCK" "log_format common")
 case "$LOG_REPLY" in
@@ -1243,7 +1269,7 @@ for i in 1 2 3 4; do
 done
 sleep 0.2
 check "runtime log_format common applies to all workers" 4 \
-    "$(grep -c '^rtcomm-0000000[1-4] - - \[' "$TMP/log_ws.log" || true)"
+    "$(grep -cE '^127\.0\.0\.1 - - .*req_id=rtcomm-0000000[1-4]$' "$TMP/log_ws.log" || true)"
 LOG_CLI=$(MFWS_ADMIN="$LOG_SOCK" "$WS" log_level silent || true)
 case "$LOG_CLI" in
     *"OK log_level=silent"*) ok "CLI log_level silent command reply" ;;
@@ -1265,7 +1291,7 @@ for i in 1 2 3 4; do
 done
 sleep 0.2
 check "runtime log_level debug restores logs on all workers" 4 \
-    "$(grep -c '^backdbg-0000000[1-4] - - \[' "$TMP/log_ws.log" || true)"
+    "$(grep -cE '^127\.0\.0\.1 - - .*req_id=backdbg-0000000[1-4]$' "$TMP/log_ws.log" || true)"
 LOG_CLI3=$(MFWS_ADMIN="$LOG_SOCK" "$WS" log_format json || true)
 case "$LOG_CLI3" in
     *"OK log_format=json"*) ok "CLI log_format json command reply" ;;
@@ -1324,7 +1350,7 @@ curl -s -m 2 -o /dev/null -H "Host: a.local" -H "X-Request-Id: percommon-00001" 
 curl -s -m 2 -o /dev/null -H "Host: b.local" -H "X-Request-Id: persilent-00001" http://127.0.0.1:18093/
 curl -s -m 2 -o /dev/null -H "Host: c.local" -H "X-Request-Id: perjson-0000001" http://127.0.0.1:18093/
 sleep 0.2
-if grep -q '^percommon-00001 - - \[' "$TMP/logsite_ws.log"; then
+if grep -qE '^127\.0\.0\.1 - - .*req_id=percommon-00001$' "$TMP/logsite_ws.log"; then
     ok "per-site log_format common emits CLF request log"
 else
     bad "per-site log_format common emits CLF request log"
@@ -1355,7 +1381,7 @@ case "$LOGSITE_REPLY2" in
 esac
 curl -s -m 2 -o /dev/null -H "Host: c.local" -H "X-Request-Id: perovrd-0000001" http://127.0.0.1:18093/
 sleep 0.2
-if grep -q '^perovrd-0000001 - - \[' "$TMP/logsite_ws.log"; then
+if grep -qE '^127\.0\.0\.1 - - .*req_id=perovrd-0000001$' "$TMP/logsite_ws.log"; then
     ok "runtime log_format override takes precedence over per-site JSON"
 else
     bad "runtime log_format override takes precedence over per-site JSON"
