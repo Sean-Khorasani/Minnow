@@ -352,6 +352,7 @@ when it is not a readable config path):
     ./webserver undrain <site>       # back to running
     ./webserver log_level [silent|error|warn|info|debug]
                                      # change log verbosity at runtime
+    ./webserver reload [path]       # re-read the config file (hot reload)
     ./webserver quit                 # graceful shutdown of all workers
 
 `<site>` is a site index or a `server_name` from the config. Pausing or
@@ -360,6 +361,18 @@ new requests, while established keep-alive connections, cached responses and
 WebSocket tunnels survive; the next request is served normally after
 `resume`/`enable`/`undrain`. If the control block or admin socket cannot be
 created, the server continues without runtime control.
+
+`reload [path]` (admin command or CLI verb) re-reads the config file and
+swaps the global config without a restart. Scope: the site count, the
+listener set (listen/tls_listen addresses), the per-site cache policy
+(cache_bytes, cache_file_max, cache_entries, cache_revalidate,
+max_header, max_body), the timing knobs (header_timeout,
+backend_timeout), the TLS policy, and the global workers/max_connections
+must be unchanged; live connections keep their site identity (index)
+and their Site*/Cache* pointers are re-validated against the new site
+table. Everything else per-site (root, index, server_name list,
+strict_host, routes, HTTP/2 settings, early_hints, redirect URL,
+log_level/log_format) may change and takes effect immediately.
 
 `tools/pause_test.py` is a manual smoke test for pause/resume/drain/quit
 against a server on `127.0.0.1:18091`.
