@@ -602,6 +602,138 @@ static int site_vary_accept_encoding(const Site *site) {
     return site && (site->gzip || site->precompressed);
 }
 
+/* Non-recursive '*' glob match for same-origin URL path patterns (RFC 9842). */
+static int dict_glob_match(const char *pat, const char *str) {
+    const char *star = NULL, *ss = NULL;
+    while (*str) {
+        if (*pat == '*') {
+            star = pat++;
+            ss = str;
+        } else if (*pat == *str) {
+            pat++;
+            str++;
+        } else if (star) {
+            pat = star + 1;
+            str = ++ss;
+        } else {
+            return 0;
+        }
+    }
+    while (*pat == '*') pat++;
+    return *pat == 0;
+}
+
+static const DictRule *dict_target_rule(const Site *site, const char *url_path) {
+    unsigned i;
+    if (!site || !url_path) return NULL;
+    for (i = 0; i < site->dict_rule_count; i++) {
+        if (dict_glob_match(site->dict_rules[i].match, url_path))
+            return &site->dict_rules[i];
+    }
+    return NULL;
+}
+
+/* Vary: Accept-Encoding always when compression is enabled, plus
+ * Available-Dictionary (and Dictionary-ID when configured) on targets covered
+ * by a use_as_dictionary rule so shared caches never mix dictionary variants. */
+static void append_static_vary(Conn *c) {
+    const DictRule *tr = dict_target_rule(c->site, c->path);
+    if (tr) {
+        buffer_puts(&c->out, "Vary: Accept-Encoding, Available-Dictionary");
+        if (tr->id[0]) buffer_puts(&c->out, ", Dictionary-ID");
+        buffer_puts(&c->out, "\r\n");
+    } else if (site_vary_accept_encoding(c->site)) {
+        buffer_puts(&c->out, "Vary: Accept-Encoding\r\n");
+    }
+}
+
+static void sf_escape_cstr(char *dst, size_t cap, const char *src) {
+    size_t o = 0;
+    for (; *src && o + 2 < cap; src++) {
+        if (*src == '"' || *src == '\\') dst[o++] = '\\';
+        dst[o++] = *src;
+    }
+    dst[o] = 0;
+}
+
+/* RFC 9842 §2.1 Use-As-Dictionary on dictionary resources and §3 Link
+ * rel="compression-dictionary" discovery header on matching target resources. */
+static void append_dict_link_and_uad(Conn *c) {
+    unsigned i;
+    const Site *site = c->site;
+    const DictRule *tr;
+    int has_cc = (c->cache && c->cache->cache_max_age != 0);
+    char em[600], ei[2100];
+
+    if (!site || !site->dict_rule_count) return;
+    for (i = 0; i < site->dict_rule_count; i++) {
+        const DictRule *r = &site->dict_rules[i];
+        if (strcmp(r->url, c->path) != 0) continue;
+        sf_escape_cstr(em, sizeof(em), r->match);
+        if (r->id[0]) {
+            sf_escape_cstr(ei, sizeof(ei), r->id);
+            buffer_printf(&c->out, "Use-As-Dictionary: match=\"%s\", id=\"%s\"\r\n",
+                          em, ei);
+        } else {
+            buffer_printf(&c->out, "Use-As-Dictionary: match=\"%s\"\r\n", em);
+        }
+        /* Dictionary resource must be fresh or stale-allowed (§2.2.1, §3). */
+        if (!has_cc)
+            buffer_puts(&c->out, "Cache-Control: public, max-age=31536000\r\n");
+    }
+    tr = dict_target_rule(site, c->path);
+    if (tr)
+        buffer_printf(&c->out, "Link: <%s>; rel=\"compression-dictionary\"\r\n",
+                      tr->url);
+}
+
+static int dict_check_id_header(const HttpRequest *req, const DictRule *rule) {
+    char idbuf[1100];
+    size_t idlen = 0, want = strlen(rule->id);
+    if (!want) return 1;
+    if (!req->dictionary_id.p || !req->dictionary_id.n) return 0;
+    if (http_parse_sf_string(req->dictionary_id, idbuf, sizeof(idbuf), &idlen) != 0)
+        return 0;
+    return idlen == want && idlen <= 1024 && memcmp(idbuf, rule->id, want) == 0;
+}
+
+/* RFC 9842 §4/§5: verify fixed magic + embedded 32-byte SHA-256 of the external
+ * dictionary against the client's Available-Dictionary hash BEFORE serving. */
+static int sidecar_dict_hash_matches(CacheEntry *se, int is_dcb,
+                                     const uint8_t hash[32]) {
+    uint8_t hdr[40];
+    size_t need = is_dcb ? 36 : 40;
+
+    if (!se) return 0;
+    if (is_dcb) {
+        if (se->stat.size < 40) return 0; /* 36B header + non-trivial stream */
+    } else {
+        if (se->stat.size < 48) return 0; /* 40B skippable hdr + zstd frame */
+    }
+    if (se->data) {
+        memcpy(hdr, se->data, need);
+    } else {
+        int ok_read = 0, attempt;
+        for (attempt = 0; attempt < 8 && !ok_read; attempt++) {
+            ssize_t n = pread((int)se->file, hdr, need, 0);
+            if (n == (ssize_t)need) ok_read = 1;
+            else if (n >= 0) return 0; /* short read: unexpected on regular file */
+            else if (errno != EINTR) return 0;
+        }
+        if (!ok_read) return 0;
+    }
+    if (is_dcb) {
+        static const uint8_t magic[4] = {0xff, 0x44, 0x43, 0x42};
+        if (memcmp(hdr, magic, 4) != 0) return 0;
+        return memcmp(hdr + 4, hash, 32) == 0;
+    } else {
+        static const uint8_t magic[8] = {0x5e, 0x2a, 0x4d, 0x18,
+                                         0x20, 0x00, 0x00, 0x00};
+        if (memcmp(hdr, magic, 8) != 0) return 0;
+        return memcmp(hdr + 8, hash, 32) == 0;
+    }
+}
+
 static void make_variant_etag(char out[64], const char *base, const char *suffix) {
     size_t bl = strlen(base), sl = strlen(suffix);
     if (bl >= 2 && base[bl - 1] == '"' && bl + sl + 1 < 64) {
@@ -610,7 +742,7 @@ static void make_variant_etag(char out[64], const char *base, const char *suffix
         out[bl - 1 + sl] = '"';
         out[bl + sl] = 0;
     } else {
-        snprintf(out, 64, "%s%s", base, suffix);
+        snprintf(out, 64, "%.46s%.17s", base, suffix);
     }
 }
 
@@ -627,11 +759,11 @@ static void serve_304_variant(Conn *c, const char *etag, uint64_t mtime,
                   etag, date);
     if (content_encoding)
         buffer_printf(out, "Content-Encoding: %s\r\n", content_encoding);
-    if (site_vary_accept_encoding(c->site))
-        buffer_puts(out, "Vary: Accept-Encoding\r\n");
+    append_static_vary(c);
     if (c->cache && c->cache->cache_max_age)
         buffer_printf(out, "Cache-Control: public, max-age=%u\r\n",
                       c->cache->cache_max_age);
+    append_dict_link_and_uad(c);
     buffer_printf(out, "X-Request-Id: %s\r\n"
                        "Connection: %s\r\n\r\n",
                   reqid, c->req.keep_alive ? "keep-alive" : "close");
@@ -834,8 +966,7 @@ static void queue_static_status(Conn *c, CacheEntry *entry, int status,
     }
     buffer_printf(out, "Accept-Ranges: bytes\r\nETag: %s\r\nLast-Modified: %s\r\n",
                   entry->etag, lm);
-    if (site_vary_accept_encoding(c->site))
-        buffer_puts(out, "Vary: Accept-Encoding\r\n");
+    append_static_vary(c);
     if (c->cache && c->cache->cache_max_age)
         buffer_printf(out, "Cache-Control: public, max-age=%u\r\n",
                       c->cache->cache_max_age);
@@ -853,7 +984,8 @@ static void queue_static_status(Conn *c, CacheEntry *entry, int status,
 /* Returns 1 if the request was fully answered (queued or closed). */
 
 /* Candidate codings for Accept-Encoding selection (RFC 9110 §12.5.3). */
-enum { CAND_ZSTD = 0, CAND_BR = 1, CAND_GZIP = 2 };
+enum { CAND_DCB = 0, CAND_DCZ = 1, CAND_ZSTD = 2, CAND_BR = 3, CAND_GZIP = 4,
+       NCAND = 5 };
 
 static CacheEntry *lookup_sidecar(Conn *c, const char *fs, const char *ext) {
     char sfs[MF_PATH_LEN * 2 + MF_NAME_LEN + 16];
@@ -887,12 +1019,16 @@ static int serve_static(Conn *c) {
     size_t rep_size = 0;
     const char *content_encoding = NULL;
     const char *etag_suffix = NULL;
+    char etag_suffix_buf[32];
+    const DictRule *target_rule = NULL;
+    uint8_t avail_hash[32];
+    int have_avail_hash = 0;
     char vetag[64];
     uint64_t mtime_out;
     char fs[MF_PATH_LEN * 2 + MF_NAME_LEN + 2];
     const Site *site = c->site;
     size_t root_len;
-    int r, vary_on, is_head;
+    int r, is_head;
 
     /* Preconditions only run after method and existence checks (RFC 9110
      * §13.2.1: non-2xx/412 outcomes take precedence). */
@@ -903,7 +1039,6 @@ static int serve_static(Conn *c) {
         return 1;
     }
     is_head = slice_ieq(c->req.method, "HEAD");
-    vary_on = site_vary_accept_encoding(site);
 
     root_len = strlen(site->root);
     if (root_len + strlen(c->path) + 1 > sizeof(fs)) {
@@ -929,32 +1064,67 @@ static int serve_static(Conn *c) {
         return 1;
     }
 
-    /* Content negotiation (RFC 9110 §12.5.3) selects the representation BEFORE
-     * preconditions and range evaluation. Byte ranges with a Range header are
-     * served over the identity representation so byte offsets are unambiguous. */
+    /* Content negotiation (RFC 9110 §12.5.3 + RFC 9842 §6) selects the
+     * representation BEFORE preconditions and range evaluation. Byte ranges
+     * with a Range header are served over the identity representation so byte
+     * offsets are unambiguous. */
+    target_rule = dict_target_rule(site, c->path);
+    if (target_rule && c->req.available_dictionary.p &&
+        c->req.available_dictionary.n > 0) {
+        if (http_decode_available_dictionary(c->req.available_dictionary,
+                                             avail_hash) == 0)
+            have_avail_hash = 1;
+    }
     if (c->req.has_accept_encoding &&
         (!c->req.range.p || c->req.range.n == 0)) {
         AcceptEncoding ae;
-        int order[3], i, j, chosen = -1;
-        int qs[3];
+        int order[NCAND], qs[NCAND], i, j, chosen = -1;
         http_accept_encoding_parse(c->req.accept_encoding, 1, &ae);
+        qs[CAND_DCB]  = ae.dcb_q;
+        qs[CAND_DCZ]  = ae.dcz_q;
         qs[CAND_ZSTD] = ae.zstd_q;
-        qs[CAND_BR] = ae.br_q;
+        qs[CAND_BR]   = ae.br_q;
         qs[CAND_GZIP] = ae.gzip_q;
-        order[0] = CAND_ZSTD; order[1] = CAND_BR; order[2] = CAND_GZIP;
-        /* Sort codings by q desc (ties keep server order zstd > br > gzip). */
-        for (i = 0; i < 3; i++) {
-            for (j = i + 1; j < 3; j++) {
+        for (i = 0; i < NCAND; i++) order[i] = i;
+        /* Sort by client q desc; equal q keeps server order
+         * dcb > dcz > zstd > br > gzip (RFC 9842 Fig. 1 prefers dictionary delta). */
+        for (i = 0; i < NCAND; i++) {
+            for (j = i + 1; j < NCAND; j++) {
                 int a = order[i], b = order[j];
                 if (qs[b] > qs[a] || (qs[b] == qs[a] && b < a)) {
                     order[i] = b; order[j] = a;
                 }
             }
         }
-        for (i = 0; i < 3 && chosen < 0; i++) {
+        for (i = 0; i < NCAND && chosen < 0; i++) {
             int cand = order[i];
             if (qs[cand] <= 0) continue;
-            if (cand == CAND_ZSTD && site->precompressed) {
+            if ((cand == CAND_DCB || cand == CAND_DCZ) && have_avail_hash &&
+                target_rule) {
+                int is_dcb = (cand == CAND_DCB);
+                if (dict_check_id_header(&c->req, target_rule)) {
+                    CacheEntry *se = lookup_sidecar(c, fs,
+                                                    is_dcb ? ".dcb" : ".dcz");
+                    if (se) {
+                        if (sidecar_dict_hash_matches(se, is_dcb, avail_hash)) {
+                            sidecar = se;
+                            content_encoding = is_dcb ? "dcb" : "dcz";
+                            snprintf(etag_suffix_buf, sizeof(etag_suffix_buf),
+                                     is_dcb ? "-dcb-%02x%02x%02x%02x"
+                                            : "-dcz-%02x%02x%02x%02x",
+                                     avail_hash[0], avail_hash[1],
+                                     avail_hash[2], avail_hash[3]);
+                            etag_suffix = etag_suffix_buf;
+                            rep_data = se->data;
+                            rep_size = (size_t)se->stat.size;
+                            chosen = cand;
+                        } else {
+                            /* Never serve a delta compressed for another dict. */
+                            cache_release(c->cache, se);
+                        }
+                    }
+                }
+            } else if (cand == CAND_ZSTD && site->precompressed) {
                 CacheEntry *se = lookup_sidecar(c, fs, ".zst");
                 if (se) {
                     sidecar = se;
@@ -1101,7 +1271,7 @@ static int serve_static(Conn *c) {
                     entry->etag, date);
                 buffer_free(&c->out);
                 if (hn > 0) buffer_append(&c->out, hdr, (size_t)hn);
-                if (vary_on) buffer_puts(&c->out, "Vary: Accept-Encoding\r\n");
+                append_static_vary(c);
                 if (c->cache && c->cache->cache_max_age)
                     buffer_printf(&c->out, "Cache-Control: public, max-age=%u\r\n",
                                   c->cache->cache_max_age);
@@ -1175,7 +1345,7 @@ static int serve_static(Conn *c) {
                         ctype, mb.len, entry->etag, date);
                     buffer_free(&c->out);
                     if (hn > 0) buffer_append(&c->out, hdr, (size_t)hn);
-                    if (vary_on) buffer_puts(&c->out, "Vary: Accept-Encoding\r\n");
+                    append_static_vary(c);
                     buffer_printf(&c->out, "X-Request-Id: %s\r\nConnection: %s\r\n\r\n",
                                   c->req_id[0] ? c->req_id : "-",
                                   c->req.keep_alive ? "keep-alive" : "close");
@@ -1204,7 +1374,8 @@ static int serve_static(Conn *c) {
         c->state = 2;
         buffer_append(&c->out, entry->header, entry->header_len);
         buffer_puts(&c->out, "Accept-Ranges: bytes\r\n");
-        if (vary_on) buffer_puts(&c->out, "Vary: Accept-Encoding\r\n");
+        append_static_vary(c);
+        append_dict_link_and_uad(c);
         buffer_printf(&c->out, "X-Request-Id: %s\r\n",
                       c->req_id[0] ? c->req_id : "-");
         buffer_puts(&c->out, c->req.keep_alive ? "Connection: keep-alive\r\n\r\n"
@@ -1237,11 +1408,12 @@ static int serve_static(Conn *c) {
             "Content-Length: %llu\r\n"
             "Content-Encoding: %s\r\n",
             http_mime(fs), (unsigned long long)rep_size, content_encoding);
-        if (vary_on) buffer_puts(&c->out, "Vary: Accept-Encoding\r\n");
+        append_static_vary(c);
         buffer_printf(&c->out, "ETag: %s\r\nLast-Modified: %s\r\n", vetag, date);
         if (c->cache && c->cache->cache_max_age)
             buffer_printf(&c->out, "Cache-Control: public, max-age=%u\r\n",
                           c->cache->cache_max_age);
+        append_dict_link_and_uad(c);
         buffer_printf(&c->out, "X-Request-Id: %s\r\nConnection: %s\r\n\r\n",
                       c->req_id[0] ? c->req_id : "-",
                       c->req.keep_alive ? "keep-alive" : "close");
