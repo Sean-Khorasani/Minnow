@@ -92,6 +92,10 @@ void hpack_init(Hpack *h, size_t dynamic_max_entries) {
 
 /* Destroy HPACK table: free dynamic array */
 void hpack_destroy(Hpack *h) {
+    for (size_t i = 0; i < h->dynamic_count; i++) {
+        free(h->dynamic[i].name);
+        free(h->dynamic[i].value);
+    }
     free(h->dynamic);
     h->dynamic = NULL;
     h->dynamic_count = 0;
@@ -123,6 +127,8 @@ int hpack_add(Hpack *h, const char *name, const char *value) {
     /* If at capacity, drop oldest dynamic entry (FIFO) */
     if (h->dynamic_count >= h->dynamic_max_entries) {
         /* Shift left to remove oldest (index 0) */
+        free(h->dynamic[0].name);
+        free(h->dynamic[0].value);
         for (size_t i = 0; i < h->dynamic_count - 1; i++)
             h->dynamic[i] = h->dynamic[i + 1];
         h->dynamic_count--;
