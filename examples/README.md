@@ -1,10 +1,10 @@
 # Examples
 
-Thirteen self-contained sample projects that exercise `Minnow`: seven
+Fourteen self-contained sample projects that exercise `Minnow`: seven
 backend-driven web apps, one static multi-page showcase, two HTTPS/SNI demos
-(classical and post-quantum TLS), a microservices API gateway, a zero-downtime
-reload demo, and one all-in-one config that hosts the app front doors from a
-single process. Each folder has its own README, config and run scripts; nothing
+(classical and post-quantum TLS), an HTTP/2 multiplexing demo, a microservices
+API gateway, a zero-downtime reload demo, and one all-in-one config that hosts
+the app front doors from a single process. Each folder has its own README, config and run scripts; nothing
 depends on npm packages being installed (prebuilt frontend assets are
 included).
 
@@ -18,6 +18,7 @@ sh examples/<example>/start-frontend.sh  # web apps only
 sh examples/static-gallery/start.sh      # static site (single script)
 sh examples/tls_demo/start.sh            # HTTPS + SNI demo on :8443
 sh examples/tls_pq_demo/start.sh         # redirect + classical TLS/PQC on :8094/:8444
+sh examples/http2_demo/start.sh          # HTTP/2 multiplexing on :8096 / :8446
 sh examples/microservices_gateway/start.sh  # gateway + two microservices
 sh examples/zero_downtime_reload/start.sh   # reload demo on :8092
 sh examples/all-in-one/start.sh          # app front doors, one process
@@ -35,6 +36,7 @@ sh examples/all-in-one/start.sh          # app front doors, one process
 | [`static-gallery/`](static-gallery/README.md) | Static site | C server `:8085` | none | `start.sh` |
 | [`tls_demo/`](tls_demo/README.md) | HTTPS + SNI demo | C server `:8443` (TLS) | none | `start.sh` |
 | [`tls_pq_demo/`](tls_pq_demo/README.md) | HTTP→HTTPS + classical/PQC TLS | C server `:8094` → redirect, `:8444` (TLS) | none | `start.sh`, `probe.sh`, `gen-certs.sh` |
+| [`http2_demo/`](http2_demo/README.md) | HTTP/2 multiplexing demo | C server `:8096` (h2c) / `:8446` (TLS ALPN h2) | none | `start.sh` |
 | [`microservices_gateway/`](microservices_gateway/README.md) | API gateway + canary | C server `:8095` → redirect, `:8445` (TLS) | two Python JSON microservices `:9101`, `:9102` | `start.sh` |
 | [`zero_downtime_reload/`](zero_downtime_reload/README.md) | Zero-downtime reload | C server `:8092` | none | `start.sh`, `reload.sh`, `reload-demo.sh` |
 | [`all-in-one/`](all-in-one/README.md) | Multi-site demo | C server `:8080`-`:8087`, `:8090`, `:8091` | all app backends above | `start.sh` |
