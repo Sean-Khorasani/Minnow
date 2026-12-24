@@ -112,6 +112,9 @@ struct Conn {
     int watch_out;          /* client fd has EPOLLOUT interest (state 1)? */
     int closing;
     char req_id[17];        /* unique request ID, empty until assigned */
+    Buffer early;           /* interim 1xx responses to flush before final */
+    HHeader *h2_hdr;        /* decoded h2 request headers owned until done */
+    size_t h2_hdr_count;
 };
 
 static Conn *dl_head, *dl_tail;
@@ -209,6 +212,15 @@ static const char *req_slice_cstr(char *buf, size_t cap, const Slice *s) {
     return buf;
 }
 
+static void free_h2_headers(Conn *c) {
+    if (c->h2_hdr) {
+        hpack_headers_free(c->h2_hdr, c->h2_hdr_count);
+        free(c->h2_hdr);
+        c->h2_hdr = NULL;
+    }
+    c->h2_hdr_count = 0;
+}
+
 static void conn_close(Conn *c) {
     if (c->closing) return;
     c->closing = 1;
@@ -246,9 +258,12 @@ static void conn_close(Conn *c) {
     if (c->backend) { backend_destroy(c->backend); c->backend = NULL; }
     if (c->ws) { ws_destroy(c->ws); c->ws = NULL; }
     if (c->tls) { mf_tls_conn_destroy(c->tls); c->tls = NULL; }
+    if (c->h2) { http2_conn_destroy(c->h2); c->h2 = NULL; }
+    free_h2_headers(c);
     c->be_fd = -1;
     buffer_free(&c->in);
     buffer_free(&c->out);
+    buffer_free(&c->early);
     if (active_conns) active_conns--;
     /* Defer free until the whole epoll batch has been dispatched. */
     c->dl_next = reap_head;
@@ -314,30 +329,44 @@ static const char *status_text(int status) {
     }
 }
 
-static void __attribute__((unused)) send_early_hint(Conn *c, const char *link, const char *resource) {
-    Buffer *out = &c->out;
-    buffer_free(out);
-    buffer_printf(out, "HTTP/1.1 103 Early Hints\r\n"
-                       "Link: <%s>; rel=preload; as=\"%s\"\r\n\r\n",
-                  resource, link);
-    c->state = 2;
-    c->ctl_status = 103;
-    c->ctl_bytes = 0;
-    conn_update(c);
+static int slice_has_token(Slice value, const char *token) {
+    size_t tl = strlen(token), i = 0;
+    while (i < value.n) {
+        size_t start, end;
+        while (i < value.n && (value.p[i] == ' ' || value.p[i] == '\t' || value.p[i] == ',')) i++;
+        start = i;
+        while (i < value.n && value.p[i] != ',') i++;
+        end = i;
+        while (end > start && (value.p[end - 1] == ' ' || value.p[end - 1] == '\t')) end--;
+        if (end - start == tl) {
+            size_t k, eq = 1;
+            for (k = 0; k < tl; k++) {
+                char a = value.p[start + k], b = token[k];
+                if (a >= 'A' && a <= 'Z') a = (char)(a + 32);
+                if (a != b) { eq = 0; break; }
+            }
+            if (eq) return 1;
+        }
+    }
+    return 0;
 }
 
 static int check_upgrade_h2(Conn *c) {
     HttpHeaderIter iter;
-    http_header_iter_init(&c->req, c->in.data, &iter);
     Slice name = {0}, value = {0};
-    int saw_conn_upgrade = 0, saw_upgrade_h2 = 0;
+    int saw_conn_upgrade = 0, saw_upgrade_h2 = 0, saw_settings = 0;
+    if (c->req.header_len == 0) return 0;
+    http_header_iter_init(&c->req, c->in.data, &iter);
     while (http_header_next(&iter, &name, &value)) {
-        if (slice_ieq(name, "connection") && slice_ieq(value, "upgrade"))
+        if (slice_ieq(name, "connection") && slice_has_token(value, "upgrade"))
             saw_conn_upgrade = 1;
         if (slice_ieq(name, "upgrade") && slice_ieq(value, "h2"))
             saw_upgrade_h2 = 1;
+        if (slice_ieq(name, "http2-settings") && value.n > 0)
+            saw_settings = 1;
     }
-    return saw_conn_upgrade && saw_upgrade_h2;
+    /* RFC 9113 §3.2.1 requires HTTP2-Settings header field. */
+    return saw_conn_upgrade && saw_upgrade_h2 && saw_settings;
 }
 
 static void send_upgrade_h2(Conn *c) {
@@ -354,6 +383,8 @@ static void send_upgrade_h2(Conn *c) {
     c->ctl_status = 101;
     c->ctl_bytes = 0;
     c->is_h2 = 1;
+    c->parsed = 0;
+    if (c->h2) http2_conn_destroy(c->h2);
     c->h2 = http2_conn_create(c->site->http2_max_streams,
                                c->site->http2_max_header_list);
     dl_clear(c);
@@ -627,7 +658,8 @@ static int serve_static(Conn *c) {
             c->file_off = entry->stat.size;
     }
     c->ctl_status = 200;
-    c->ctl_bytes = entry->stat.size; /* the body bytes sent to the client */
+    c->ctl_bytes = slice_ieq(c->req.method, "HEAD")
+                       ? 0 : (uint64_t)entry->stat.size; /* body bytes sent */
     conn_update(c);
     return 1;
 }
@@ -697,41 +729,6 @@ static void dispatch_request(Conn *c) {
         return;
     }
 
-    /* h2c Upgrade (RFC 9113 §3.3): detect an HTTP/1.1 request whose
-     * Connection: upgrade and Upgrade: h2 headers are present. Respond
-     * 101 Switching Protocols with Upgrade: h2 and switch the connection
-     * into h2 mode so subsequent frames are parsed as H2 frames. */
-    if (check_upgrade_h2(c)) {
-        send_upgrade_h2(c);
-        return;
-    }
-
-    /* 103 Early Hints: if site enables early-hints and request carries a
-     * Link header, respond with 103 Early Hints before the final response. */
-    if (c->site->early_hints) {
-        HttpHeaderIter iter;
-        http_header_iter_init(&c->req, c->in.data, &iter);
-        Slice name = {0}, value = {0};
-        while (http_header_next(&iter, &name, &value)) {
-            if (slice_ieq(name, "link") && value.n > 0) {
-                Buffer *out = &c->out;
-                buffer_free(out);
-                buffer_printf(out,
-                              "HTTP/1.1 103 Early Hints\r\n"
-                              "Link: %.*s\r\n"
-                              "X-Request-Id: %s\r\n"
-                              "\r\n",
-                              (int)value.n, value.p,
-                              c->req_id[0] ? c->req_id : "-");
-                c->state = 2;
-                c->ctl_status = 103;
-                c->ctl_bytes = 0;
-                conn_update(c);
-                return;
-            }
-        }
-    }
-
     /* Name-based vhost routing: resolve the server block from
      * the Host header. HTTP/1.0 requests may omit Host, which is fine:
      * pick_site falls back to the default_server / first site. */
@@ -786,7 +783,45 @@ static void dispatch_request(Conn *c) {
         send_redirect(c, c->site->redirect_url);
         return;
     }
+    /* h2c Upgrade (RFC 9113 §3.2): only when h2 is enabled for this site. */
+    if (c->site->http2 && !c->is_h2 && check_upgrade_h2(c)) {
+        send_upgrade_h2(c);
+        return;
+    }
     route = config_route(c->site, c->path);
+    /* 103 Early Hints: stage an interim response in c->early (never c->out).
+     * handle_write() / client_write_cb() flush it before the final response,
+     * so normal dispatch continues and the final status/bytes stay intact. */
+    if (c->site->early_hints && (!route || route->type != ROUTE_WS)) {
+        c->early.len = 0;
+        buffer_puts(&c->early, "HTTP/1.1 103 Early Hints\r\n");
+        {
+            int links = 0, k;
+            for (k = 0; k < (int)c->site->early_hint_count; k++) {
+                buffer_printf(&c->early, "Link: %s\r\n", c->site->early_hint[k]);
+                links++;
+            }
+            if (!c->site->early_hint_count && c->req.header_len > 0) {
+                HttpHeaderIter it;
+                Slice nm = {0}, val = {0};
+                http_header_iter_init(&c->req, c->in.data, &it);
+                while (http_header_next(&it, &nm, &val)) {
+                    if (slice_ieq(nm, "link") && val.n > 0) {
+                        buffer_printf(&c->early, "Link: %.*s\r\n",
+                                      (int)val.n, val.p);
+                        links++;
+                    }
+                }
+            }
+            if (links) {
+                buffer_puts(&c->early, "X-Request-Id: ");
+                buffer_puts(&c->early, c->req_id[0] ? c->req_id : "-");
+                buffer_puts(&c->early, "\r\n\r\n");
+            } else {
+                c->early.len = 0; /* nothing to hint: send no empty 103 */
+            }
+        }
+    }
     if (!route) {
         serve_static(c);
         return;
@@ -840,6 +875,31 @@ static void dispatch_request(Conn *c) {
 static ssize_t client_write_cb(void *ctx, const void *data, size_t len) {
     Conn *c = (Conn *)ctx;
     if (!c) return -1;
+    if (c->early.len) {
+        /* Flush staged interim (103) bytes before streaming body bytes. */
+        size_t off = 0;
+        while (off < c->early.len) {
+            if (c->tls) {
+                int w = mf_tls_write(c->tls, c->early.data + off,
+                                     c->early.len - off);
+                if (w > 0) { off += (size_t)w; continue; }
+                if (w == 0) break;
+                return -1;
+            } else {
+                ssize_t w = write(c->fd, c->early.data + off,
+                                  c->early.len - off);
+                if (w > 0) { off += (size_t)w; continue; }
+                if (w < 0 && errno == EINTR) continue;
+                if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
+                return -1;
+            }
+        }
+        if (off) {
+            memmove(c->early.data, c->early.data + off, c->early.len - off);
+            c->early.len -= off;
+        }
+        if (c->early.len) return 0; /* partial interim flush: retry later */
+    }
     if (c->tls) {
         int n = mf_tls_write(c->tls, data, len);
         if (n > 0) return n;
@@ -948,6 +1008,8 @@ static void tls_select_site(Conn *c) {
         const char *alpn = mf_tls_alpn(c->tls);
         if (alpn && strcmp(alpn, "h2") == 0) {
             c->is_h2 = 1;
+            c->parsed = 0;
+            if (c->h2) http2_conn_destroy(c->h2);
             c->h2 = http2_conn_create(c->site->http2_max_streams,
                                       c->site->http2_max_header_list);
         }
@@ -987,78 +1049,89 @@ static int parse_and_dispatch(Conn *c) {
  * Parse h2 frames from c->in and map HEADERS+END_STREAM onto the existing
  * dispatch_request() path. Static/proxy/FastCGI/SSE/WS backends are unchanged.
  */
-int h2_process_input(Conn *c) {
-    /* Skip client connection preface (24 bytes) if present */
+static int h2_process_input(Conn *c) {
+    /* Minimal frame/HPACK bridge until the Phase 4 stream engine replaces
+     * this path; handles new API return contracts and memory ownership. */
+    if (!c->h2) return 0;
     if (c->parsed == 0 && c->in.len >= H2_PREFACE_LEN &&
         memcmp(c->in.data, H2_PREFACE, H2_PREFACE_LEN) == 0) {
         c->parsed = H2_PREFACE_LEN;
+        c->h2->preface_received = 1;
     }
-    size_t consumed = 0;
-    H2Frame frame;
-
-    while (c->in.len - c->parsed > 0) {
-        size_t remaining = c->in.len - c->parsed;
-        int rc = http2_frame_parse(c->h2, c->in.data + c->parsed,
+    while (c->parsed < c->in.len) {
+        size_t remaining = c->in.len - c->parsed, consumed = 0;
+        H2Frame frame;
+        int rc = http2_frame_parse(c->h2, (const uint8_t *)c->in.data + c->parsed,
                                    remaining, &consumed, &frame);
-        if (rc != 0) break;
+        if (rc == 0) return 0; /* need more bytes */
+        if (rc < 0) {
+            mf_log(MF_LOG_DEBUG, "h2 frame error %u on stream %u",
+                   http2_last_error(c->h2), frame.stream_id);
+            conn_close(c);
+            return 0;
+        }
         c->parsed += consumed;
 
-        switch (frame.type) {
-        case H2_FRAME_HEADERS:
-            if ((frame.flags & H2_FLAG_END_STREAM) == 0) {
-                /* Request body follows in DATA frames -- not yet wired */
+        if (frame.type == H2_FRAME_HEADERS) {
+            HHeader *hdr;
+            size_t hdr_count = 0, i;
+            size_t cap = c->site && c->site->http2_max_header_list
+                             ? c->site->http2_max_header_list : 65536;
+            if (!(frame.flags & H2_FLAG_END_STREAM) || !frame.end_headers)
                 continue;
-            }
-            {
-                HHeader hdr[64];
-                size_t hdr_count = 0;
-                if (hpack_decode(&c->h2->hpack, frame.hdr_block,
-                                 frame.hdr_block_len, hdr, 64, &hdr_count) != 0) {
-                    send_error(c, 400);
-                    return 0;
-                }
-                if (hpack_validate_headers((const HHeader*)hdr, hdr_count) != 0) {
-                    send_error(c, 400);
-                    return 0;
-                }
-                memset(&c->req, 0, sizeof(c->req));
-                for (size_t i = 0; i < hdr_count; i++) {
-                    const char *nm = hdr[i].name;
-                    const char *val = hdr[i].value;
-                    if (!nm || !val) continue;
-                    if (slice_ieq((Slice){nm, strlen(nm)}, "x-request-id"))
-                        (void)req_id_adopt(c, val, strlen(val));
-                    if (strcmp(nm, ":method") == 0) {
-                        c->req.method.p = val;
-                        c->req.method.n = strlen(val);
-                    } else if (strcmp(nm, ":path") == 0) {
-                        c->req.target.p = val;
-                        c->req.target.n = strlen(val);
-                    } else if (strcmp(nm, ":authority") == 0) {
-                        c->req.host.p = val;
-                        c->req.host.n = strlen(val);
-                    } else if (strcmp(nm, ":scheme") == 0) {
-                        c->req.minor = (strcmp(val, "https") == 0);
-                    } else if (strcmp(nm, "referer") == 0) {
-                        c->req.referer.p = val;
-                        c->req.referer.n = strlen(val);
-                    } else if (strcmp(nm, "user-agent") == 0) {
-                        c->req.user_agent.p = val;
-                        c->req.user_agent.n = strlen(val);
-                    }
-                }
-                c->req.keep_alive = 1;
-                c->req.body = NULL;
-                c->req.body_len = 0;
-                c->req.header_len = 0;
-                dispatch_request(c);
+            hdr = calloc(64, sizeof(*hdr));
+            if (!hdr) { conn_close(c); return 0; }
+            if (hpack_decode(&c->h2->hpack, frame.hdr_block, frame.hdr_block_len,
+                             hdr, 64, &hdr_count, cap) != 0 ||
+                hpack_validate_request(hdr, hdr_count, 0) != 0) {
+                hpack_headers_free(hdr, hdr_count);
+                free(hdr);
+                send_error(c, 400);
                 return 0;
             }
-            break;
-        default:
-            break;
+            free_h2_headers(c);
+            c->h2_hdr = hdr;
+            c->h2_hdr_count = hdr_count;
+            memset(&c->req, 0, sizeof(c->req));
+            c->req.minor = 1;
+            for (i = 0; i < hdr_count; i++) {
+                Slice nm = {hdr[i].name, hdr[i].name_len};
+                Slice val = {hdr[i].value, hdr[i].value_len};
+                if (slice_ieq(nm, "x-request-id"))
+                    (void)req_id_adopt(c, val.p, val.n);
+                if (nm.n == 7 && !memcmp(nm.p, ":method", 7)) {
+                    c->req.method = val;
+                } else if (nm.n == 5 && !memcmp(nm.p, ":path", 5)) {
+                    c->req.target = val;
+                } else if (nm.n == 10 && !memcmp(nm.p, ":authority", 10)) {
+                    c->req.host = val;
+                } else if (nm.n == 7 && !memcmp(nm.p, ":scheme", 7)) {
+                    c->req.minor = (val.n == 5 && !memcmp(val.p, "https", 5));
+                } else if (slice_ieq(nm, "referer")) {
+                    c->req.referer = val;
+                } else if (slice_ieq(nm, "user-agent")) {
+                    c->req.user_agent = val;
+                }
+            }
+            c->req.keep_alive = 1;
+            c->req.body = NULL;
+            c->req.body_len = 0;
+            c->req.header_len = 0;
+            /* Remove consumed frame bytes from input; heap headers remain
+             * owned by c->h2_hdr until finish_request/conn_close. */
+            if (c->parsed) {
+                size_t rem = c->in.len - c->parsed;
+                if (rem) memmove(c->in.data, c->in.data + c->parsed, rem);
+                c->in.len = rem;
+                if (c->in.data) c->in.data[rem] = 0;
+                c->parsed = 0;
+            }
+            dispatch_request(c);
+            return 0;
         }
+        /* Other frames (incl. SETTINGS): consume and continue to next frame. */
     }
+    if (c->parsed >= c->in.len) c->parsed = 0;
     return 0;
 }
 
@@ -1147,6 +1220,8 @@ static void handle_request_bytes(Conn *c) {
         c->in.len >= H2_PREFACE_LEN &&
         memcmp(c->in.data, H2_PREFACE, H2_PREFACE_LEN) == 0) {
         c->is_h2 = 1;
+        c->parsed = 0;
+        if (c->h2) http2_conn_destroy(c->h2);
         c->h2 = http2_conn_create(c->site->http2_max_streams,
                                    c->site->http2_max_header_list);
     }
@@ -1188,6 +1263,8 @@ static void finish_request(Conn *c) {
         c->ctl_bytes = 0;
     }
 
+    free_h2_headers(c);
+    c->early.len = 0;
     c->entry = NULL;
     c->backend = NULL;
     c->state = 0;
@@ -1347,7 +1424,26 @@ static int tls_flush_out(Conn *c) {
     return 0;
 }
 
+/* Prepend staged interim (103) response bytes to the final response buffer.
+ * Final status/bytes accounting in c->ctl_status / c->ctl_bytes is untouched. */
+static void prepend_early_to_out(Conn *c) {
+    size_t old_len, en;
+    if (!c->early.len) return;
+    en = c->early.len;
+    old_len = c->out.len;
+    if (buffer_reserve(&c->out, en)) {
+        c->early.len = 0; /* OOM: drop interim rather than corrupt response */
+        return;
+    }
+    if (old_len) memmove(c->out.data + en, c->out.data, old_len);
+    memcpy(c->out.data, c->early.data, en);
+    c->out.len = old_len + en;
+    c->out.data[c->out.len] = 0;
+    c->early.len = 0;
+}
+
 static void handle_write(Conn *c) {
+    if (c->state == 2) prepend_early_to_out(c);
     for (;;) {
         if (c->state == 2 && c->tls && c->entry && !c->entry->data) {
             /* Large static file over TLS: sendfile is cleartext-only, so
