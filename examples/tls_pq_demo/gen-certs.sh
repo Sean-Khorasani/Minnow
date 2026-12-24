@@ -6,7 +6,7 @@
 #   sh gen-certs.sh pq       # classical + ML-DSA-44/65/87 + dual pairs
 #
 # Classical:
-#   certs/ecdsa.{crt,key}            ECDSA P-256 (ecdsa.local, default)
+#   certs/ecdsa.{crt,key}            ECDSA P-256 (ecdsa.local; default in classical config)
 #   certs/ec384.{crt,key}            ECDSA P-384 (ec384.local)
 #   certs/rsa.{crt,key}              RSA-2048    (rsa.local)
 #   certs/rsa3072.{crt,key}          RSA-3072    (rsa3072.local)
