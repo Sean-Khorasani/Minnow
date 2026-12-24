@@ -569,6 +569,20 @@ static int apply_directive(Parser *ps, char **words, int n) {
             return parser_fail_at(ps, ps->line_no,
                                   "tls_early_data 1 is not supported "
                                   "(0-RTT is off by default)");
+    } else if (!strcmp(words[0], "early-hints")) {
+        if (n != 2 || (strcmp(words[1], "0") && strcmp(words[1], "1")))
+            return parser_fail_at(ps, ps->line_no,
+                                  "early-hints expects 0 or 1");
+        if (!strcmp(words[1], "1")) {
+            site->early_hints = 1;
+        }
+    } else if (!strcmp(words[0], "redirect")) {
+        if (n != 2 || !words[1][0])
+            return parser_fail_at(ps, ps->line_no,
+                                  "redirect expects a URL");
+        if (copy_string(site->redirect_url, sizeof(site->redirect_url), words[1]))
+            return parser_fail_at(ps, ps->line_no, "redirect URL is too long");
+        site->redirect_line = ps->line_no;
     } else if (!strcmp(words[0], "tls_ech_config") || !strcmp(words[0], "tls_ech_key")) {
         return parser_fail_at(ps, ps->line_no,
                               "%s (ECH) is not supported by this build",
