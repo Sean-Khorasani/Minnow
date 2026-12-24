@@ -72,14 +72,10 @@ static int parse_data(const char *payload, size_t plen,
     return 0;
 }
 
-/* --- HEADERS frame (0x1) ---
- * Flags: END_STREAM(0x1), END_HEADERS(0x4), PADDED(0x8), PRIORITY(0x20).
- * If PADDED: 1 byte pad_len then pad_len bytes of padding.
- * Header block fragment occupies the space between (priority if set) and padding.
- * For simplicity we expose the raw header block slice. */
 static int parse_headers(const char *payload, size_t plen,
                          uint8_t flags, const Hpack *hpack, H2Frame *out)
 {
+    (void)hpack;  /* unused for now */
     out->end_stream = head_bool(flags, 0x01);
     out->end_headers = head_bool(flags, 0x04);
     out->padded = head_bool(flags, 0x08);
@@ -115,8 +111,10 @@ static int parse_headers(const char *payload, size_t plen,
 static int parse_priority(const char *payload, size_t plen,
                           uint8_t flags, H2Frame *out)
 {
+    (void)flags;  /* unused for now */
     if (plen != 5) return -1; /* exactly 5 bytes */
     uint8_t exclusive = (uint8_t)payload[0] >> 7;
+    (void)exclusive;  /* unused for now */
     uint8_t weight = (uint8_t)payload[0] & 0x7F;
     out->setting_id = (uint16_t)weight;
     out->setting_value = (uint32_t)(unsigned char)payload[1]<<24 |
@@ -136,6 +134,7 @@ static int parse_priority(const char *payload, size_t plen,
 static int parse_rst_stream(const char *payload, size_t plen,
                             uint8_t flags, H2Frame *out)
 {
+    (void)flags;  /* unused for now */
     if (plen != 4) return -1;
     out->goaway_error = (uint32_t)(unsigned char)payload[0]<<24 |
                         (unsigned char)payload[1]<<16 |
@@ -157,6 +156,7 @@ static int parse_rst_stream(const char *payload, size_t plen,
 static int parse_settings(const char *payload, size_t plen,
                           uint8_t flags, struct H2Conn *h2, H2Frame *out)
 {
+    (void)h2;  /* unused for now */
     out->ack = head_bool(flags, H2_FLAG_ACK);
     if (out->ack) {
         if (plen != 0) return -1; /* ACK must have empty payload */
@@ -184,7 +184,7 @@ static int parse_settings(const char *payload, size_t plen,
 }
 
 /* --- PUSH_PROMISE (0x5) --- never sent server-side; ignore. */
-static int parse_push_promise(const char *payload, size_t plen,
+static int __attribute__((unused)) parse_push_promise(const char *payload, size_t plen,
                               uint8_t flags, struct H2Conn *h2, H2Frame *out)
 {
     (void)payload; (void)plen; (void)flags; (void)h2;
@@ -205,6 +205,7 @@ static int parse_push_promise(const char *payload, size_t plen,
 static int parse_ping(const char *payload, size_t plen,
                       uint8_t flags, struct H2Conn *h2, H2Frame *out)
 {
+    (void)flags; (void)h2;  /* unused for now */
     out->ack = head_bool(flags, H2_FLAG_ACK);
     if (!out->ack && plen != 8) {
         /* Non-ACK ping should have 8 bytes; reject if not. */
@@ -228,6 +229,7 @@ static int parse_ping(const char *payload, size_t plen,
 static int parse_goaway(const char *payload, size_t plen,
                         uint8_t flags, struct H2Conn *h2, H2Frame *out)
 {
+    (void)flags; (void)h2;  /* unused for now */
     if (plen < 8) return -1; /* last_stream_id(4) + error_code(4) */
     out->goaway_last_stream = ((uint32_t)(unsigned char)payload[0] << 24) |
                               ((uint32_t)(unsigned char)payload[1] << 16) |
@@ -252,6 +254,7 @@ static int parse_goaway(const char *payload, size_t plen,
 static int parse_window_update(const char *payload, size_t plen,
                                uint8_t flags, struct H2Conn *h2, H2Frame *out)
 {
+    (void)flags; (void)h2;  /* unused for now */
     if (plen != 4) return -1;
     uint32_t incr = ((uint32_t)(unsigned char)payload[0] & 0x7F) << 24 |
                     ((uint32_t)(unsigned char)payload[1] << 16) |
@@ -273,6 +276,7 @@ static int parse_window_update(const char *payload, size_t plen,
 static int parse_continuation(const char *payload, size_t plen,
                               uint8_t flags, const Hpack *hpack, struct H2Conn *h2, H2Frame *out)
 {
+    (void)flags; (void)hpack; (void)h2;  /* unused for now */
     out->end_headers = head_bool(flags, H2_FLAG_END_HEADERS);
     out->hdr_block = payload;
     out->hdr_block_len = plen;
