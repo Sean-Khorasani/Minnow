@@ -42,26 +42,32 @@ void mf_log_init(MfLogLevel level, MfLogFormat format, int to_stderr);
 void mf_log(MfLogLevel level, const char *fmt, ...)
     __attribute__((format (printf, 2, 3)));
 
-/* Log a completed HTTP request in Common Log Format (one line).
+/* Log a completed HTTP request (Combined Log Format by default).
+ *
+ * Common format:
+ *   client - - [timestamp] "METHOD target proto" status bytes
+ *          "referer" "user-agent" req_id=<req_id>
  *
  *   req_id    16-hex request identifier (or "-" if none)
- *   client    client IP address string
- *   ident     RFC 1413 identity (always "-")
- *   userid    authenticated user (always "-")
- *   timestamp [dd/Mon/yyyy:HH:mm:ss +/-ZZZZ]
- *   request   "METHOD /path HTTP/1.1"
+ *   client    client IP address string (first CLF field)
+ *   ident     RFC 1413 identity; always "-" (Minnow does not run ident)
+ *   userid    authenticated user; always "-" (no HTTP auth identity)
+ *   timestamp [dd/Mon/yyyy:HH:mm:ss +/-ZZZZ] in local time
+ *   request   "METHOD target proto" (quoted, with inner quotes escaped)
  *   status    HTTP status code
  *   bytes     response body bytes sent
- *   referer   Referer header (or "-")
- *   ua        User-Agent header (or "-")
+ *   referer   Referer header value (or "-" when absent)
+ *   user_agent User-Agent header value (or "-" when absent)
  *
- * When mf_log_format == MF_LOG_FORMAT_JSON, emits a single JSON object
- * instead with the same fields plus "req_id", "duration_us".
+ * Header values are length-delimited (they may point into the request
+ * buffer), escaped for log safety, and bounded. When mf_log_format ==
+ * MF_LOG_FORMAT_JSON, emits a single JSON object with the same fields
+ * instead ("req_id","client","method","target","proto","referer","ua").
  */
 void mf_log_request(const char *req_id, const char *client,
-                    const char *method, const char *target, const char *proto,
+                    Slice method, Slice target, const char *proto,
                     int status, uint64_t bytes,
-                    const char *referer, const char *ua,
+                    Slice referer, Slice user_agent,
                     unsigned site_level, unsigned site_format);
 
 /* Generate a unique request ID (16 hex chars + NUL) into out (>=17 bytes).
