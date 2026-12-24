@@ -54,7 +54,8 @@ the canary vhost overrides `log_format json`:
 
     tail -f /tmp/minnow/gateway.log
 
-A request to `stable.local` is logged in Common Log Format; a request to
+A request to `stable.local` is logged in Combined Log Format (client IP,
+actual `Referer`/`User-Agent`, trailing `req_id=`); a request to
 `canary.local` is logged as one JSON object per line.
 
 Runtime control is enabled on `/tmp/minnow-gateway-admin.sock` (workers=2;
