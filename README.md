@@ -374,6 +374,12 @@ table. Everything else per-site (root, index, server_name list,
 strict_host, routes, HTTP/2 settings, early_hints, redirect URL,
 log_level/log_format) may change and takes effect immediately.
 
+The swap propagates to every worker process: the admin command stores
+the config path and bumps a generation counter in the shared control
+block; each worker notices the change in its event loop, re-reads
+the config file and swaps its own copy (re-pointing its live
+connections' Site*/Cache* pointers, same site index).
+
 `tools/pause_test.py` is a manual smoke test for pause/resume/drain/quit
 against a server on `127.0.0.1:18091`.
 
