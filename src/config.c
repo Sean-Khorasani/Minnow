@@ -50,6 +50,7 @@ static void site_defaults(Site *site) {
     strcpy(site->tls_alpn, "http/1.1");
     site->tls_min_minor = 2;
     site->tls_tickets = 1;
+    site->tls_cert_compression = 0;
     site->http2 = 0;
     site->http2_max_streams = 0;
     site->http2_max_header_list = 0;
@@ -565,6 +566,15 @@ static int apply_directive(Parser *ps, char **words, int n) {
         site->tls_explicit |= MF_TLS_EXP_TICKETS;
         site->tls_tickets_line = ps->line_no;
         if (!site->tls_first_line) site->tls_first_line = ps->line_no;
+    } else if (!strcmp(words[0], "tls_cert_compression")) {
+        if (!site) site = &cfg->sites[0];
+        if (n != 2 || (strcmp(words[1], "0") && strcmp(words[1], "1")))
+            return parser_fail_at(ps, ps->line_no,
+                                  "tls_cert_compression expects 0 or 1");
+        site->tls_cert_compression = words[1][0] == '1' ? 1 : 0;
+        site->tls_explicit |= MF_TLS_EXP_CERT_COMP;
+        site->tls_cert_compression_line = ps->line_no;
+        if (!site->tls_first_line) site->tls_first_line = ps->line_no;
     } else if (!strcmp(words[0], "tls_cert_pq")) {
         if (!site) site = &cfg->sites[0];
         if (n != 2 || !words[1][0])
@@ -913,7 +923,8 @@ static int validate(Parser *ps) {
                                    MF_TLS_EXP_MIN_VER | MF_TLS_EXP_ALPN |
                                    MF_TLS_EXP_TICKETS | MF_TLS_EXP_CRL |
                                    MF_TLS_EXP_OCSP | MF_TLS_EXP_CERT_PQ |
-                                   MF_TLS_EXP_KEY_PQ)) &&
+                                   MF_TLS_EXP_KEY_PQ |
+                                   MF_TLS_EXP_CERT_COMP)) &&
             !site->tls_listen_count) {
             int line = site->tls_first_line;
             set_error(ps->error, ps->error_len, ps->path, line,
@@ -1160,6 +1171,7 @@ int config_load(const char *path, Config *cfg, char *error, size_t error_len) {
                 cfg->sites[cfg->site_count].tls_min_line = 0;
                 cfg->sites[cfg->site_count].tls_alpn_line = 0;
                 cfg->sites[cfg->site_count].tls_tickets_line = 0;
+                cfg->sites[cfg->site_count].tls_cert_compression_line = 0;
                 cfg->sites[cfg->site_count].tls_first_line = 0;
                 cfg->site_count++;
                 ps.cur = &cfg->sites[cfg->site_count - 1];
