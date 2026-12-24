@@ -603,6 +603,30 @@ static void dispatch_request(Conn *c) {
         return;
     }
 
+    /* 103 Early Hints: if site enables early-hints and request carries a
+     * Link header, respond with 103 Early Hints before the final response. */
+    if (c->site->early_hints) {
+        HttpHeaderIter iter;
+        http_header_iter_init(&c->req, c->in.data, &iter);
+        Slice name = {0}, value = {0};
+        while (http_header_next(&iter, &name, &value)) {
+            if (slice_ieq(name, "link") && value.n > 0) {
+                Buffer *out = &c->out;
+                buffer_free(out);
+                buffer_printf(out,
+                              "HTTP/1.1 103 Early Hints\r\n"
+                              "Link: %.*s\r\n"
+                              "\r\n",
+                              (int)value.n, value.p);
+                c->state = 2;
+                c->ctl_status = 103;
+                c->ctl_bytes = 0;
+                conn_update(c);
+                return;
+            }
+        }
+    }
+
     /* Name-based vhost routing: resolve the server block from
      * the Host header. HTTP/1.0 requests may omit Host, which is fine:
      * pick_site falls back to the default_server / first site. */
