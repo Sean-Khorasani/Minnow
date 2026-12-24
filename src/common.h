@@ -9,6 +9,7 @@
 #define MF_NAME_LEN 128
 #define MF_PATH_LEN 1024
 #define MF_MAX_SITES 32
+#define MF_MAX_DICT_RULES 4
 #define MF_MAX_NAMES 16
 
 typedef struct {
@@ -49,6 +50,13 @@ typedef struct {
 /* One server block. A flat config file is exactly one
  * implicit Site built from the global defaults. Per-site overrides live
  * here; per-connection decisions go through the Conn's site pointer. */
+/* RFC 9842 dictionary advertisement / negotiation rule (per site). */
+typedef struct {
+    char url[MF_PATH_LEN]; /* dictionary resource pathname (starts with '/') */
+    char match[256];       /* target URL glob pattern without regex metachars */
+    char id[1025];         /* optional RFC 9842 "id" (up to 1024 chars, "" = none) */
+} DictRule;
+
 typedef struct {
     Address listen[8];           /* unique plaintext TCP listen addresses */
     unsigned listen_count;
@@ -105,6 +113,8 @@ typedef struct {
     char gzip_types[512];        /* space-separated MIME types */
     int precompressed;           /* .br/.zst/.gz sidecars enabled */
     int prefer_precompressed;    /* prefer .gz sidecar over dynamic gzip */
+    DictRule dict_rules[MF_MAX_DICT_RULES];
+    unsigned dict_rule_count;      /* number of use_as_dictionary entries */
     size_t cache_bytes;
     size_t cache_file_max;
     unsigned cache_entries;
