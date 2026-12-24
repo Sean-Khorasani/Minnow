@@ -282,7 +282,7 @@ static const char *status_text(int status) {
     }
 }
 
-static void send_early_hint(Conn *c, const char *link, const char *resource) {
+static void __attribute__((unused)) send_early_hint(Conn *c, const char *link, const char *resource) {
     Buffer *out = &c->out;
     buffer_free(out);
     buffer_printf(out, "HTTP/1.1 103 Early Hints\r\n"
