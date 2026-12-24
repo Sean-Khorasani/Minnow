@@ -1,0 +1,81 @@
+#ifndef MF_LOGGING_H
+#define MF_LOGGING_H
+
+#include "common.h"
+#include "http.h"
+
+#include <stddef.h>
+
+/* Verbosity levels: higher = more verbose. Runtime-changeable via admin.
+ * Only messages with level <= mf_log_level are emitted. */
+typedef enum {
+    MF_LOG_SILENT = 0,   /* nothing at all */
+    MF_LOG_ERROR  = 1,   /* errors only */
+    MF_LOG_WARN   = 2,   /* warnings + errors */
+    MF_LOG_INFO   = 3,   /* informational + warnings + errors */
+    MF_LOG_DEBUG  = 4,   /* debug + everything */
+} MfLogLevel;
+
+/* Log output format. */
+typedef enum {
+    MF_LOG_FORMAT_COMMON = 0, /* Common Log Format style */
+    MF_LOG_FORMAT_JSON   = 1, /* structured JSON, one line per event */
+} MfLogFormat;
+
+/* Current process-wide log level (atomic, runtime-changeable via admin). */
+extern volatile MfLogLevel mf_log_level;
+
+/* Current process-wide log format. */
+extern volatile MfLogFormat mf_log_format;
+
+/* File descriptor for log output (stderr by default). */
+extern int mf_log_fd;
+
+/* Initialize logging: set default level/format, open log file if configured. */
+void mf_log_init(MfLogLevel level, MfLogFormat format, int to_stderr);
+
+/* Format and write a log message if level >= current verbosity.
+ * Each call performs a single write() of one complete line to mf_log_fd,
+ * so concurrent workers cannot interleave lines (as long as each line is
+ * smaller than PIPE_BUF, which is guaranteed on Linux for writes to a
+ * regular file or terminal). */
+void mf_log(MfLogLevel level, const char *fmt, ...)
+    __attribute__((format (printf, 2, 3)));
+
+/* Log a completed HTTP request in Common Log Format (one line).
+ *
+ *   req_id    16-hex request identifier (or "-" if none)
+ *   client    client IP address string
+ *   ident     RFC 1413 identity (always "-")
+ *   userid    authenticated user (always "-")
+ *   timestamp [dd/Mon/yyyy:HH:mm:ss +/-ZZZZ]
+ *   request   "METHOD /path HTTP/1.1"
+ *   status    HTTP status code
+ *   bytes     response body bytes sent
+ *   referer   Referer header (or "-")
+ *   ua        User-Agent header (or "-")
+ *
+ * When mf_log_format == MF_LOG_FORMAT_JSON, emits a single JSON object
+ * instead with the same fields plus "req_id", "duration_us".
+ */
+void mf_log_request(const char *req_id, const char *client,
+                    const char *method, const char *target, const char *proto,
+                    int status, uint64_t bytes,
+                    const char *referer, const char *ua);
+
+/* Generate a unique request ID (16 hex chars + NUL) into out (>=17 bytes).
+ * Combines a per-process atomic counter with the PID and a timestamp so
+ * IDs are unique across workers and restarts. Returns out. */
+const char *mf_req_id(char out[17]);
+
+/* Parse a log level name ("silent"|"error"|"warn"|"info"|"debug").
+ * Returns 0 on success, -1 on unknown name. */
+int mf_log_level_parse(const char *name, MfLogLevel *out);
+
+/* Return the string name of a log level. */
+const char *mf_log_level_name(MfLogLevel level);
+
+/* Parse a log format name ("common"|"json"). */
+int mf_log_format_parse(const char *name, MfLogFormat *out);
+
+#endif /* MF_LOGGING_H */
