@@ -1,4 +1,5 @@
 #include "hpack.h"
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -147,6 +148,62 @@ int hpack_add(Hpack *h, const char *name, const char *value) {
     h->dynamic_count++;
     return (int)(61 + h->dynamic_count);  /* 1-based index */
 }
+
+/* Decode an HPACK header block into HHeader array.
+ * Supports plain-text string literals with indexed names (no Huffman yet).
+ * Returns 0 on success with *outcount set, -1 on error.
+ * Output headers point at static_table memory (do not free out[i].name/value). */
+int hpack_decode(const Hpack *h, const char *data, size_t len,
+                 HHeader *out, size_t outcap, size_t *outcount) {
+    *outcount = 0;
+    size_t i = 0;
+    uint8_t idx;
+    while (i < len) {
+        uint8_t hdr = (uint8_t)data[i++];
+        if (hdr & 0x80) { /* Indexed Header Field: 1 TTTTTTTT */
+            idx = hdr & 0x7F; /* 7-bit index (1-60) */
+            if (idx == 0 || idx > 61) return -1; /* invalid */
+            idx--; /* to 0-based static */
+            if (*outcount >= outcap) return -1;
+            out[*outcount].name = h->static_table[idx].name;
+            out[*outcount].value = h->static_table[idx].value;
+            *outcount += 1;
+            continue;
+        }
+        if ((hdr & 0xF0) == 0x10) { /* Literal Header Field with Incremental Indexing: 0001xxxx */
+            uint8_t name_idx = hdr & 0x0F; /* 4-bit index (1-15) */
+            if (name_idx == 0 || name_idx > 61) return -1;
+            idx = name_idx - 1;
+            if (*outcount >= outcap) return -1;
+            out[*outcount].name = h->static_table[idx].name;
+            if (i >= len) return -1;
+            uint8_t val_len = (uint8_t)data[i++];
+            if (i + val_len > len) return -1;
+            for (size_t j = 0; j < val_len; j++) { i++; }
+            out[*outcount].value = (const char*)data + i;
+            *outcount += 1;
+            continue;
+        }
+        if ((hdr & 0xF0) == 0x00) { /* Literal Header Field without Indexing: 0000xxxx */
+            uint8_t name_idx = hdr & 0x0F;
+            if (name_idx == 0) return -1; /* New Name case: not yet supported */
+            if (name_idx > 15) return -1;
+            idx = name_idx - 1;
+            if (*outcount >= outcap) return -1;
+            out[*outcount].name = h->static_table[idx].name;
+            if (i >= len) return -1;
+            uint8_t val_len = (uint8_t)data[i++];
+            if (i + val_len > len) return -1;
+            for (size_t j = 0; j < val_len; j++) { i++; }
+            out[*outcount].value = (const char*)data + i;
+            *outcount += 1;
+            continue;
+        }
+        return -1; /* unrecognized header encoding */
+    }
+    return 0;
+}
+
 
 /* Validate HTTP/2 request pseudo-headers (RFC 9113 §8.3) */
 int hpack_validate_headers(const HHeader *headers, size_t count) {
