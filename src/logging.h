@@ -69,9 +69,13 @@ void mf_log_request(const char *req_id, const char *client,
                     Slice referer, Slice user_agent,
                     unsigned site_level, unsigned site_format);
 
+/* Re-seed the request-ID counter for the current process. Call after fork()
+ * so forked workers do not share the parent's initial counter value. */
+void mf_log_reseed(void);
+
 /* Generate a unique request ID (16 hex chars + NUL) into out (>=17 bytes).
- * Combines a per-process atomic counter with the PID and a timestamp so
- * IDs are unique across workers and restarts. Returns out. */
+ * Uses a per-process atomic counter seeded from time, PID and OS randomness
+ * so IDs are unique across workers and restarts. Returns out. */
 const char *mf_req_id(char out[17]);
 
 /* Parse a log level name ("silent"|"error"|"warn"|"info"|"debug").
