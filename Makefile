@@ -6,6 +6,7 @@
 #                             build against a non-system OpenSSL (e.g. 4.1.1)
 #   make test     run the test suite (needs node + python3 + openssl CLI)
 #   make run      build and run with minnow.conf
+#   make release  build/strip/smoke-test release variants and bundles
 #   make clean
 
 CC      ?= gcc
@@ -58,7 +59,7 @@ TARGET  := minnow
 CONF    := minnow.conf
 
 .PHONY: all clean test test-pq test-dsa test-codecs fuzz fuzz-libfuzzer \
-        fuzz-afl analyze test-qa bench perf stability bench-matrix compare run install FORCE
+        fuzz-afl analyze test-qa bench perf stability bench-matrix compare release run install FORCE
 
 all: $(TARGET)
 
@@ -151,6 +152,9 @@ bench-matrix:
 
 compare:
 	@python3 test/compare_probe.py ./$(TARGET)
+
+release:
+	@bash scripts/build_releases.sh
 
 # Standalone RFC 7541 HPACK + RFC 9113 frame codec unit tests (no TLS needed).
 test-codecs: test/test_hpack_h2 test/test_qpack test/test_http3 test/test_deflate test/test_simd test/test_memory test/test_uring test/test_gateway test/test_quic_recovery test/test_quic test/test_quic_crypto
