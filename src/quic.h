@@ -347,7 +347,7 @@ int quic_ack_build_frame(const QuicAckState *ack, uint8_t *out, size_t cap);
 
 /* --- Streams and flow control (RFC 9000 §2.1, §4) --- */
 
-#define QUIC_MAX_STREAMS 32
+#define QUIC_MAX_STREAMS 64
 
 typedef struct {
     uint64_t id;
