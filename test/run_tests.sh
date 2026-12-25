@@ -2384,6 +2384,34 @@ if [ "$LOGP_PASSES" -lt 8 ]; then
     bad "logging_probe emitted too few passing checks ($LOGP_PASSES)"
 fi
 
+# --- Privilege drop, chroot, pid file and systemd notify --------------------
+echo
+echo "--- Operational hardening: user/group, chroot, pid_file, systemd notify ---"
+OPS_RC=0
+OPS_OUT=$(python3 test/ops_probe.py "$WS" 2>$TMP/opsprobe.err) || OPS_RC=$?
+OPS_PASSES=0
+OPS_FAILS=0
+while IFS= read -r oline; do
+    case "$oline" in
+        OPS-PASS\ *)
+            ok "ops: ${oline#OPS-PASS }"
+            OPS_PASSES=$((OPS_PASSES + 1))
+            ;;
+        OPS-FAIL\ *)
+            bad "ops: ${oline#OPS-FAIL }"
+            OPS_FAILS=$((OPS_FAILS + 1))
+            ;;
+    esac
+done <<EOF
+$OPS_OUT
+EOF
+if [ "$OPS_RC" -ne 0 ] && [ "$OPS_FAILS" -eq 0 ]; then
+    bad "ops_probe exited rc=$OPS_RC ($(head -2 $TMP/opsprobe.err))"
+fi
+if [ "$OPS_PASSES" -lt 10 ]; then
+    bad "ops_probe emitted too few passing checks ($OPS_PASSES)"
+fi
+
 # --- QUIC over UDP: quic_listen, Version Negotiation, Retry, Alt-Svc ----
 echo
 echo "--- QUIC over UDP (quic_listen, Retry/VN, Alt-Svc) ---"
