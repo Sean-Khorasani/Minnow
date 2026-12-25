@@ -244,6 +244,7 @@ typedef struct {
     unsigned max_connections;
     int admin_listen;              /* runtime control: 1 enabled (default) */
     char admin_path[MF_PATH_LEN]; /* "" = default /tmp/mfws-admin-<uid>.sock */
+    char log_file[MF_PATH_LEN];   /* "" = stderr; O_APPEND log destination */
     Site sites[MF_MAX_SITES];
     unsigned site_count;
     unsigned site_implicit;      /* flat file: sites[] is one implicit site */
