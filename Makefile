@@ -57,7 +57,8 @@ LINK_OBJS := $(filter-out src/crypto/%,$(OBJS)) $(CRYPTO_LINK_OBJS)
 TARGET  := webserver
 CONF    := webserver.conf
 
-.PHONY: all clean test test-pq test-dsa test-codecs fuzz run install FORCE
+.PHONY: all clean test test-pq test-dsa test-codecs fuzz fuzz-libfuzzer \
+        fuzz-afl analyze test-qa bench compare run install FORCE
 
 all: $(TARGET)
 
@@ -75,7 +76,7 @@ MBEDTLS_PATCHES := $(wildcard $(MBEDTLS_DIR)/patches/*.patch)
 $(MBEDTLS_A): $(MBEDTLS_DIR)/Makefile $(MBEDTLS_PATCHES) $(MBEDTLS_DIR)/entropy_alt.c $(wildcard $(MBEDTLS_DIR)/library/*.c $(MBEDTLS_DIR)/library/*.h $(MBEDTLS_DIR)/include/mbedtls/*.h)
 	$(MAKE) -C $(MBEDTLS_DIR)
 
-src/%.o: src/%.c src/common.h src/http.h src/util.h src/backend.h src/cache.h src/ws.h src/sha1.h src/tls_api.h src/logging.h src/hpack.h src/http2.h src/deflate.h
+src/%.o: src/%.c src/common.h src/http.h src/util.h src/backend.h src/cache.h src/ws.h src/sha1.h src/sha256.h src/gateway.h src/tls_api.h src/logging.h src/hpack.h src/http2.h src/deflate.h
 	$(CC) $(CFLAGS) -Isrc -c $< -o $@
 
 src/tls/%.o: src/tls/%.c src/tls_api.h src/common.h $(TLS_STAMP)
@@ -91,14 +92,56 @@ test: $(TARGET)
 	@sh test/run_tests.sh ./$(TARGET) ./$(CONF)
 
 # Fuzz-lite harness (random + seed-mutated parser stress, ASan/UBSan if available).
-test/fuzz_lite: test/fuzz_lite.c src/http.c src/hpack.c src/http2.c src/qpack.c src/http3.c src/quic.c src/quic_recovery.c src/util.c src/simd.c src/header_end_x86_64.S $(TLS_SRC) $(MBEDTLS_A)
-	$(CC) $(CFLAGS) -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer $(TLS_CFLAGS) -Isrc -Isrc/tls -o $@ test/fuzz_lite.c src/http.c src/hpack.c src/http2.c src/qpack.c src/http3.c src/quic.c src/quic_recovery.c src/util.c src/simd.c src/header_end_x86_64.S $(filter src/tls/quic_tls_%.c,$(TLS_SRC)) $(TLS_LIBS) -lpthread
+test/fuzz_lite: test/fuzz_lite.c src/http.c src/hpack.c src/http2.c src/qpack.c src/http3.c src/quic.c src/quic_recovery.c src/gateway.c src/sha256.c src/util.c src/simd.c src/header_end_x86_64.S $(TLS_SRC) $(MBEDTLS_A)
+	$(CC) $(CFLAGS) -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer $(TLS_CFLAGS) -Isrc -Isrc/tls -o $@ test/fuzz_lite.c src/http.c src/hpack.c src/http2.c src/qpack.c src/http3.c src/quic.c src/quic_recovery.c src/gateway.c src/sha256.c src/util.c src/simd.c src/header_end_x86_64.S $(filter src/tls/quic_tls_%.c,$(TLS_SRC)) $(TLS_LIBS) -lpthread
 
 fuzz: test/fuzz_lite
 	./test/fuzz_lite
 
+# libFuzzer / AFL++ targets (clang's libFuzzer runtime or AFL++ compiler).
+FUZZ_CLANG ?= clang
+FUZZ_SRCS := test/fuzz_target.c src/http.c src/hpack.c src/http2.c src/qpack.c \
+             src/http3.c src/quic.c src/quic_recovery.c src/gateway.c \
+             src/sha256.c src/util.c src/simd.c src/header_end_x86_64.S
+FUZZ_SECONDS ?= 10
+test/fuzz_target: $(FUZZ_SRCS) src/tls/quic_tls.h $(TLS_SRC) $(MBEDTLS_A)
+	$(FUZZ_CLANG) -O1 -g -fsanitize=fuzzer,address,undefined \
+		-fno-omit-frame-pointer $(TLS_CFLAGS) -I$(MBEDTLS_DIR)/include -Isrc -Isrc/tls \
+		-o $@ $(FUZZ_SRCS) $(filter src/tls/quic_tls_%.c,$(TLS_SRC)) \
+		$(TLS_LIBS) -lpthread
+
+fuzz-libfuzzer: test/fuzz_target
+	@mkdir -p /tmp/minnow-libfuzzer-corpus
+	./test/fuzz_target -max_total_time=$(FUZZ_SECONDS) \
+		-print_final_stats=1 -artifact_prefix=/tmp/minnow-libfuzzer-corpus/ \
+		/tmp/minnow-libfuzzer-corpus
+
+test/fuzz_target_afl: $(FUZZ_SRCS) src/tls/quic_tls.h
+	@if ! command -v afl-clang-fast >/dev/null 2>&1; then \
+		echo "AFL++ (afl-clang-fast) not installed; install AFL++ or use make fuzz-libfuzzer"; \
+		exit 1; \
+	fi
+	AFL_USE_ASAN=1 afl-clang-fast -O1 -g -DMF_AFL_DRIVER $(TLS_CFLAGS) -I$(MBEDTLS_DIR)/include \
+		-Isrc -Isrc/tls -o $@ $(FUZZ_SRCS) \
+		$(filter src/tls/quic_tls_%.c,$(TLS_SRC)) $(TLS_LIBS) -lpthread
+
+fuzz-afl: test/fuzz_target_afl
+	@echo "AFL target built: ./test/fuzz_target_afl (run with afl-fuzz -i corpus -o out ./test/fuzz_target_afl)"
+
+analyze:
+	@sh test/static_analysis.sh
+
+test-qa:
+	@sh test/run_qa.sh ./$(TARGET)
+
+bench:
+	@python3 test/bench_probe.py ./$(TARGET)
+
+compare:
+	@python3 test/compare_probe.py ./$(TARGET)
+
 # Standalone RFC 7541 HPACK + RFC 9113 frame codec unit tests (no TLS needed).
-test-codecs: test/test_hpack_h2 test/test_qpack test/test_http3 test/test_deflate test/test_simd test/test_memory test/test_uring test/test_quic_recovery test/test_quic test/test_quic_crypto
+test-codecs: test/test_hpack_h2 test/test_qpack test/test_http3 test/test_deflate test/test_simd test/test_memory test/test_uring test/test_gateway test/test_quic_recovery test/test_quic test/test_quic_crypto
 	./test/test_hpack_h2
 	./test/test_qpack
 	./test/test_http3
@@ -106,6 +149,7 @@ test-codecs: test/test_hpack_h2 test/test_qpack test/test_http3 test/test_deflat
 	./test/test_simd
 	./test/test_memory
 	./test/test_uring
+	./test/test_gateway
 	./test/test_quic_recovery
 	./test/test_quic
 	./test/test_quic_crypto
@@ -130,6 +174,9 @@ test/test_memory: test/test_memory.c src/slab.c src/slab.h src/pool.c src/pool.h
 
 test/test_uring: test/test_uring.c src/uring.c src/uring.h
 	$(CC) $(CFLAGS) -Isrc -o $@ test/test_uring.c src/uring.c
+
+test/test_gateway: test/test_gateway.c src/gateway.c src/gateway.h src/sha256.c src/sha256.h src/util.c src/util.h src/common.h
+	$(CC) $(CFLAGS) -Isrc -o $@ test/test_gateway.c src/gateway.c src/sha256.c src/util.c
 
 test/test_quic_recovery: test/test_quic_recovery.c src/quic_recovery.c src/quic_recovery.h
 	$(CC) $(CFLAGS) -Isrc -o $@ test/test_quic_recovery.c src/quic_recovery.c
@@ -167,5 +214,5 @@ install: $(TARGET)
 	install -m 644 $(CONF) $(DESTDIR)$(PREFIX)/etc/$(TARGET)/$(CONF)
 
 clean:
-	rm -f $(OBJS) src/tls/tls_mbedtls.o src/tls/tls_openssl.o src/header_end_x86_64.o test/pq/test_pq test/pq/test_dsa test/test_hpack_h2 test/test_qpack test/test_http3 test/test_deflate test/test_quic_recovery test/test_quic test/test_quic_crypto test/fuzz_lite test/test_memory test/test_uring test/test_simd $(TARGET) $(TLS_STAMP)
+	rm -f $(OBJS) src/tls/tls_mbedtls.o src/tls/tls_openssl.o src/header_end_x86_64.o test/pq/test_pq test/pq/test_dsa test/test_hpack_h2 test/test_qpack test/test_http3 test/test_deflate test/test_quic_recovery test/test_quic test/test_quic_crypto test/fuzz_lite test/fuzz_target test/fuzz_target_afl test/test_memory test/test_uring test/test_simd test/test_gateway $(TARGET) $(TLS_STAMP)
 	$(MAKE) -C $(MBEDTLS_DIR) clean
