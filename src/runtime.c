@@ -651,10 +651,11 @@ static void admin_event(AdminConn *a) {
         break; /* EAGAIN/EWOULDBLOCK or error */
     }
     for (;;) {
-        char *nl;
+        char *nl = NULL;
         char line[512];
         size_t len, rem;
-        nl = memchr(a->in.data, '\n', a->in.len);
+        if (a->in.data && a->in.len)
+            nl = memchr(a->in.data, '\n', a->in.len);
         if (!nl) {
             if (a->in.len >= sizeof(line) - 1) { admin_close(a); return; }
             break;
