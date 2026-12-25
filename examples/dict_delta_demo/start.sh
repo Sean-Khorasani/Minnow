@@ -14,8 +14,8 @@ SITE="$RUN_DIR/site"
 LOG="$RUN_DIR/server.log"
 HTTP_PORT=${DICT_DEMO_PORT:-8098}
 
-if [ ! -x "$ROOT/webserver" ]; then
-    echo "building webserver..."
+if [ ! -x "$ROOT/minnow" ]; then
+    echo "building minnow..."
     make -C "$ROOT" >/dev/null
 fi
 
@@ -39,7 +39,7 @@ PYEOF
 
 python3 "$HERE/make_sidecars.py" "$SITE/dict/app-v1.js" "$SITE/app/app-v2.js"
 
-cat > "$RUN_DIR/webserver.conf" <<EOF
+cat > "$RUN_DIR/minnow.conf" <<EOF
 workers 1
 admin_listen none
 log_level info
@@ -59,7 +59,7 @@ printf '<html><body><h1>RFC 9842 dictionary delta demo</h1><p>See probe.py</p></
 
 fuser -k "$HTTP_PORT"/tcp >/dev/null 2>&1 || true
 sleep 0.3
-setsid nohup "$ROOT/webserver" "$RUN_DIR/webserver.conf" >"$LOG" 2>&1 </dev/null &
+setsid nohup "$ROOT/minnow" "$RUN_DIR/minnow.conf" >"$LOG" 2>&1 </dev/null &
 
 i=0
 while [ "$i" -lt 40 ]; do
