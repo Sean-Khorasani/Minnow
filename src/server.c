@@ -140,6 +140,8 @@ struct Conn {
     Cache *cache;           /* the site's cache instance */
     int is_h2;              /* 1 = HTTP/2 connection (ALPN h2 or prior-knowledge) */
     H2Session *h2s;          /* HTTP/2 stream session (when is_h2) */
+    Conn *h2_parent;        /* parent HTTP/2 connection for per-stream request ctx */
+    H2Stream *h2_stream;     /* HTTP/2 stream owned by this request ctx */
     int listener;           /* index into listeners[]; -1 until accept */
     int be_fd;             /* backend socket; -1 when none */
     int be_ep_done;        /* be_fd registered with epoll? */
@@ -244,6 +246,7 @@ static const Site *pick_site(const Listener *listener, Slice host,
                              const Site *prefer);
 static int site_rejects_host(const Site *site, Slice host);
 static void handle_tls_progress(Conn *c, int can_read);
+static void h2_sweep_stream(Conn *c);
 static int setup_tls_for(const Config *conf, MfTlsContext **ctx_out,
                           const MfTlsCapability **cap_out, int verbose);
 
@@ -426,16 +429,10 @@ static void dl_sweep(void) {
         Conn *next = c->dl_next;
         if (c->deadline && c->deadline <= now && !c->closing) {
             if (c->is_h2) {
-                if (c->state == 1 && c->backend) {
-                    if (c->backend) backend_destroy(c->backend);
-                    c->backend = NULL;
-                    c->be_fd = -1;
-                    c->be_ep_done = 0;
-                    send_error(c, 504);
-                    h2_run(c);
-                } else {
+                if (c->h2_stream)
+                    h2_sweep_stream(c);
+                else
                     conn_close(c);
-                }
                 continue;
             }
             if (c->state == 3) {
@@ -842,6 +839,12 @@ static void conn_update(Conn *c) {
     struct epoll_event ev;
     uint32_t events = EPOLLERR | EPOLLHUP;
     if (c->closing || c->fake) return;
+    if (c->h2_stream) {
+        /* Per-stream HTTP/2 request context: the parent connection owns the
+         * client fd and epoll registration; h2_run drives this stream. */
+        ctl_sync_conn(c);
+        return;
+    }
     if (c->state == 2)
         dl_set(c, now_ms() +
                    (uint64_t)(c->site ? c->site->send_timeout : 60u) * 1000u);
@@ -2473,6 +2476,16 @@ struct H2Stream {
     size_t out_body_off;
     Buffer trailers_raw;     /* HTTP/1-style trailer lines for proxy upstream */
     Conn *conn;              /* owning connection for callbacks */
+    /* Per-stream request/response execution state (one rc Conn per active stream). */
+    Conn *rc;                /* per-stream request context (NULL when idle) */
+    int resp_started;       /* response HEADERS emitted */
+    int active_eof;         /* static response body fully queued */
+    int active_body_done;   /* body fully queued to DATA frames */
+    int sse_hdr_sent;       /* streaming response head emitted */
+    size_t body_sent;       /* DATA octets framed for this stream */
+    Buffer active_body;
+    size_t active_body_off;
+    Buffer sse_buf;
 };
 
 struct H2Session {
@@ -2493,17 +2506,6 @@ struct H2Session {
     int close_after_flush;   /* GOAWAY sent or fatal close pending */
     int end_sent;            /* active stream END_STREAM emitted */
     int run_again;           /* READY streams remain for next tick */
-
-    /* Active request on Conn */
-    H2Stream *active;
-    int active_resp_started;
-    int active_eof;
-    int active_body_done;
-    int sse_hdr_sent;
-    size_t body_sent;        /* DATA octets framed for active stream */
-    Buffer active_body;
-    size_t active_body_off;
-    Buffer sse_buf;          /* initial HTTP/1 streaming response head */
 
     /* Abuse counters */
     unsigned rst_count;
@@ -2527,8 +2529,27 @@ static HpackField h2_mkcstr(const char *n, const char *v, int no_index) {
     return h2_mkfield(n, strlen(n), v, strlen(v), no_index);
 }
 
+/* Frees a per-stream HTTP/2 request context into the epoll-batch reap list
+ * (it may still be referenced by a pending backend event in this batch). */
+static void h2_free_rc(Conn *rc) {
+    if (!rc || rc->closing) return;
+    rc->closing = 1;
+    dl_clear(rc);
+    if (rc->backend) { backend_destroy(rc->backend); rc->backend = NULL; }
+    if (rc->entry) { cache_release(rc->cache, rc->entry); rc->entry = NULL; }
+    if (rc->ws) { ws_destroy(rc->ws); rc->ws = NULL; }
+    if (rc->tls) { mf_tls_conn_destroy(rc->tls); rc->tls = NULL; }
+    buffer_free(&rc->in);
+    buffer_free(&rc->out);
+    buffer_free(&rc->early);
+    buffer_free(&rc->gw_req_headers);
+    rc->dl_next = reap_head;
+    reap_head = rc;
+}
+
 static void h2_stream_free_fields(H2Stream *st) {
     if (!st) return;
+    if (st->rc) { h2_free_rc(st->rc); st->rc = NULL; }
     hpack_headers_free(st->hdrs, st->hdr_count);
     free(st->hdrs);
     st->hdrs = NULL;
@@ -2537,6 +2558,8 @@ static void h2_stream_free_fields(H2Stream *st) {
     buffer_free(&st->body);
     buffer_free(&st->out_body);
     buffer_free(&st->trailers_raw);
+    buffer_free(&st->active_body);
+    buffer_free(&st->sse_buf);
     if (st->ws) {
         if (st->conn && st->ws_ep_done)
             epoll_ctl(ep_fd, EPOLL_CTL_DEL, ws_fd(st->ws), NULL);
@@ -2565,8 +2588,6 @@ static void h2_session_destroy(H2Session *s) {
     if (s->fr) http2_conn_destroy(s->fr);
     buffer_free(&s->in);
     buffer_free(&s->out);
-    buffer_free(&s->active_body);
-    buffer_free(&s->sse_buf);
     free(s);
 }
 
@@ -2670,8 +2691,9 @@ static void h2_send_rst_raw(H2Session *s, uint32_t stream_id, uint32_t code) {
     http2_pack_rst_stream(&s->out, stream_id, code);
 }
 
+/* Resets the request state of a per-stream Conn (does not touch H2Session or
+ * H2Stream state). The caller releases the stream separately. */
 static void h2_reset_conn_request(Conn *c, int log_and_stat) {
-    H2Session *s = c->h2s;
     Backend *backend = c->backend;
     CacheEntry *entry = c->entry;
     if (log_and_stat && c->req_id[0]) {
@@ -2706,26 +2728,36 @@ static void h2_reset_conn_request(Conn *c, int log_and_stat) {
     c->early.len = 0;
     c->in.len = 0;
     memset(&c->req, 0, sizeof(c->req));
+}
 
-    s->active = NULL;
-    s->active_resp_started = 0;
-    s->active_eof = 0;
-    s->active_body_done = 0;
-    s->sse_hdr_sent = 0;
-    s->end_sent = 0;
-    s->body_sent = 0;
-    s->active_body.len = 0;
-    s->active_body_off = 0;
-    s->sse_buf.len = 0;
+/* Releases a request Conn and its stream. If log_and_stat is set the request
+ * is logged/counted before cleanup. */
+static void h2_finish_stream_ctx(Conn *rc, int log_and_stat) {
+    H2Stream *st;
+    Conn *pc;
+    if (!rc) return;
+    st = rc->h2_stream;
+    pc = rc->h2_parent;
+    if (st && log_and_stat && st->body_sent && rc->ctl_status)
+        rc->ctl_bytes = (uint64_t)st->body_sent;
+    h2_reset_conn_request(rc, log_and_stat);
+    rc->h2_stream = NULL;
+    if (st) st->rc = NULL;
+    h2_free_rc(rc);
+    if (st && pc && pc->h2s) h2_release_stream(pc, st);
 }
 
 static void h2_stream_error(Conn *c, H2Stream *st, uint32_t code) {
     H2Session *s = c->h2s;
     uint32_t id = st ? st->id : 0;
-    if (st && s->active == st) {
-        h2_reset_conn_request(c, 0); /* aborts active Conn work */
-        h2_release_stream(c, st);
-    } else {
+    if (st) {
+        Conn *rc = st->rc;
+        if (rc) {
+            st->rc = NULL;
+            rc->h2_stream = NULL;
+            h2_reset_conn_request(rc, 0);
+            h2_free_rc(rc);
+        }
         h2_release_stream(c, st);
     }
     h2_send_rst_raw(s, id, code);
@@ -2747,10 +2779,15 @@ static void h2_status_head_end_stream(Conn *c, H2Stream *st, int status) {
 
 static void h2_reject_preactive(Conn *c, H2Stream *st, int http_status,
                                 uint32_t h2_code) {
-    int was_active = (c->h2s->active == st);
+    Conn *rc = st ? st->rc : NULL;
+    if (rc) {
+        st->rc = NULL;
+        rc->h2_stream = NULL;
+        h2_reset_conn_request(rc, 0);
+        h2_free_rc(rc);
+    }
     if (http_status) h2_status_head_end_stream(c, st, http_status);
     else h2_send_rst_raw(c->h2s, st->id, h2_code);
-    if (was_active) h2_reset_conn_request(c, 0);
     h2_release_stream(c, st);
 }
 
@@ -2807,7 +2844,7 @@ static int header_name_skipped_h2(Slice name) {
 static int h2_emit_http1_headers(Conn *c, const char *data, size_t hdr_len,
                                  int end_stream) {
     H2Session *s = c->h2s;
-    H2Stream *st = s->active;
+    H2Stream *st = c->h2_stream;
     HpackField fields[H2_MAX_HDR_FIELDS + 2];
     char lnames[H2_MAX_HDR_FIELDS][64];
     char status_str[16];
@@ -2851,16 +2888,17 @@ static int h2_emit_http1_headers(Conn *c, const char *data, size_t hdr_len,
         fields[n++] = h2_mkfield("x-request-id", 11, c->req_id, kl, 0);
     }
     if (h2_pack_fields(s, st->id, end_stream, fields, n)) return -1;
-    s->active_resp_started = 1;
+    st->resp_started = 1;
     return 0;
 }
 
 /* Emit informational 103 Early Hints for the active HTTP/2 request. */
 static void h2_emit_early_hints(Conn *c) {
     H2Session *s = c->h2s;
+    H2Stream *st = c->h2_stream;
     HpackField fields[H2_MAX_HDR_FIELDS];
     size_t n = 1, i;
-    if (!s || !s->active || c->is_h2 == 0) return;
+    if (!s || !st || c->is_h2 == 0) return;
     fields[0] = h2_mkcstr(":status", "103", 0);
     if (c->site->early_hint_count) {
         for (i = 0; i < c->site->early_hint_count && n < H2_MAX_HDR_FIELDS; i++)
@@ -2879,17 +2917,17 @@ static void h2_emit_early_hints(Conn *c) {
         }
     }
     if (n > 1) {
-        h2_pack_fields(s, s->active->id, 0, fields, n);
-        h2_flush_socket(c);
+        h2_pack_fields(s, st->id, 0, fields, n);
+        h2_flush_socket(c->h2_parent ? c->h2_parent : c);
     }
 }
 
 static void h2_pump_active_body(Conn *c) {
     H2Session *s = c->h2s;
-    H2Stream *st = s->active;
-    if (!st || s->end_sent) return;
-    while (s->active_body_off < s->active_body.len) {
-        size_t avail = s->active_body.len - s->active_body_off;
+    H2Stream *st = c->h2_stream;
+    if (!st || st->end_sent) return;
+    while (st->active_body_off < st->active_body.len) {
+        size_t avail = st->active_body.len - st->active_body_off;
         int64_t cw = (int64_t)s->fr->connection_window;
         int64_t sw = st->send_window;
         size_t n = avail;
@@ -2898,30 +2936,22 @@ static void h2_pump_active_body(Conn *c) {
         if ((int64_t)n > cw) n = (size_t)cw;
         if ((int64_t)n > sw) n = (size_t)sw;
         if (http2_pack_frame(&s->out, H2_FRAME_DATA, 0, st->id,
-                             s->active_body.data + s->active_body_off, n))
+                             st->active_body.data + st->active_body_off, n))
             break;
-        s->active_body_off += n;
+        st->active_body_off += n;
         s->fr->connection_window -= (uint32_t)n;
         st->send_window -= (int64_t)n;
-        s->body_sent += n;
+        st->body_sent += n;
     }
-    c->ctl_bytes = (uint64_t)s->body_sent;
-    if (s->active_body_done &&
-        s->active_body_off >= s->active_body.len && !s->end_sent) {
+    c->ctl_bytes = (uint64_t)st->body_sent;
+    if (st->active_body_done &&
+        st->active_body_off >= st->active_body.len && !st->end_sent) {
         /* Flow-controlled DATA carrying END_STREAM (empty is legal). */
         http2_pack_frame(&s->out, H2_FRAME_DATA, H2_FLAG_END_STREAM,
                          st->id, NULL, 0);
-        s->end_sent = 1;
-        c->ctl_bytes = (uint64_t)s->body_sent;
+        st->end_sent = 1;
+        c->ctl_bytes = (uint64_t)st->body_sent;
     }
-}
-
-static void h2_complete_active(Conn *c) {
-    H2Stream *st = c->h2s->active;
-    if (!st) return;
-    c->ctl_bytes = (uint64_t)c->h2s->body_sent;
-    h2_reset_conn_request(c, 1);
-    h2_release_stream(c, st);
 }
 
 /* ---- RFC 8441 Extended CONNECT WebSocket tunnels over HTTP/2 ---- */
@@ -3024,12 +3054,49 @@ static int h2_pump_ws_stream(Conn *c, H2Stream *st) {
     return 0;
 }
 
+static const Site *h2_stream_site(Conn *pc, H2Stream *st) {
+    const char *auth = NULL;
+    size_t auth_len = 0, n, i;
+    char host[MF_NAME_LEN];
+    for (i = 0; i < st->hdr_count; i++) {
+        if (st->hdrs[i].name_len == 10 &&
+            !memcmp(st->hdrs[i].name, ":authority", 10)) {
+            auth = st->hdrs[i].value;
+            auth_len = st->hdrs[i].value_len;
+            break;
+        }
+        if (st->hdrs[i].name_len == 4 &&
+            !memcmp(st->hdrs[i].name, "host", 4)) {
+            auth = st->hdrs[i].value;
+            auth_len = st->hdrs[i].value_len;
+        }
+    }
+    if (!auth || !auth_len) return pc->site;
+    n = auth_len;
+    if (auth[0] == '[') {
+        const char *e = memchr(auth, ']', n);
+        if (e) { auth++; n = (size_t)(e - auth); }
+    } else {
+        const char *colon = memchr(auth, ':', n);
+        if (colon) n = (size_t)(colon - auth);
+    }
+    if (n >= sizeof(host)) n = sizeof(host) - 1;
+    for (i = 0; i < n; i++) {
+        char ch = auth[i];
+        if (ch >= 'A' && ch <= 'Z') ch = (char)(ch + 32);
+        host[i] = ch;
+    }
+    host[n] = 0;
+    return pick_site(&listeners[pc->listener], (Slice){host, n}, pc->site);
+}
+
 static void h2_start_ws_tunnel(Conn *c, H2Stream *st) {
     const char *tp = NULL;
     size_t tn = 0, i;
     char path[MF_PATH_LEN];
     Slice query = {NULL, 0};
     Route *route;
+    const Site *stream_site;
     int stt = 0;
     WsTunnel *ws;
 
@@ -3042,7 +3109,8 @@ static void h2_start_ws_tunnel(Conn *c, H2Stream *st) {
     }
     if (!tp || http_decode_path((Slice){tp, tn}, path, sizeof(path), &query))
         { h2_reject_preactive(c, st, 400, 0); return; }
-    route = config_route(c->site, path);
+    stream_site = h2_stream_site(c, st);
+    route = config_route(stream_site, path);
     if (!route || route->type != ROUTE_WS)
         { h2_reject_preactive(c, st, 404, 0); return; }
     st->conn = c;
@@ -3073,26 +3141,27 @@ static void h2_ws_backend_event(Conn *c, H2Stream *st, uint32_t evts) {
 
 static ssize_t h2_stream_sink_write(Conn *c, const char *data, size_t len) {
     H2Session *s = c->h2s;
+    H2Stream *st = c->h2_stream;
     size_t queued;
-    if (!s || !s->active || c->closing) return -1;
-    queued = s->active_body.len - s->active_body_off;
+    if (!s || !st || c->closing) return -1;
+    queued = st->active_body.len - st->active_body_off;
     if (queued >= H2_MAX_BODY_QUEUE) return 0; /* backpressure to proxy */
-    if (!s->sse_hdr_sent) {
-        if (buffer_append(&s->sse_buf, data, len)) return -1;
+    if (!st->sse_hdr_sent) {
+        if (buffer_append(&st->sse_buf, data, len)) return -1;
         {
-            ptrdiff_t hl = mf_header_end_c(s->sse_buf.data, s->sse_buf.len);
+            ptrdiff_t hl = mf_header_end_c(st->sse_buf.data, st->sse_buf.len);
             if (hl < 0) return (ssize_t)len; /* accumulate response head */
-            if (h2_emit_http1_headers(c, s->sse_buf.data, (size_t)hl, 0)) return -1;
-            s->sse_hdr_sent = 1;
-            if ((size_t)hl < s->sse_buf.len) {
-                size_t rem = s->sse_buf.len - (size_t)hl;
-                if (buffer_append(&s->active_body,
-                                  s->sse_buf.data + hl, rem)) return -1;
+            if (h2_emit_http1_headers(c, st->sse_buf.data, (size_t)hl, 0)) return -1;
+            st->sse_hdr_sent = 1;
+            if ((size_t)hl < st->sse_buf.len) {
+                size_t rem = st->sse_buf.len - (size_t)hl;
+                if (buffer_append(&st->active_body,
+                                  st->sse_buf.data + hl, rem)) return -1;
             }
-            s->sse_buf.len = 0;
+            st->sse_buf.len = 0;
         }
     } else {
-        if (buffer_append(&s->active_body, data, len)) return -1;
+        if (buffer_append(&st->active_body, data, len)) return -1;
     }
     h2_pump_active_body(c);
     return (ssize_t)len;
@@ -3373,15 +3442,20 @@ static void h2_consume_input(Conn *c) {
                 size_t step = H2_FRAME_HEADER_LEN + (size_t)raw_len;
                 H2Stream *st = h2_find_stream(s, s->fr->err_stream_id);
                 off += step <= avail ? step : avail;
-                if (st && s->active == st) {
-                    uint32_t errc = s->fr->last_error;
-                    h2_reset_conn_request(c, 0);
+                if (st) {
+                    Conn *rc = st->rc;
+                    if (rc) {
+                        st->rc = NULL;
+                        rc->h2_stream = NULL;
+                        h2_reset_conn_request(rc, 0);
+                        h2_free_rc(rc);
+                    }
+                    h2_send_rst_raw(s, s->fr->err_stream_id,
+                                    s->fr->last_error);
                     h2_release_stream(c, st);
-                    h2_send_rst_raw(s, s->fr->err_stream_id, errc);
                 } else {
                     h2_send_rst_raw(s, s->fr->err_stream_id,
                                     s->fr->last_error);
-                    if (st) h2_release_stream(c, st);
                 }
                 s->fr->err_is_stream = 0;
                 continue;
@@ -3416,11 +3490,13 @@ static void h2_consume_input(Conn *c) {
         case H2_FRAME_WINDOW_UPDATE:
             if (f.stream_id == 0) {
                 size_t wi;
-                h2_pump_active_body(c);
-                for (wi = 0; wi < s->slot_cap; wi++)
+                for (wi = 0; wi < s->slot_cap; wi++) {
+                    if (s->slots[wi].used && s->slots[wi].rc)
+                        h2_pump_active_body(s->slots[wi].rc);
                     if (s->slots[wi].used && s->slots[wi].is_ws &&
                         s->slots[wi].state == H2ST_TUNNEL)
                         h2_pump_ws_out(c, &s->slots[wi]);
+                }
             } else {
                 H2Stream *st = h2_find_stream(s, f.stream_id);
                 if (st) {
@@ -3429,7 +3505,7 @@ static void h2_consume_input(Conn *c) {
                         h2_stream_error(c, st, H2_ERR_FLOW_CONTROL_ERROR);
                     } else {
                         st->send_window = nw;
-                        if (s->active == st) h2_pump_active_body(c);
+                        if (st->rc) h2_pump_active_body(st->rc);
                         else if (st->is_ws) h2_pump_ws_out(c, st);
                     }
                 } else if (f.stream_id > s->last_stream_id) {
@@ -3453,7 +3529,13 @@ static void h2_consume_input(Conn *c) {
                     h2_send_goaway_close(c, H2_ERR_ENHANCE_YOUR_CALM);
                     return;
                 }
-                if (s->active == st) h2_reset_conn_request(c, 0);
+                if (st->rc) {
+                    Conn *rc = st->rc;
+                    st->rc = NULL;
+                    rc->h2_stream = NULL;
+                    h2_reset_conn_request(rc, 0);
+                    h2_free_rc(rc);
+                }
                 h2_release_stream(c, st);
             } else if (f.stream_id > s->last_stream_id) {
                 h2_send_goaway_close(c, H2_ERR_PROTOCOL_ERROR);
@@ -3696,24 +3778,41 @@ static void h2_consume_input(Conn *c) {
 
 /* ---- active request execution ---- */
 
-static void h2_start_stream_on_conn(Conn *c, H2Stream *st) {
-    H2Session *s = c->h2s;
+static Conn *h2_new_rc(Conn *pc, H2Stream *st) {
+    Conn *c = conn_alloc();
+    if (!c) return NULL;
+    c->fd = pc->fd;
+    c->listener = pc->listener;
+    memcpy(c->client, pc->client, sizeof(c->client));
+    memcpy(c->local_addr, pc->local_addr, sizeof(c->local_addr));
+    c->is_h2 = 1;
+    c->h2s = pc->h2s;
+    c->h2_parent = pc;
+    c->h2_stream = st;
+    c->be_fd = -1;
+    c->ctl_slot = UINT32_MAX;
+    c->site = pc->site;
+    c->cache = &caches[c->site - cfg.sites];
+    c->client_io.ctx = c;
+    c->client_io.write = client_write_cb;
+    c->client_io.read = client_read_cb;
+    st->rc = c;
+    st->state = H2ST_ACTIVE;
+    return c;
+}
+
+static void h2_start_stream(Conn *pc, H2Stream *st) {
+    Conn *c;
     Slice method = {0}, target = {0}, auth = {0}, host = {0};
     size_t i;
     Buffer head = {0};
     char cl_buf[64];
 
-    s->active = st;
-    st->state = H2ST_ACTIVE;
-    s->active_resp_started = 0;
-    s->active_eof = 0;
-    s->active_body_done = 0;
-    s->sse_hdr_sent = 0;
-    s->end_sent = 0;
-    s->body_sent = 0;
-    s->active_body.len = 0;
-    s->active_body_off = 0;
-    s->sse_buf.len = 0;
+    c = h2_new_rc(pc, st);
+    if (!c) {
+        h2_reject_preactive(pc, st, 500, 0);
+        return;
+    }
 
     for (i = 0; i < st->hdr_count; i++) {
         HHeader *hh = &st->hdrs[i];
@@ -3739,7 +3838,7 @@ static void h2_start_stream_on_conn(Conn *c, H2Stream *st) {
         (!auth.n && buffer_puts(&head, "localhost")) ||
         buffer_puts(&head, "\r\n")) {
         buffer_free(&head);
-        h2_reject_preactive(c, st, 0, H2_ERR_INTERNAL_ERROR);
+        h2_reject_preactive(pc, st, 0, H2_ERR_INTERNAL_ERROR);
         return;
     }
     for (i = 0; i < st->hdr_count; i++) {
@@ -3753,7 +3852,7 @@ static void h2_start_stream_on_conn(Conn *c, H2Stream *st) {
             (hh->value_len && buffer_append(&head, hh->value, hh->value_len)) ||
             buffer_puts(&head, "\r\n")) {
             buffer_free(&head);
-            h2_reject_preactive(c, st, 0, H2_ERR_INTERNAL_ERROR);
+            h2_reject_preactive(pc, st, 0, H2_ERR_INTERNAL_ERROR);
             return;
         }
     }
@@ -3767,7 +3866,7 @@ static void h2_start_stream_on_conn(Conn *c, H2Stream *st) {
 
     if (buffer_append(&c->in, head.data, head.len)) {
         buffer_free(&head);
-        h2_reject_preactive(c, st, 0, H2_ERR_INTERNAL_ERROR);
+        h2_reject_preactive(pc, st, 0, H2_ERR_INTERNAL_ERROR);
         return;
     }
     buffer_free(&head);
@@ -3796,34 +3895,38 @@ static void h2_start_stream_on_conn(Conn *c, H2Stream *st) {
 
 static void h2_drive_active(Conn *c) {
     H2Session *s = c->h2s;
-    H2Stream *st = s->active;
+    H2Stream *st = c->h2_stream;
     if (!st || c->closing) return;
+    if (c->state == 1)
+        dl_set(c, now_ms() + (uint64_t)c->site->backend_timeout * 1000u);
+    else if (c->state == 2)
+        dl_set(c, now_ms() + (uint64_t)c->site->send_timeout * 1000u);
 
     if (c->state == 1) {
         if (c->backend && backend_streams(c->backend)) {
             /* Drain proxy's pending client bytes if we previously applied
              * backpressure and now have room. */
             if (backend_client_blocked(c->backend) &&
-                s->active_body.len - s->active_body_off < H2_MAX_BODY_QUEUE) {
+                st->active_body.len - st->active_body_off < H2_MAX_BODY_QUEUE) {
                 int r = backend_event(c->backend, BEV_FLUSH);
                 (void)r; /* proxy loops inside BEV_FLUSH through our sink */
             }
             h2_pump_active_body(c);
             if (backend_finished(c->backend) &&
                 !backend_client_blocked(c->backend) &&
-                s->active_body_off >= s->active_body.len) {
-                if (s->sse_hdr_sent) {
-                    if (!s->end_sent) {
+                st->active_body_off >= st->active_body.len) {
+                if (st->sse_hdr_sent) {
+                    if (!st->end_sent) {
                         http2_pack_frame(&s->out, H2_FRAME_DATA,
                                          H2_FLAG_END_STREAM, st->id, NULL, 0);
-                        s->end_sent = 1;
+                        st->end_sent = 1;
                     }
-                    c->ctl_bytes = (uint64_t)s->body_sent;
-                    h2_complete_active(c);
+                    c->ctl_bytes = (uint64_t)st->body_sent;
+                    h2_finish_stream_ctx(c, 1);
                 } else {
                     int stt = backend_status(c->backend);
-                    s->active_body.len = 0;
-                    s->active_body_off = 0;
+                    st->active_body.len = 0;
+                    st->active_body_off = 0;
                     send_error(c, stt ? stt : 502);
                     c->state = 2;
                 }
@@ -3833,7 +3936,7 @@ static void h2_drive_active(Conn *c) {
     }
 
     if (c->state == 2) {
-        if (!s->active_resp_started) {
+        if (!st->resp_started) {
             ptrdiff_t hl = mf_header_end_c(c->out.data, c->out.len);
             int is_head, no_body;
             if (hl < 0) {
@@ -3842,10 +3945,10 @@ static void h2_drive_active(Conn *c) {
                 h2_pack_fields(s, st->id, 1, ef, 1);
                 c->ctl_status = 502;
                 c->ctl_bytes = 0;
-                s->body_sent = 0;
-                s->active_body_done = 1;
-                s->end_sent = 1;
-                h2_complete_active(c);
+                st->body_sent = 0;
+                st->active_body_done = 1;
+                st->end_sent = 1;
+                h2_finish_stream_ctx(c, 1);
                 return;
             }
             {
@@ -3870,44 +3973,45 @@ static void h2_drive_active(Conn *c) {
             }
             if (no_body) {
                 c->ctl_bytes = 0;
-                s->body_sent = 0;
-                s->end_sent = 1;
-                s->active_body_done = 1;
-                h2_complete_active(c);
+                st->body_sent = 0;
+                st->end_sent = 1;
+                st->active_body_done = 1;
+                h2_finish_stream_ctx(c, 1);
                 return;
             }
         }
         if (c->out.len) {
-            if (buffer_append(&s->active_body, c->out.data, c->out.len)) return;
+            if (buffer_append(&st->active_body, c->out.data, c->out.len)) return;
             c->out.len = 0;
             if (c->out.data) c->out.data[0] = 0;
         }
         if (c->entry && !c->entry->data) {
             while (c->file_rem > 0 &&
-                   s->active_body.len - s->active_body_off < 65536) {
+                   st->active_body.len - st->active_body_off < 65536 &&
+                   s->out.len < 256u * 1024u) {
                 char tmp[16384];
                 size_t want = c->file_rem < sizeof(tmp) ? (size_t)c->file_rem : sizeof(tmp);
                 ssize_t n = pread(c->entry->file, tmp, want, (off_t)c->file_off);
                 if (n > 0) {
-                    if (buffer_append(&s->active_body, tmp, (size_t)n)) return;
+                    if (buffer_append(&st->active_body, tmp, (size_t)n)) return;
                     c->file_off += (uint64_t)n;
                     c->file_rem -= (uint64_t)n;
                 } else if (n < 0 && errno == EINTR) {
                     continue;
                 } else {
-                    s->active_eof = 1;
+                    st->active_eof = 1;
                     break;
                 }
             }
-            if (c->file_rem == 0) s->active_eof = 1;
+            if (c->file_rem == 0) st->active_eof = 1;
         } else {
-            s->active_eof = 1;
+            st->active_eof = 1;
         }
-        s->active_body_done = s->active_eof;
+        st->active_body_done = st->active_eof;
         h2_pump_active_body(c);
-        if (s->active_body_done &&
-            s->active_body_off >= s->active_body.len) {
-            h2_complete_active(c);
+        if (st->active_body_done &&
+            st->active_body_off >= st->active_body.len) {
+            h2_finish_stream_ctx(c, 1);
         }
     }
 }
@@ -3941,47 +4045,98 @@ static int h2_flush_socket(Conn *c) {
     return h2_flush_socket_impl(c);
 }
 
+#define H2_MAX_ACTIVE_STREAMS 32u
+
+static int h2_count_active(H2Session *s) {
+    size_t i;
+    int n = 0;
+    if (!s) return 0;
+    for (i = 0; i < s->slot_cap; i++)
+        if (s->slots[i].used && s->slots[i].rc) n++;
+    return n;
+}
+
+static int h2_any_send_work(H2Session *s) {
+    size_t i;
+    if (!s) return 0;
+    for (i = 0; i < s->slot_cap; i++) {
+        H2Stream *st = &s->slots[i];
+        if (!st->used) continue;
+        if (st->rc && st->rc->state == 2) return 1;
+        if (st->active_body_off < st->active_body.len) return 1;
+    }
+    return 0;
+}
+
 static void h2_run(Conn *c) {
     H2Session *s;
     size_t budget = 0, max_budget, i;
-    int ready_left = 0;
     if (!c || !c->is_h2 || !(s = c->h2s) || c->closing) return;
     max_budget = s->slot_cap * 4 + 64;
 
     h2_consume_input(c);
     if (c->closing) return;
 
-    if (s->close_after_flush && s->active) {
-        H2Stream *st = s->active;
-        h2_reset_conn_request(c, 0);
-        h2_release_stream(c, st);
+    if (s->close_after_flush) {
+        for (i = 0; i < s->slot_cap; i++) {
+            Conn *rc = s->slots[i].used ? s->slots[i].rc : NULL;
+            if (rc) {
+                s->slots[i].rc = NULL;
+                rc->h2_stream = NULL;
+                h2_reset_conn_request(rc, 0);
+                h2_free_rc(rc);
+            }
+        }
     }
 
-    while (!c->closing && !s->close_after_flush) {
-        H2Stream *st = NULL;
-        if (++budget > max_budget) break;
-        if (!s->active) {
-            if (!s->preface_done || !s->fr->settings_received) break;
-            if (s->goaway_peer) break;
+    while (!c->closing && !s->close_after_flush && budget++ < max_budget) {
+        int started = 0;
+        int before = h2_count_active(s);
+        int after;
+        int ready_left = 0;
+        /* Start READY streams while below the concurrency cap. Completed
+         * streams are driven inline below and release their slots. */
+        for (;;) {
+            H2Stream *pick = NULL;
+            int active = h2_count_active(s);
+            if (active >= (int)H2_MAX_ACTIVE_STREAMS) break;
+            if (!s->preface_done || !s->fr->settings_received || s->goaway_peer)
+                break;
             for (i = 0; i < s->slot_cap; i++) {
                 H2Stream *cand = &s->slots[i];
                 if (!cand->used || cand->state != H2ST_READY) continue;
-                if (!st || cand->urgency < st->urgency ||
-                    (cand->urgency == st->urgency && cand->id < st->id))
-                    st = cand;
+                if (!pick || cand->urgency < pick->urgency ||
+                    (cand->urgency == pick->urgency && cand->id < pick->id))
+                    pick = cand;
             }
-            if (!st) break;
-            if (st->is_ws) {
-                h2_start_ws_tunnel(c, st);
+            if (!pick) break;
+            if (pick->is_ws) {
+                h2_start_ws_tunnel(c, pick);
+                if (c->closing) return;
+                started++;
                 continue;
             }
-            h2_start_stream_on_conn(c, st);
+            h2_start_stream(c, pick);
             if (c->closing) return;
-            if (!s->active) continue;
+            started++;
+            if (pick->rc) h2_drive_active(pick->rc);
+            if (c->closing) return;
         }
-        h2_drive_active(c);
-        if (c->closing) return;
-        if (s->active) break; /* active request still running */
+        /* Drive all active request contexts (including ones whose backend
+         * completed since the last pass). */
+        for (i = 0; i < s->slot_cap; i++) {
+            H2Stream *st = &s->slots[i];
+            if (st->used && st->rc) {
+                h2_drive_active(st->rc);
+                if (c->closing) return;
+            }
+        }
+        after = h2_count_active(s);
+        for (i = 0; i < s->slot_cap; i++)
+            if (s->slots[i].used && s->slots[i].state == H2ST_READY)
+                ready_left = 1;
+        if (!ready_left) break;
+        if (!started && after == before) break;
     }
 
     if (!s->close_after_flush && !c->closing) {
@@ -4001,25 +4156,48 @@ static void h2_run(Conn *c) {
         conn_close(c);
         return;
     }
-    /* After a peer GOAWAY, keep the connection open for in-flight frames
-     * (PING/WINDOW_UPDATE/trailers) and let the peer close; new streams are
-     * refused/ignored via goaway_peer in the stream allocation paths. */
 
-    for (i = 0; i < s->slot_cap; i++)
-        if (s->slots[i].used && s->slots[i].state == H2ST_READY)
-            ready_left = 1;
-    s->run_again = ready_left && s->preface_done && s->fr->settings_received &&
-                   !s->goaway_peer && !s->close_after_flush;
-
-    if (c->state == 1 && c->backend && !backend_streams(c->backend))
-        dl_set(c, now_ms() + (uint64_t)c->site->backend_timeout * 1000u);
-    else if (c->state == 2)
+    {
+        int work_left = 0;
+        if (s->out.len) work_left = 1;
+        for (i = 0; i < s->slot_cap; i++)
+            if (s->slots[i].used && s->slots[i].state == H2ST_READY)
+                work_left = 1;
+        s->run_again = work_left && s->preface_done &&
+                        s->fr->settings_received && !s->goaway_peer &&
+                        !s->close_after_flush;
+    }
+    if (s->out.len)
         dl_set(c, now_ms() + (uint64_t)c->site->send_timeout * 1000u);
-    else if (!s->active && s->out.len == 0)
+    else if (h2_count_active(s) == 0)
         dl_set(c, now_ms() + (uint64_t)c->site->keepalive_timeout * 1000u);
     else
         dl_clear(c);
     h2_conn_update(c);
+}
+
+static void h2_sweep_stream(Conn *c) {
+    H2Stream *st = c ? c->h2_stream : NULL;
+    Conn *pc = c ? c->h2_parent : NULL;
+    if (!c || !st || !pc || pc->closing) return;
+    if (c->state == 1) {
+        if (c->backend) backend_destroy(c->backend);
+        c->backend = NULL;
+        c->be_fd = -1;
+        c->be_ep_done = 0;
+        send_error(c, 504);
+        h2_drive_active(c);
+        if (!pc->closing) h2_conn_update(pc);
+    } else {
+        uint32_t id = st->id;
+        st->rc = NULL;
+        c->h2_stream = NULL;
+        h2_reset_conn_request(c, 0);
+        h2_free_rc(c);
+        h2_release_stream(pc, st);
+        h2_send_rst_raw(pc->h2s, id, 2 /* CANCEL */);
+        if (!pc->closing) h2_conn_update(pc);
+    }
 }
 
 static void h2_conn_update(Conn *c) {
@@ -4029,9 +4207,7 @@ static void h2_conn_update(Conn *c) {
     H2Session *s = c->h2s;
     if (c->closing || !s) return;
 
-    want_out = (s->out.len != 0) || (c->state == 2) ||
-               (c->state == 1 && c->backend && backend_streams(c->backend) &&
-                s->active_body_off < s->active_body.len);
+    want_out = (s->out.len != 0) || h2_any_send_work(s);
     if (c->tls) {
         if (mf_tls_want_write(c->tls)) want_out = 1;
         else if (mf_tls_want_read(c->tls)) want_out = 0;
@@ -4108,7 +4284,7 @@ static void h2_on_client_event(Conn *c, uint32_t evts) {
     h2_run(c);
     if (c->closing) return;
 
-    if ((c->sock_eof || c->tls_eof) && !s->active &&
+    if ((c->sock_eof || c->tls_eof) && h2_count_active(s) == 0 &&
         (s->in.len - s->in_off) == 0 && s->out.len == 0) {
         conn_close(c);
     }
@@ -4140,7 +4316,10 @@ static void h2_on_backend_event(Conn *c, uint32_t evts) {
 done:
     if (!c->closing && c->state == 1 && c->backend)
         backend_update(c);
-    if (!c->closing) h2_run(c);
+    if (!c->closing) {
+        Conn *pc = c->h2_parent ? c->h2_parent : c;
+        h2_run(pc);
+    }
 }
 
 static void h2_feed_from_c_in(Conn *c) {
@@ -4230,14 +4409,32 @@ static int h2_upgrade_start(Conn *c, const char *raw101, size_t raw101_len,
     }
     st1->end_stream = 1;
     st1->headers_done = 1;
-    st1->state = H2ST_ACTIVE;
-    c->state = 0;
-    c->parsed = 0;
-    c->req.keep_alive = 1;
-    c->req_id[0] = 0;
-
-    s->active = st1;
-    dispatch_request(c);
+    {
+        Conn *rc = h2_new_rc(c, st1);
+        int pr;
+        if (!rc) {
+            h2_reject_preactive(c, st1, 0, H2_ERR_INTERNAL_ERROR);
+            return 0;
+        }
+        if (c->in.len && buffer_append(&rc->in, c->in.data, c->in.len)) {
+            h2_reject_preactive(c, st1, 0, H2_ERR_INTERNAL_ERROR);
+            return 0;
+        }
+        buffer_clear(&c->in);
+        c->req_id[0] = 0;
+        c->ctl_status = 0;
+        c->ctl_bytes = 0;
+        gateway_reset_request(rc);
+        pr = http_parse(&rc->req, rc->in.data, rc->in.len,
+                        rc->site->max_header, rc->site->max_body);
+        rc->req_id[0] = 0;
+        if (pr == 0) {
+            rc->req.keep_alive = 1;
+            dispatch_request(rc);
+        } else {
+            send_error(rc, pr == 1 ? 400 : pr);
+        }
+    }
     if (!c->closing) h2_run(c);
     return 0;
 }
