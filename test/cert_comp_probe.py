@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """RFC 8879 TLS certificate compression probe (tls_cert_compression).
 
-Self-contained: starts and stops its own webserver processes on ports
+Self-contained: starts and stops its own Minnow processes on ports
 18146-18149 with temporary configs/certs under a temp dir, always cleaning up
 exact process groups in finally blocks.
 
@@ -17,7 +17,7 @@ Backend-aware via `<ws> --tls-features`:
     without zlib BIOs), while tls_cert_compression 0 works normally.
 
 Usage:
-    python3 test/cert_comp_probe.py <webserver_binary>
+    python3 test/cert_comp_probe.py <minnow_binary>
 
 Prints CERTC-PASS <name> or CERTC-FAIL <name> per check and exits 0 iff all pass.
 """
@@ -39,7 +39,7 @@ FAIL = []
 PROCS = []
 TMP = tempfile.mkdtemp(prefix='minnow-cc-')
 
-# Identify matching openssl binary for libssl linked by webserver (via ldd).
+# Identify matching openssl binary for libssl linked by Minnow (via ldd).
 OSSL_BIN = None
 OSSL_ENV = dict(os.environ)
 
@@ -104,7 +104,7 @@ def write_conf(text):
 
 
 def try_start_fails(conf_text, timeout=4.0):
-    """Run webserver expecting quick startup failure. Returns (rc, stderr, timed_out)."""
+    """Run Minnow expecting quick startup failure. Returns (rc, stderr, timed_out)."""
     path = write_conf(conf_text)
     p = subprocess.Popen([WS, path], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                          start_new_session=True)
@@ -292,10 +292,10 @@ def py_ssl_get(port, sni, tls12=False):
 
 
 def main():
-    cert_alpha = '/mnt/d/src/minimal_fast_webserver/test/tls/alpha.crt'
-    key_alpha = '/mnt/d/src/minimal_fast_webserver/test/tls/alpha.key'
-    cert_beta = '/mnt/d/src/minimal_fast_webserver/test/tls/beta.crt'
-    key_beta = '/mnt/d/src/minimal_fast_webserver/test/tls/beta.key'
+    cert_alpha = '/mnt/d/src/minimal_fast_minnow/test/tls/alpha.crt'
+    key_alpha = '/mnt/d/src/minimal_fast_minnow/test/tls/alpha.key'
+    cert_beta = '/mnt/d/src/minimal_fast_minnow/test/tls/beta.crt'
+    key_beta = '/mnt/d/src/minimal_fast_minnow/test/tls/beta.key'
     # Use repo-relative discovery if run from another cwd:
     repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     cert_alpha = os.path.join(repo_root, 'test', 'tls', 'alpha.crt')
