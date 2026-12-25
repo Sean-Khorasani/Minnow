@@ -1447,7 +1447,7 @@ static int serve_static(Conn *c) {
             if (!r && entry) c->cache_hint = entry;
         }
     }
-    if (r) {
+    if (r || !entry) {
         send_error(c, r == 404 ? 404 : r == 403 ? 403 : 500);
         conn_update(c);
         return 1;
