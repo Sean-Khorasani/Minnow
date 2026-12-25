@@ -127,6 +127,7 @@ struct Conn {
     int sent_100_continue; /* interim 100 Continue already sent for request */
     uint64_t deadline;      /* ms, 0 = none */
     Conn *dl_next;
+    Conn *dl_prev;
     int state; /* 0 = request, 1 = backend, 2 = sending */
     uint32_t ctl_slot;    /* connection-table row in the SHM block, UINT32_MAX = none */
     int ctl_status;        /* HTTP status of the request being answered
@@ -211,34 +212,37 @@ static int site_rejects_host(const Site *site, Slice host);
 static void handle_tls_progress(Conn *c, int can_read);
 
 /* Deadlines normally increase (every activity extends one), so adds are the
- * O(1) append case; removals scan, which is rare. */
+ * O(1) append case; doubly-linked links make removal O(1) even with many
+ * concurrent keep-alive connections. */
 static void dl_add(Conn *c) {
     c->dl_next = NULL;
+    c->dl_prev = NULL;
     if (!dl_tail || c->deadline >= dl_tail->deadline) {
         if (dl_tail) dl_tail->dl_next = c;
         else dl_head = c;
+        c->dl_prev = dl_tail;
         dl_tail = c;
         return;
     }
-    Conn *p = dl_head;
-    while (p->dl_next && p->dl_next->deadline <= c->deadline) p = p->dl_next;
-    c->dl_next = p->dl_next;
-    p->dl_next = c;
+    {
+        Conn *p = dl_head;
+        while (p->dl_next && p->dl_next->deadline <= c->deadline)
+            p = p->dl_next;
+        c->dl_next = p->dl_next;
+        c->dl_prev = p;
+        if (p->dl_next) p->dl_next->dl_prev = c;
+        else dl_tail = c;
+        p->dl_next = c;
+    }
 }
 
 static void dl_remove(Conn *c) {
-    Conn *prev = NULL, *cur = dl_head;
-    while (cur) {
-        if (cur == c) {
-            if (prev) prev->dl_next = c->dl_next;
-            else dl_head = c->dl_next;
-            if (!c->dl_next) dl_tail = prev;
-            c->dl_next = NULL;
-            return;
-        }
-        prev = cur;
-        cur = cur->dl_next;
-    }
+    if (c->dl_prev) c->dl_prev->dl_next = c->dl_next;
+    else if (dl_head == c) dl_head = c->dl_next;
+    if (c->dl_next) c->dl_next->dl_prev = c->dl_prev;
+    else if (dl_tail == c) dl_tail = c->dl_prev;
+    c->dl_next = NULL;
+    c->dl_prev = NULL;
 }
 
 static void dl_set(Conn *c, uint64_t deadline) {
