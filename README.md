@@ -38,6 +38,8 @@ and the sections below).
     make analyze                # Clang Static Analyzer (+ Coverity hook)
     make bench                  # bench_probe metrics (size/RSS/throughput)
     make perf                   # perf_suite: multi-scenario + syscall profile
+    make stability              # abuse/soak/reload/fd/RSS stability probe
+    make bench-matrix           # broad matrix, wrk tails, nginx/Caddy compare
     make compare                # nginx/Caddy comparison via ab
     make test-qa                # full QA suite (fuzz/property/h2spec/ASan/...)
     make run                    # build and run with ./webserver.conf
@@ -45,10 +47,12 @@ and the sections below).
 
 The default build vendors mbedTLS with a minimal server-only profile (TLS 1.2
 + 1.3, AEAD suites, classical + patched ML-KEM groups) and links it statically
-(988,032 B unstripped / 866,480 B stripped after the performance pass, no
-shared TLS libraries). `TLS_BACKEND=openssl` drops the vendored archive and
-links OpenSSL dynamically (measured with OpenSSL 4.1.1: 422,536 B unstripped /
-383,136 B stripped; single-worker idle RSS ~15.1 MiB / 15,496 KiB) plus
+(992,560 B unstripped / 870,576 B stripped, no shared TLS libraries).
+`TLS_BACKEND=openssl` drops the vendored archive and links OpenSSL
+dynamically (measured with OpenSSL 4.1.1: 422,960 B unstripped / 383,136 B
+stripped; single-worker idle RSS ~9.1 MiB / 9,284 KiB with the full TLS/QUIC
+probe config, ~5.5 MiB / 5,592 KiB on the plain static/gateway perf suite)
+plus
 `libssl`/`libcrypto`; verified against system OpenSSL 3.0.13 and OpenSSL 4.1.1
 via `OPENSSL_PREFIX`. Both builds implement the same `src/tls_api.h` contract
 and pass the same test suite (capability-gated QUIC/ECH/0-RTT features fail
@@ -721,12 +725,12 @@ and OpenSSL 3.0.13 fail closed.
 - `test/bench_probe.py` measures binary size, idle RSS, HTTP/1.1/TLS 1.3
   keep-alive throughput and (on QUIC-capable builds) OpenSSL QUIC handshakes.
 - Performance optimizations implemented:
-  - **splice()** zero-copy streaming for large cleartext static files
-    (`file -> pipe -> socket`), with `sendfile()` fallback on errors.
-  - **io_uring** raw wrapper (`src/uring.c`, no liburing dependency) with
-    async `IORING_OP_SPLICE` file-to-pipe transfers integrated into the worker
-    epoll loop when the kernel permits io_uring, and `test_uring.c` coverage
-    (graceful skip if unavailable).
+  - **Direct nonblocking `sendfile()`** streaming for large cleartext static
+    files. Earlier splice-plus-io_uring async 16 KiB chunking capped 1 MiB
+    throughput at ~916 MiB/s; removing the serialized pipe/uring round trips
+    raised it to ~9-10 GiB/s (within ~8% of nginx). The standalone
+    `src/uring.c` raw wrapper and `test_uring.c` codec tests remain available,
+    but the server data plane no longer uses io_uring splice.
   - **`TCP_NOTSENT_LOWAT`** (16 KiB) on accepted TCP sockets to limit kernel
     send-queue bloat and improve responsiveness/congestion behavior.
   - **Slab allocator & pools** (`src/slab.c`, `src/pool.c`, `src/util.c`):
@@ -762,15 +766,32 @@ and OpenSSL 3.0.13 fail closed.
       insertion when no conflict, and skip transform/auth calls on sites with
       no gateway rules; transform fast path made gateway-auth static requests
       263k req/s (from 142k during profiling).
+    - **Performance pass 3** (broad matrix/soak driven): eligible static
+      header-set-only gateway transforms are baked into the per-connection
+      response template (keyed by `api_key_id`; rules using `$request_id` or
+      rewriting `X-Request-Id` stay on the generic path), request signing
+      extracts all three `X-MF-*` headers in one pass and uses a stack
+      canonical buffer, and large files use the direct `sendfile()` loop.
+      Result: gateway auth+transform ~322-336k req/s (from 263k), signing
+      ~155k (from ~135k), large 1 MiB ~9-10 GiB/s (from ~916 MiB/s).
+    - **Stability/memory pass**: fixed the SHM connection-table free-list pop
+      (it returned the next slot instead of the head and could leak
+      slots/counters), serialized free-list/row mutations and config publish
+      with process-shared spinlocks, invalidated response templates on reload
+      (including existing keep-alive connections), deferred reload swaps to
+      worker data threads under a config lock, and stopped initializing/
+      copying all 32 inline `Site` slots (Config is ~6.8 MiB). Reload temp
+      configs are anonymous-mmap buffers only for the reload duration;
+      idle/steady RSS dropped from ~15.5 MiB to ~9.3 MiB (probe) / ~5.6 MiB
+      (plain perf suite).
     - Benchmark fairness/profiling: `test/compare_probe.py` and
-      `test/bench_probe.py` now set `log_level silent` (matching nginx
-      `access_log off`); `test/perf_suite.py` captures before/after JSON and
-      syscall profiles. Research notes/choices: nginx-style cached headers,
-      eager writes, writev vs copy threshold (1 KiB copy beat writev on this
-      host, so writev is used for >=4 KiB cached bodies), splice/sendfile for
-      large files, io_uring splice where available, SIMD scanning/bitmasks;
-      full-network io_uring recv/send was evaluated but not enabled because
-      the epoll+two-syscall path is simpler while already 1.65x nginx here.
+      `test/bench_probe.py` use `log_level silent` matching nginx
+      `access_log off`; `test/perf_suite.py` adds c=200, 404, 304, 206 range,
+      gzip and signing scenarios; `test/bench_matrix.py` adds broad scenario,
+      worker-scaling, wrk tail-latency, soak and multi-server comparisons;
+      `test/stability_probe.py` monitors RSS/fd/PID/connection-table bounds
+      under mixed load and reload. See `BENCHMARKS.md` for methodology,
+      results and limitations.
 
 ### QA suite: fuzzing, conformance, property tests, leaks & comparison
 
@@ -786,7 +807,7 @@ and OpenSSL 3.0.13 fail closed.
   loop; auto-skipped by `run_qa.sh` when AFL++ is not installed). Locally
   verified with both: libFuzzer did 460k+ executions without crashes and an
   AFL++ smoke run reached 27.76% map coverage with 0 crashes/timeouts; the
-  full QA run with AFL++ on PATH reported `12 passed, 0 failed, 0 skipped`.
+  full QA run with AFL++ on PATH reported `15 passed, 0 failed, 0 skipped`.
 - **Property-based testing**: `test/test_properties.py` uses Hypothesis to
   generate percent-encoded paths/files, traversal patterns, HTTP methods/
   header combinations and HMAC-signing requests, asserting round-trip
@@ -799,26 +820,34 @@ and OpenSSL 3.0.13 fail closed.
   (`--update-baseline` refreshes it), failing on throughput drop, latency
   growth, binary size/RSS growth or QUIC handshake failure.
 - **Performance suite**: `make perf` / `python3 test/perf_suite.py ./webserver`
-  reports c=1/c=20/c=100 keep-alive, connection churn, 64 KiB cached (writev),
-  1 MiB streaming, authenticated-gateway, server CPU, syscall counts and
-  bench_probe size/RSS/TLS/QUIC metrics; supports `--json` snapshots and
-  `--compare before.json` for before/after deltas. Latest local run:
-  **371,858 req/s** static 1 KiB c=20, **322,637** c=100, **48,054** churn,
-  **8,494 MiB/s** medium cached, **915.8 MiB/s** large 1 MiB, **263,559**
-  gateway-auth; 1,000 requests issued only 1,030 reads + 1,000 writes +
-  44 epoll_ctl (down from 2,029 reads, 2,044 epoll_ctl and 1,011 openat
-  before the pass).
+  reports c=1/c=20/c=100/c=200 keep-alive, connection churn, 64 KiB cached
+  (writev), 1 MiB sendfile, 404/304/206, gzip, gateway auth+transform,
+  signing, server CPU, syscall counts and bench_probe size/RSS/TLS/QUIC
+  metrics; supports `--json` snapshots and `--compare before.json`. Latest
+  local run: **376,563 req/s** static 1 KiB c=20, **339,132** c=100,
+  **48,311** churn, **8,462.8 MiB/s** medium cached, **10,113 MiB/s** large
+  1 MiB, **322,580** gateway-auth, **198,629** gzip, **154,547** signing;
+  1,000 requests issued 1,029 reads + 1,000 writes + 45 epoll_ctl (down from
+  2,029 reads, 2,044 epoll_ctl and 1,011 openat before the earlier pass).
+- **Stability & benchmark matrix**: `make stability` runs
+  `test/stability_probe.py` (soak, reload under keep-alive, admin lock,
+  slowloris/idle/body timeouts, malformed requests, abrupt resets, large-file
+  range/HEAD, max-connections, fd/RSS/PID/connection-table bounds; latest
+  normal build **51 passed, 0 failed**), and `make bench-matrix` runs
+  `test/bench_matrix.py` (15 Minnow scenarios, wrk p50/p99 tails, worker
+  scaling, nginx/Caddy comparison; see `BENCHMARKS.md`).
 - **Server comparison**: `test/compare_probe.py` benchmarks Minnow, nginx and
   Caddy (when installed) with the same 1 KiB static file and `ab -k`; the
-  latest local run measured **Minnow 297,530 rps vs nginx 180,229 rps
-  (1.651x) vs Caddy 79,596 rps (3.738x)** (WSL2 loopback, 1 worker, `ab -n
-  2000 -c 20`; `access_log off`/`log_level silent` on both; numbers vary by
-  host/tool versions; Caddy optional via `CADDY=/path/to/caddy`).
+  latest matrix run measured **Minnow 364,940 rps vs nginx 187,979 rps
+  (1.94x) vs Caddy 118,121 rps (3.09x)** at c=20 (WSL2 loopback, 1 worker,
+  `access_log off`/`log_level silent`; numbers vary by host/tool versions;
+  full multi-scenario comparison in `BENCHMARKS.md`).
 - **Memory checks**: `test/leak_probe.py` runs the live server under Valgrind
-  with gateway/static/signing/malformed traffic and checks for definite/
-  indirect leaks and memory errors (**0 errors, 0 definite+indirect bytes**
-  locally); `test/asan_probe.sh` compiles an ASan+UBSan server and checks live
-  requests for sanitizer reports (**0 reports** locally).
+  with gateway/static/signing/large-sendfile/config-reload/malformed traffic
+  and checks for definite/indirect leaks and memory errors (**7 passed,
+  0 errors, 0 definite+indirect bytes** locally); `test/asan_probe.sh`
+  compiles an ASan+UBSan server, checks live requests and runs the 2-second
+  ASan stability soak (**5 passed, 0 reports** locally).
 - **Static analysis**: `test/static_analysis.sh` (`make analyze`) runs Clang
   Static Analyzer over all C sources (**0 warnings across 32 files** locally;
   this work also fixed analyzer-found null/dead-store/padding/TE-validation
@@ -1129,9 +1158,8 @@ against a server on `127.0.0.1:18091`.
   QUIC v1 packet protection/Retry/anti-amplification, RFC 9002 loss recovery
   and CUBIC, QPACK, HTTP/3 static bridge, QUIC/HTTP Datagrams and WebTransport
   draft-17 sessions/capsules. TLS backend specifics stay in `src/tls/`.
-- Large cleartext file responses stream through `splice()` (`file -> pipe ->
-  socket`), using io_uring async splice when available and falling back to
-  `sendfile()`; connections use a 64-byte-aligned slab and QUIC transient
+- Large cleartext file responses stream through a direct nonblocking
+  `sendfile()` loop; connections use a 64-byte-aligned slab and QUIC transient
   records use zero-on-alloc pools.
 - DEFLATE/zlib/gzip (`src/deflate.c`): dependency-free stored, fixed-Huffman
   and dynamic-Huffman compressor shared by cached static gzip and buffered
@@ -1364,37 +1392,43 @@ the Sinatra example auto-installs its gems into a project-local directory —
 both happen on first `start-backend.sh`. See `examples/README.md` and each
 sample's README for endpoints, ports and file layouts.
 
-## Benchmarks (WSL2 x86_64, loopback, 4 workers, `ab`)
+## Benchmarks (WSL2 x86_64, loopback, 1 worker unless noted)
 
-| scenario                              | req/s    |
-|---------------------------------------|----------|
-| static 3 KB file, keep-alive, c=50   | ~155,000 |
-| static, no keep-alive (churn), c=50  | ~35,000  |
-| FastCGI (Python responder), c=20      | ~4,900   |
-| reverse proxy (Node backend), c=20    | ~13,600  |
+See `BENCHMARKS.md` for the full methodology, scenario matrix, worker-scaling
+and nginx/Caddy comparison, wrk tail-latency observations and limitations.
+Latest local summary:
 
-Backend-bound numbers measure the test daemons, not the server: the
-FastCGI and proxy paths add no measurable overhead over a raw echo server
-at these rates. Idle keep-alive connections are reaped after
-`header_timeout` seconds (verified: closed at ~15 s).
+| scenario | result |
+|---|---:|
+| static 1 KiB keep-alive c=20 | 376,563-384,192 req/s |
+| static 1 KiB keep-alive c=100 / c=200 | 339,132-361,899 / 270,927-308,214 req/s |
+| connection churn c=20 | 47,423-48,311 req/s |
+| medium 64 KiB cached c=20 | 129,060-135,405 req/s (~8.1-8.5 GiB/s) |
+| large 1 MiB direct sendfile c=8 | 8,845-10,113 req/s (~8.6-10.1 GiB/s) |
+| 404 / 304 / 206 range c=20 | 246,678-252,186 / 243,191-256,168 / 277,829-287,562 req/s |
+| dynamic gzip / gzip sidecar c=20 | 198,629-200,481 / 271,199 req/s |
+| gateway auth+transform / signing c=20 | 322,580-336,097 / 154,547-155,183 req/s |
+| TLS 1.3 keep-alive c=20 (`ab` OpenSSL) | 109,497 req/s |
+| wrk static 1 KiB c=20 (closed loop) | 283,402 req/s; p50 36 us, p99 188 us |
+| wrk mixed 5 paths c=20 (closed loop) | 38,165 req/s; p50 276 us, p99 1,260 us |
+| vs nginx 1.24.0 (1 KiB c=20) | 364,940 vs 187,979 req/s (1.94x) |
+| vs Caddy 2.11.9 (1 KiB c=20) | 364,940 vs 118,121 req/s (3.09x) |
+| 1 MiB vs nginx / Caddy | 9,353 vs 10,163 (0.92x) / 8,130 (1.15x) req/s |
 
-Optimization probe (`python3 test/bench_probe.py ./webserver 800`, OpenSSL
-4.1.1, 1 worker, 4 client threads, 1 KiB static file, WSL2 x86_64 loopback;
-client is Python and therefore the throughput figures are client-bound):
+Probe (`python3 test/bench_probe.py ./webserver 800`, OpenSSL 4.1.1,
+1 worker, 4 Python client threads, 1 KiB file, WSL2 loopback; client-bound):
 
 | metric | value |
 |---|---|
-| binary size (unstripped / stripped) | 422,536 B / 383,136 B |
-| single-worker idle RSS | ~15.1 MiB (15,496 KiB; static-only suite ~11.1 MiB) |
-| HTTP/1.1 keep-alive (Python probe) | ~17,100 req/s (~18.0 MiB/s) |
-| TLS 1.3 keep-alive (Python probe) | ~16,300 req/s (~17.1 MiB/s) |
-| QUIC handshake via `openssl s_client -quic` | 85.7 ms avg over 10/10 successful handshakes (includes spawning the CLI) |
-| C=20 static 1 KiB, `ab -k` (`make perf`) | 371,858 req/s |
-| vs nginx 1.24.0 (`ab -k -n 2000 -c 20`) | 297,530 vs 180,229 rps (1.651x) |
-| vs Caddy 2.11.9 (`ab -k -n 2000 -c 20`) | 297,530 vs 79,596 rps (3.738x) |
+| binary size (unstripped / stripped) | 422,960 B / 383,136 B |
+| idle RSS (TLS/QUIC probe config) | 9,284 KiB (~9.1 MiB; plain perf suite 5,592 KiB) |
+| HTTP/1.1 keep-alive (Python probe) | 17,447 req/s (~18.4 MiB/s) |
+| TLS 1.3 keep-alive (Python probe) | 17,062 req/s (~18.0 MiB/s) |
+| QUIC handshake via `openssl s_client -quic` | 84.8 ms avg over 10/10 successful handshakes (includes CLI spawn) |
 
-The probe prints `BENCH name=value` lines for repeatable before/after
-comparisons across optimization changes.
+Backend-bound examples (FastCGI Python responder ~4.9k req/s, Node proxy
+~13.6k req/s at c=20) measure the test daemons, not Minnow core; the server
+adds no measurable overhead over a raw echo server at those rates.
 
 ## Limits
 
