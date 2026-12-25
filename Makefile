@@ -91,9 +91,10 @@ test: $(TARGET)
 	@sh test/run_tests.sh ./$(TARGET) ./$(CONF)
 
 # Standalone RFC 7541 HPACK + RFC 9113 frame codec unit tests (no TLS needed).
-test-codecs: test/test_hpack_h2 test/test_qpack test/test_deflate test/test_quic test/test_quic_crypto
+test-codecs: test/test_hpack_h2 test/test_qpack test/test_http3 test/test_deflate test/test_quic test/test_quic_crypto
 	./test/test_hpack_h2
 	./test/test_qpack
+	./test/test_http3
 	./test/test_deflate
 	./test/test_quic
 	./test/test_quic_crypto
@@ -103,6 +104,9 @@ test/test_hpack_h2: test/test_hpack_h2.c test/hpack_vectors.h src/hpack.c src/hp
 
 test/test_qpack: test/test_qpack.c src/qpack.c src/qpack.h src/hpack.c src/hpack.h src/util.c src/util.h
 	$(CC) $(CFLAGS) -Isrc -o $@ test/test_qpack.c src/qpack.c src/hpack.c src/util.c
+
+test/test_http3: test/test_http3.c src/http3.c src/http3.h src/qpack.c src/qpack.h src/hpack.c src/hpack.h src/util.c src/util.h
+	$(CC) $(CFLAGS) -Isrc -o $@ test/test_http3.c src/http3.c src/qpack.c src/hpack.c src/util.c
 
 test/test_deflate: test/test_deflate.c src/deflate.c src/deflate.h src/util.c src/util.h
 	$(CC) $(CFLAGS) -Isrc -o $@ test/test_deflate.c src/deflate.c src/util.c
