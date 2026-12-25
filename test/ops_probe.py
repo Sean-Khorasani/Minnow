@@ -383,6 +383,61 @@ def main():
                 os.unlink(nsock_path)
             except OSError:
                 pass
+
+        # 4. Two instances have distinct SHM namespaces and admin state; SHM
+        # blocks are unlinked when the master exits.
+        try:
+            shm_before = set(x for x in os.listdir('/dev/shm')
+                             if x.startswith('mfws-ctl-'))
+        except OSError:
+            shm_before = set()
+        p1, p2 = free_port(), free_port()
+        a1 = os.path.join(TMP, 'a1.sock')
+        a2 = os.path.join(TMP, 'a2.sock')
+        for a in (a1, a2):
+            try:
+                os.unlink(a)
+            except OSError:
+                pass
+        proc1 = start_server(
+            'workers 1\nadmin_listen %s\nlisten 127.0.0.1:%d\nroot %s\n'
+            'log_level silent\n' % (a1, p1, opsroot), p1)
+        proc2 = start_server(
+            'workers 1\nadmin_listen %s\nlisten 127.0.0.1:%d\nroot %s\n'
+            'log_level silent\n' % (a2, p2, opsroot), p2)
+        shm_after = set()
+        try:
+            try:
+                shm_after = set(x for x in os.listdir('/dev/shm')
+                                if x.startswith('mfws-ctl-'))
+            except OSError:
+                pass
+            new_shm = shm_after - shm_before
+            check('instances-use-distinct-shm-namespaces', len(new_shm) >= 2,
+                  sorted(new_shm))
+            for _ in range(30):
+                if os.path.exists(a1) and os.path.exists(a2):
+                    break
+                time.sleep(0.03)
+            reply = admin_cmd(a1, 'pause 0')
+            c1 = http_get(p1)
+            c2 = http_get(p2)
+            check('instance-pause-state-isolated',
+                  reply.startswith('OK') and
+                  c1.startswith(b'HTTP/1.1 503') and
+                  c2.startswith(b'HTTP/1.1 200'),
+                  (reply[:60], c1[:26], c2[:26]))
+        finally:
+            stop_proc(proc1)
+            stop_proc(proc2)
+            time.sleep(0.15)
+        try:
+            shm_end = set(x for x in os.listdir('/dev/shm')
+                          if x.startswith('mfws-ctl-'))
+        except OSError:
+            shm_end = set()
+        check('instance-shm-blocks-removed-on-exit',
+              not ((shm_end - shm_before) & new_shm), sorted(new_shm))
     finally:
         for p in list(PROCS):
             stop_proc(p)
