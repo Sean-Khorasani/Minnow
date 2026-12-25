@@ -482,27 +482,35 @@ static int is_ident_char(unsigned char c) {
            (c >= '0' && c <= '9') || c == '_';
 }
 
-static int expand_vars(const char *tmpl, const MfGatewayVars *vars,
-                       Buffer *out) {
-    size_t i = 0, n = strlen(tmpl);
+static int expand_vars_buf(const char *tmpl, const MfGatewayVars *vars,
+                           char *out, size_t cap, size_t *out_len) {
+    size_t i = 0, o = 0, n = strlen(tmpl);
+    if (!out || cap == 0) return -1;
     while (i < n) {
         if (tmpl[i] != '$') {
-            size_t start = i;
+            size_t start = i, k;
             while (i < n && tmpl[i] != '$') i++;
-            if (append_checked(out, tmpl + start, i - start)) return -1;
+            for (k = start; k < i; k++) {
+                unsigned char ch = (unsigned char)tmpl[k];
+                if (ch == '\r' || ch == '\n' || ch == 0) return -1;
+            }
+            if (o + (i - start) + 1 > cap) return -1;
+            memcpy(out + o, tmpl + start, i - start);
+            o += i - start;
             continue;
         }
         {
             size_t start = i + 1, end;
             int brace = 0;
             const char *val = NULL;
-            size_t val_len = 0, name_len;
+            size_t val_len = 0, name_len, k;
             if (start < n && tmpl[start] == '{') { brace = 1; start++; }
             end = start;
             while (end < n && is_ident_char((unsigned char)tmpl[end])) end++;
             if (brace) {
                 if (end >= n || tmpl[end] != '}') {
-                    if (append_checked(out, "$", 1)) return -1;
+                    if (o + 2 > cap) return -1;
+                    out[o++] = '$';
                     i++;
                     continue;
                 }
@@ -529,14 +537,23 @@ static int expand_vars(const char *tmpl, const MfGatewayVars *vars,
                 val_len = vars && vars->path ? vars->path_len : 0;
             }
             if (val) {
-                if (append_checked(out, val, val_len)) return -1;
+                for (k = 0; k < val_len; k++) {
+                    unsigned char ch = (unsigned char)val[k];
+                    if (ch == '\r' || ch == '\n' || ch == 0) return -1;
+                }
+                if (o + val_len + 1 > cap) return -1;
+                if (val_len) memcpy(out + o, val, val_len);
+                o += val_len;
                 i = brace ? end + 1 : end;
             } else {
-                if (append_checked(out, "$", 1)) return -1;
+                if (o + 2 > cap) return -1;
+                out[o++] = '$';
                 i++;
             }
         }
     }
+    out[o] = 0;
+    if (out_len) *out_len = o;
     return 0;
 }
 
@@ -571,20 +588,17 @@ int mf_gateway_build_request_headers(const Site *site, const char *raw,
     }
     for (i = 0; i < site->req_header_set_count; i++) {
         const MfHeaderRule *hr = &site->req_header_set[i];
-        Buffer valbuf = {0};
-        if (!header_name_valid(hr->name)) return -1;
-        if (expand_vars(hr->value, vars, &valbuf)) {
-            buffer_free(&valbuf);
+        char expanded[2048];
+        size_t elen = 0;
+        if (!header_name_valid(hr->name) ||
+            expand_vars_buf(hr->value, vars, expanded, sizeof(expanded),
+                            &elen))
             return -1;
-        }
         if (buffer_append(out, hr->name, strlen(hr->name)) ||
             buffer_puts(out, ": ") ||
-            append_checked(out, valbuf.data ? valbuf.data : "", valbuf.len) ||
-            buffer_puts(out, "\r\n")) {
-            buffer_free(&valbuf);
+            append_checked(out, expanded, elen) ||
+            buffer_puts(out, "\r\n"))
             return -1;
-        }
-        buffer_free(&valbuf);
     }
     if (buffer_puts(out, "\r\n")) return -1;
     if (out->len > 131072) return -1;
@@ -635,6 +649,53 @@ static int body_replace_all(const char *body, size_t body_len,
     return 0;
 }
 
+/* Small stack-first output buffer for header transformations: avoids a
+ * malloc/free per proxied request and keeps the original response allocation
+ * reusable in place. */
+typedef struct {
+    char *data;
+    size_t len;
+    size_t cap;
+    int heap;
+} SmallOut;
+
+static int sout_reserve(SmallOut *o, size_t need) {
+    size_t ncap;
+    char *nd;
+    if (need + 1 <= o->cap) return 0;
+    ncap = o->heap ? o->cap : 0;
+    if (ncap < 1024) ncap = 1024;
+    while (ncap < need + 1) {
+        if (ncap > SIZE_MAX / 2) { ncap = need + 1; break; }
+        ncap *= 2;
+    }
+    nd = o->heap ? realloc(o->data, ncap) : malloc(ncap);
+    if (!nd) return -1;
+    if (!o->heap && o->len) memcpy(nd, o->data, o->len);
+    o->data = nd;
+    o->cap = ncap;
+    o->heap = 1;
+    return 0;
+}
+
+static int sout_raw(SmallOut *o, const char *p, size_t n) {
+    if (n > SIZE_MAX - o->len - 1) return -1;
+    if (sout_reserve(o, o->len + n)) return -1;
+    if (n) memcpy(o->data + o->len, p, n);
+    o->len += n;
+    o->data[o->len] = 0;
+    return 0;
+}
+
+static int sout_checked(SmallOut *o, const char *p, size_t n) {
+    size_t i;
+    for (i = 0; i < n; i++) {
+        unsigned char ch = (unsigned char)p[i];
+        if (ch == '\r' || ch == '\n' || ch == 0) return -1;
+    }
+    return sout_raw(o, p, n);
+}
+
 int mf_gateway_filter_response(const Site *site, Buffer *resp,
                                const MfGatewayVars *vars) {
     GwHdrIter it;
@@ -642,7 +703,9 @@ int mf_gateway_filter_response(const Site *site, Buffer *resp,
     size_t nl, vl, n, slen, hdr_end, body_len;
     int have_cl = 0, have_te = 0, body_changed = 0, body_modified = 0;
     int changed = 0;
-    Buffer body = {0}, nb = {0};
+    Buffer body = {0};
+    char hstack[1024];
+    SmallOut ho;
     unsigned i;
     if (!site || !resp || !resp->data) return 0;
     if (!mf_gateway_has_response_transform(site)) return 0;
@@ -663,6 +726,55 @@ int mf_gateway_filter_response(const Site *site, Buffer *resp,
     slen = (size_t)(first_nl - base) + 1;
     hdr_end = (size_t)(sep - base) + 4;
     body_len = n - hdr_end;
+    /* Fast path for the common header-set-only case: append new headers
+     * just before the final CRLF when none of them already exists. */
+    if (site->resp_header_set_count && !site->resp_header_remove_count &&
+        !site->resp_body_replace_count) {
+        char addbuf[2048];
+        size_t addlen = 0;
+        int conflict = 0;
+        unsigned si;
+        if (gw_hdr_iter_init(&it, base, hdr_end) == 0) {
+            while (gw_hdr_next(&it, &nm, &nl, &val, &vl)) {
+                for (si = 0; si < site->resp_header_set_count; si++)
+                    if (name_ieq(nm, nl, site->resp_header_set[si].name))
+                        conflict = 1;
+            }
+        }
+        if (!conflict) {
+            for (si = 0; si < site->resp_header_set_count; si++) {
+                const MfHeaderRule *hr = &site->resp_header_set[si];
+                char expanded[2048];
+                size_t elen = 0, need;
+                int n2;
+                if (!header_name_valid(hr->name) ||
+                    expand_vars_buf(hr->value, vars, expanded,
+                                    sizeof(expanded), &elen)) {
+                    conflict = 1;
+                    break;
+                }
+                need = strlen(hr->name) + 2 + elen + 2;
+                if (addlen + need >= sizeof(addbuf)) { conflict = 1; break; }
+                n2 = snprintf(addbuf + addlen, sizeof(addbuf) - addlen,
+                              "%s: %s\r\n", hr->name, expanded);
+                if (n2 <= 0 || (size_t)n2 >= sizeof(addbuf) - addlen) {
+                    conflict = 1;
+                    break;
+                }
+                addlen += (size_t)n2;
+            }
+            if (!conflict && addlen) {
+                size_t insert = (size_t)(sep - base) + 2;
+                if (buffer_reserve(resp, addlen)) return -1;
+                memmove(resp->data + insert + addlen, resp->data + insert,
+                        n - insert);
+                memcpy(resp->data + insert, addbuf, addlen);
+                resp->len = n + addlen;
+                resp->data[resp->len] = 0;
+                return 1;
+            }
+        }
+    }
     if (gw_hdr_iter_init(&it, base, hdr_end) != 0) return 0;
     while (gw_hdr_next(&it, &nm, &nl, &val, &vl)) {
         if (name_ieq(nm, nl, "content-length")) have_cl++;
@@ -677,17 +789,20 @@ int mf_gateway_filter_response(const Site *site, Buffer *resp,
         if (body.len != body_len) {
             body_changed = 1;
             body_modified = 1;
-        } else if (body_len && memcmp(body.data ? body.data : "",
-                                      base + hdr_end, body_len) != 0) {
+        } else if (body_len &&
+                   memcmp(body.data ? body.data : "", base + hdr_end,
+                          body_len) != 0) {
             body_modified = 1;
         }
+        if (!body_modified) buffer_free(&body);
     }
-    if (buffer_append(&nb, base, slen)) {
-        buffer_free(&body); return -1;
-    }
-    if (gw_hdr_iter_init(&it, base, hdr_end) != 0) {
-        buffer_free(&body); return -1;
-    }
+    ho.data = hstack;
+    ho.len = 0;
+    ho.cap = sizeof(hstack);
+    ho.heap = 0;
+    hstack[0] = 0;
+    if (sout_raw(&ho, base, slen)) goto fail;
+    if (gw_hdr_iter_init(&it, base, hdr_end) != 0) goto fail;
     while (gw_hdr_next(&it, &nm, &nl, &val, &vl)) {
         int drop = 0;
         for (i = 0; i < site->resp_header_remove_count; i++)
@@ -696,57 +811,55 @@ int mf_gateway_filter_response(const Site *site, Buffer *resp,
             if (name_ieq(nm, nl, site->resp_header_set[i].name)) drop = 1;
         if (body_changed && name_ieq(nm, nl, "content-length")) drop = 1;
         if (drop) { changed = 1; continue; }
-        if (append_checked(&nb, nm, nl) || buffer_puts(&nb, ": ") ||
-            append_checked(&nb, val, vl) || buffer_puts(&nb, "\r\n")) {
-            buffer_free(&nb); buffer_free(&body); return -1;
-        }
+        if (sout_checked(&ho, nm, nl) || sout_raw(&ho, ": ", 2) ||
+            sout_checked(&ho, val, vl) || sout_raw(&ho, "\r\n", 2))
+            goto fail;
     }
     if (body_changed) {
         char clbuf[64];
         int cln = snprintf(clbuf, sizeof(clbuf), "Content-Length: %zu\r\n",
                            body.len);
-        if (cln <= 0 || buffer_append(&nb, clbuf, (size_t)cln)) {
-            buffer_free(&nb); buffer_free(&body); return -1;
-        }
+        if (cln <= 0 || sout_raw(&ho, clbuf, (size_t)cln)) goto fail;
         changed = 1;
     }
     for (i = 0; i < site->resp_header_set_count; i++) {
         const MfHeaderRule *hr = &site->resp_header_set[i];
-        Buffer valbuf = {0};
+        char expanded[2048];
+        size_t elen = 0;
         if (!header_name_valid(hr->name) ||
-            expand_vars(hr->value, vars, &valbuf)) {
-            buffer_free(&valbuf); buffer_free(&nb); buffer_free(&body);
-            return -1;
-        }
-        if (append_checked(&nb, hr->name, strlen(hr->name)) ||
-            buffer_puts(&nb, ": ") ||
-            append_checked(&nb, valbuf.data ? valbuf.data : "", valbuf.len) ||
-            buffer_puts(&nb, "\r\n")) {
-            buffer_free(&valbuf); buffer_free(&nb); buffer_free(&body);
-            return -1;
-        }
-        buffer_free(&valbuf);
+            expand_vars_buf(hr->value, vars, expanded, sizeof(expanded),
+                            &elen) ||
+            sout_checked(&ho, hr->name, strlen(hr->name)) ||
+            sout_raw(&ho, ": ", 2) ||
+            sout_checked(&ho, expanded, elen) ||
+            sout_raw(&ho, "\r\n", 2))
+            goto fail;
         changed = 1;
     }
-    if (buffer_puts(&nb, "\r\n")) {
-        buffer_free(&nb); buffer_free(&body); return -1;
-    }
-    if (body_modified) {
-        if (body.len && buffer_append(&nb, body.data, body.len)) {
-            buffer_free(&nb); buffer_free(&body); return -1;
-        }
-        changed = 1;
-    } else if (body_len) {
-        if (buffer_append(&nb, base + hdr_end, body_len)) {
-            buffer_free(&nb); buffer_free(&body); return -1;
-        }
-    }
-    buffer_free(&body);
-    if (!changed) {
-        buffer_free(&nb);
+    if (sout_raw(&ho, "\r\n", 2)) goto fail;
+    if (!changed && !body_modified) {
+        if (ho.heap) free(ho.data);
+        buffer_free(&body);
         return 0;
     }
-    buffer_free(resp);
-    *resp = nb;
+    {
+        const char *bptr = body_modified ? (body.data ? body.data : "")
+                                         : (base + hdr_end);
+        size_t blen = body_modified ? body.len : body_len;
+        size_t total = ho.len + blen;
+        if (total > resp->len) {
+            if (buffer_reserve(resp, total - resp->len)) goto fail;
+        }
+        if (blen) memmove(resp->data + ho.len, bptr, blen);
+        memcpy(resp->data, ho.data, ho.len);
+        resp->len = total;
+        resp->data[total] = 0;
+    }
+    if (ho.heap) free(ho.data);
+    buffer_free(&body);
     return 1;
+fail:
+    if (ho.heap) free(ho.data);
+    buffer_free(&body);
+    return -1;
 }
