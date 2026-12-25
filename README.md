@@ -457,24 +457,24 @@ worker-scaling data and limitations are in [`BENCHMARKS.md`](BENCHMARKS.md).
 
 | Scenario | Minnow | nginx 1.24.0 | Caddy 2.11.9 |
 |---|---:|---:|---:|
-| Static 1 KiB keep-alive, c=20 | 338,675 req/s | 172,184 req/s (Minnow 1.97x) | 114,438 req/s (Minnow 2.96x) |
-| Static 1 KiB keep-alive, c=100 | 337,785 req/s | 203,987 req/s (1.66x) | 136,269 req/s (2.48x) |
-| 64 KiB cached, c=20 | 111,556 req/s | 120,383 req/s (0.93x) | 60,372 req/s (1.85x) |
-| 1 MiB streamed, c=8 | 10,390 req/s | 8,835 req/s (1.18x) | 6,889 req/s (1.51x) |
-| Connection churn, c=20 | 44,051 req/s | 44,347 req/s (0.99x) | 38,819 req/s (1.13x) |
+| Static 1 KiB keep-alive, c=20 | 354,646 req/s | 173,480 req/s (Minnow 2.04x) | 122,704 req/s (Minnow 2.89x) |
+| Static 1 KiB keep-alive, c=100 | 330,496 req/s | 204,202 req/s (1.62x) | 150,700 req/s (2.19x) |
+| 64 KiB cached, c=20 | 122,288 req/s | 116,938 req/s (1.05x) | 58,513 req/s (2.09x) |
+| 1 MiB streamed, c=8 | 8,941 req/s | 9,705 req/s (0.92x) | 7,160 req/s (1.25x) |
+| Connection churn, c=20 | 47,661 req/s | 46,989 req/s (1.01x) | 44,445 req/s (1.07x) |
 
 Additional Minnow measurements:
 
 | Scenario | Result |
 |---|---:|
-| API gateway auth + response transform, c=20 | 297,619 req/s |
-| API gateway HMAC signing, c=20 | 140,673 req/s |
-| TLS 1.3 keep-alive, c=20 (`ab` OpenSSL client) | 94,346 req/s |
-| 404 / 304 / 206 range, c=20 | 242,053 / 222,552 / 247,975 req/s |
-| Dynamic gzip / gzip sidecar, c=20 | 181,840 / 247,117 req/s |
-| wrk closed-loop, static 1 KiB c=20 | 273,264 req/s; p50 37 µs, p99 367 µs |
-| Binary size (unstripped / stripped) | 444,088 B / 403,632 B |
-| Idle RSS (full TLS/QUIC configuration) | 9,096 KiB |
+| API gateway auth + response transform, c=20 | 319,966 req/s |
+| API gateway HMAC signing, c=20 | 145,391 req/s |
+| TLS 1.3 keep-alive, c=20 (`ab` OpenSSL client) | 111,832 req/s |
+| 404 / 304 / 206 range, c=20 | 239,808 / 232,234 / 256,454 req/s |
+| Dynamic gzip / gzip sidecar, c=20 | 191,693 / 249,917 req/s |
+| wrk closed-loop, static 1 KiB c=20 | 298,036 req/s; p50 31 µs, p99 215 µs |
+| Binary size (unstripped / stripped) | 424,048 B / 391,336 B |
+| Idle RSS (full TLS/QUIC configuration) | 9,312 KiB |
 
 `wrk` and `ab` are closed-loop load generators; tail numbers are observed
 percentiles, not coordinated-omission-corrected latency. Results vary with
