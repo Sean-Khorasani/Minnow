@@ -7809,9 +7809,16 @@ static void print_tls_features(void) {
 static void print_version(void) {
     MfTlsContext *tctx = NULL;
     const MfTlsCapability *tcap = NULL;
+    const char *name = NULL, *ver = NULL;
     mf_tls_context_create(&tctx, &tcap);
-    printf("minnow %s (TLS: %s)\n", MF_VERSION,
-           (tcap && tcap->version) ? tcap->version : "none");
+    if (tcap) {
+        name = tcap->name;
+        ver = tcap->version;
+    }
+    if (name && ver && (!strchr(ver, ' ') || strncmp(ver, name, strlen(name)) != 0))
+        printf("minnow %s (TLS: %s %s)\n", MF_VERSION, name, ver);
+    else
+        printf("minnow %s (TLS: %s)\n", MF_VERSION, ver ? ver : "none");
     if (tctx) mf_tls_context_destroy(tctx);
 }
 
