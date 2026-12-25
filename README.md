@@ -131,8 +131,12 @@ Rules and conventions:
   against the config file’s directory.
 - Invalid configs and conflicting directives fail closed at startup with
   `path:line` errors.
-- `max_connections` is per worker. Each worker process has its own static cache
-  and gateway rate-limit table.
+- `max_connections` is per worker. For `workers > 1`, the master preloads the
+  startup docroot into its cache before fork (bounded by cache limits and
+  skipped when `user`/`group`/`chroot` change worker credentials), so workers
+  inherit cached entries and share untouched body/header pages copy-on-write.
+  Entries loaded after startup and runtime cache updates remain per worker;
+  gateway rate-limit state is shared in SHM.
 
 ### Listeners and virtual hosts
 
@@ -492,9 +496,10 @@ be changed live.
 
 ### Production notes
 
-- Each worker owns its own cache and gateway rate-limit state; choose `workers`
-  for available CPU cores and capacity, and use a shared cache/rate-limit layer
-  externally if strict cross-worker limits are required.
+- For `workers > 1` the master preloads the startup docroot before fork so
+  workers share cached static pages copy-on-write; files inserted or
+  revalidated after startup remain per worker (use `cache_revalidate` to bound
+  divergence). Rate limits and site state live in SHM across workers.
 - Keep `log_level` at `info` or lower in hot paths. Use `log_file` plus
   `SIGHUP` rotation (rename the old file and signal the master) instead of
   piping through a blocking consumer; the async queue keeps the event loop
@@ -599,8 +604,9 @@ release/
   worker also runs the shared-memory admin control thread.
 - Request parsing is incremental with bounded header/body buffers; pipelined
   requests are served on the same connection.
-- Static responses use a bounded LRU cache per worker: small files stay in
-  memory, large files stream directly with nonblocking `sendfile()`.
+- Static responses use a bounded LRU cache: small files stay in memory, large
+  files stream directly with nonblocking `sendfile()`. Multi-worker startup
+  preloads the docroot before fork for copy-on-write sharing across workers.
 - Backends are nonblocking state machines driven by the same event loop;
   connection deadlines use a sorted timer list as the `epoll_wait` timeout.
 - HTTP/2 (`src/http2.c`, `src/hpack.c`) and HTTP/3/QUIC
