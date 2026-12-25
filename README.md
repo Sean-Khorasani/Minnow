@@ -412,8 +412,10 @@ valid UTF-8 with invalid byte sequences replaced by U+FFFD.
 ### Runtime control
 
 Runtime control is enabled by default through a mode-0600 Unix socket
-(`/tmp/mfws-admin-<uid>.sock`) and a shared-memory control block. Configure it
-globally:
+(`/tmp/mfws-admin-<uid>.sock`) and a shared-memory control block namespaced by
+config path, so multiple instances on one host can run independently (give
+each a distinct `admin_listen` path to separate their control sockets).
+Configure it globally:
 
 ```nginx
 admin_listen /run/minnow-admin.sock   # custom path
@@ -479,7 +481,8 @@ be changed live.
   piping through a blocking consumer; the async queue keeps the event loop
   responsive and drops lines when full.
 - `admin_listen` should point to a protected runtime directory owned by the
-  service account.
+  service account. Use one `admin_listen` socket per concurrent instance; the
+  SHM control block itself is isolated per config path and unlinked on exit.
 - Send `SIGTERM` or use `./minnow quit` for graceful shutdown.
 
 ### Privilege drop, chroot, pid file and systemd
