@@ -532,9 +532,9 @@ Latest local verification summary:
 
 | Check | Result |
 |---|---|
-| Integration suite, mbedTLS 3.6.5 | 492 passed, 0 failed |
-| Integration suite, OpenSSL 3.0.13 | 481 passed, 0 failed |
-| Integration suite, OpenSSL 4.1.1 | 548 passed, 0 failed |
+| Integration suite, mbedTLS 3.6.5 | 498 passed, 0 failed |
+| Integration suite, OpenSSL 3.0.13 | 487 passed, 0 failed |
+| Integration suite, OpenSSL 4.1.1 | 554 passed, 0 failed |
 | `make test-codecs` | 99 unit checks passed |
 | HTTP/2 conformance (`h2spec`) | 145/145 passed |
 | Full QA suite (`make test-qa`) | 15 passed, 0 failed, 0 skipped |
