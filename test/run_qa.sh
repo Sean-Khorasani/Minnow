@@ -4,11 +4,11 @@
 # stability soak + benchmark matrix, benchmark regression, nginx/Caddy
 # comparison, Valgrind leak check, ASan/UBSan live/stability probe, Clang
 # Static Analyzer (optional Coverity hook) and OSV dependency scan.
-# Usage: sh test/run_qa.sh [webserver_binary]
+# Usage: sh test/run_qa.sh [minnow_binary]
 set -u
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 cd "$ROOT" || exit 2
-WS=${1:-./webserver}
+WS=${1:-./minnow}
 TMP=$(mktemp -d "${TMPDIR:-/tmp}/minnow-qa-XXXXXX")
 export TMP
 PASS=0
