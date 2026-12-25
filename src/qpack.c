@@ -392,6 +392,13 @@ int qpack_decoder_feed_encoder(QpackDecoder *dec,
     size_t pos = 0;
     if (MF_UNLIKELY(!dec || (!data && len))) return -1;
     if (MF_UNLIKELY(dec->failed)) return -1;
+    /* Bound partially-received encoder-stream instructions: a peer must not
+     * be able to grow this buffer indefinitely by announcing a huge string
+     * length and trickling bytes. */
+    if (len > 64u * 1024u || dec->enc_pending.len > 64u * 1024u - len) {
+        dec->failed = 1;
+        return -1;
+    }
     if (len && buffer_append(&dec->enc_pending, data, len)) {
         dec->failed = 1;
         return -1;
