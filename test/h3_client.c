@@ -125,6 +125,14 @@ static const char *resp_header(const Resp *r, const char *name) {
     return NULL;
 }
 
+static int resp_body_has(const Resp *r, const char *needle) {
+    size_t n = strlen(needle);
+    if (!r || !r->body || n > r->blen) return 0;
+    for (size_t i = 0; i + n <= r->blen; i++)
+        if (!memcmp(r->body + i, needle, n)) return 1;
+    return 0;
+}
+
 typedef struct { const char *name; const char *value; } Extra;
 
 static SSL *request_send(SSL *conn, const char *method, const char *path,
@@ -366,6 +374,27 @@ int main(int argc, char **argv) {
         usleep(1000);
     }
     test_server_streams();
+    resp_free(&r);
+
+    /* Built-in health/metrics endpoints bridged over HTTP/3. */
+    req = request_start(conn, "GET", "/healthz", NULL, 0, NULL, 0);
+    check(req && request_finish(conn, req, &r) == 0 && r.status == 200 &&
+          resp_body_has(&r, "\"status\":\"unavailable\"") == 0 &&
+          resp_body_has(&r, "\"status\":\"ok\""),
+          "get-healthz-json");
+    if (req) SSL_free(req);
+    resp_free(&r);
+    req = request_start(conn, "GET", "/metrics", NULL, 0, NULL, 0);
+    check(req && request_finish(conn, req, &r) == 0 && r.status == 200 &&
+          resp_body_has(&r, "# TYPE minnow_requests_total counter") &&
+          resp_body_has(&r, "minnow_up 1"),
+          "get-metrics-prometheus");
+    {
+        const char *mct = resp_header(&r, "content-type");
+        check(mct && strstr(mct, "text/plain") != NULL,
+              "get-metrics-content-type");
+    }
+    if (req) SSL_free(req);
     resp_free(&r);
 
     /* 404. */
