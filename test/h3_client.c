@@ -127,9 +127,10 @@ static const char *resp_header(const Resp *r, const char *name) {
 
 typedef struct { const char *name; const char *value; } Extra;
 
-static SSL *request_start(SSL *conn, const char *method, const char *path,
-                          const Extra *extra, size_t nextra,
-                          const unsigned char *body, size_t body_len) {
+static SSL *request_send(SSL *conn, const char *method, const char *path,
+                         const Extra *extra, size_t nextra,
+                         const unsigned char *body, size_t body_len,
+                         int conclude) {
     SSL *req = SSL_new_stream(conn, 0);
     if (!req) return NULL;
     HpackField f[16];
@@ -158,11 +159,17 @@ static SSL *request_start(SSL *conn, const char *method, const char *path,
         bad = 1;
     if (!bad && write_all(req, (const unsigned char *)out.data, out.len) != 0)
         bad = 1;
-    if (!bad && !SSL_stream_conclude(req, 0)) bad = 1;
+    if (!bad && conclude && !SSL_stream_conclude(req, 0)) bad = 1;
     buffer_free(&sec);
     buffer_free(&out);
     if (bad) { SSL_free(req); return NULL; }
     return req;
+}
+
+static SSL *request_start(SSL *conn, const char *method, const char *path,
+                          const Extra *extra, size_t nextra,
+                          const unsigned char *body, size_t body_len) {
+    return request_send(conn, method, path, extra, nextra, body, body_len, 1);
 }
 
 static int request_finish(SSL *conn, SSL *req, Resp *out) {
@@ -317,6 +324,7 @@ int main(int argc, char **argv) {
             h3_settings_defaults(&cs);
             cs.max_field_section_size = 65536;
             cs.has_max_field_section_size = 1;
+            cs.h3_datagram = 1;
             t = H3_STREAM_CONTROL;
             ok = buffer_append(&b, &t, 1) == 0 &&
                  h3_settings_encode_frame(&b, &cs) == 0 &&
@@ -439,6 +447,161 @@ int main(int argc, char **argv) {
         if (q2) SSL_free(q2);
         resp_free(&a);
         resp_free(&b);
+    }
+
+    /* WebTransport over HTTP/3: extended CONNECT, WT bidi stream echo,
+     * WT uni stream, capsule session close (draft-ietf-webtrans-http3-17). */
+    {
+        Extra proto[] = { { ":protocol", "webtransport-h3" } };
+        SSL *wc = request_send(conn, "CONNECT", "/wt", proto, 1, NULL, 0, 0);
+        Resp cr;
+        memset(&cr, 0, sizeof(cr));
+        int got_headers = 0;
+        Buffer raw = {0};
+        if (wc) {
+            for (int i = 0; i < 5000 && !got_headers; i++) {
+                unsigned char tmp[4096];
+                size_t n = 0;
+                int r = SSL_read_ex(wc, tmp, sizeof(tmp), &n);
+                if (r == 1) {
+                    buffer_append(&raw, tmp, n);
+                    if (raw.len) {
+                        H3Frame fr;
+                        size_t consumed = 0;
+                        if (h3_frame_decode((const unsigned char *)raw.data,
+                                            raw.len, &fr, &consumed) == 0 &&
+                            fr.type == H3_FRAME_HEADERS) {
+                            QpackDecoder qd;
+                            qpack_decoder_init(&qd, 0);
+                            if (qpack_decoder_decode_section(&qd, fr.payload,
+                                    fr.payload_len, cr.hdrs, 48, &cr.nh,
+                                    65536, NULL) == 0) {
+                                for (size_t j = 0; j < cr.nh; j++)
+                                    if (!strcmp(cr.hdrs[j].name, ":status"))
+                                        cr.status = atoi(cr.hdrs[j].value);
+                                got_headers = 1;
+                            }
+                            qpack_decoder_destroy(&qd);
+                        }
+                    }
+                    continue;
+                }
+                int ec = SSL_get_error(wc, r);
+                if (ec != SSL_ERROR_WANT_READ && ec != SSL_ERROR_WANT_WRITE)
+                    break;
+                SSL_handle_events(conn);
+                pump_incoming(conn);
+                usleep(500);
+            }
+        }
+        check(got_headers && cr.status == 200, "wt-connect-200");
+        resp_free(&cr);
+        buffer_free(&raw);
+        uint64_t sid = wc ? SSL_get_stream_id(wc) : UINT64_MAX;
+        check(wc && (sid & 3u) == 0, "wt-session-id-client-bidi");
+
+        /* Bidirectional WebTransport stream: 0x41 signal, session ID, data;
+         * server echoes payload back on the stream. */
+        SSL *wb = wc ? SSL_new_stream(conn, 0) : NULL;
+        if (wb) {
+            Buffer b = {0};
+            uint8_t vb[16];
+            int n;
+            n = h3_varint_encode(vb, sizeof(vb), H3_WT_STREAM_SIGNAL);
+            buffer_append(&b, vb, (size_t)n);
+            n = h3_varint_encode(vb, sizeof(vb), sid);
+            buffer_append(&b, vb, (size_t)n);
+            buffer_append(&b, "ping-wt", 7);
+            int wok = write_all(wb, (const unsigned char *)b.data, b.len) == 0;
+            buffer_free(&b);
+            Buffer echo = {0};
+            for (int i = 0; i < 5000 && echo.len < 7; i++) {
+                unsigned char tmp[256];
+                size_t nread = 0;
+                int r = SSL_read_ex(wb, tmp, sizeof(tmp), &nread);
+                if (r == 1) { buffer_append(&echo, tmp, nread); continue; }
+                int ec = SSL_get_error(wb, r);
+                if (ec != SSL_ERROR_WANT_READ && ec != SSL_ERROR_WANT_WRITE)
+                    break;
+                SSL_handle_events(conn);
+                usleep(500);
+            }
+            check(wok && echo.len == 7 && memcmp(echo.data, "ping-wt", 7) == 0,
+                  "wt-bidi-echo");
+            buffer_free(&echo);
+            SSL_stream_conclude(wb, 0);
+            int eof = 0;
+            for (int i = 0; i < 5000 && !eof; i++) {
+                unsigned char tmp[64];
+                size_t nread = 0;
+                int r = SSL_read_ex(wb, tmp, sizeof(tmp), &nread);
+                if (r == 1) continue;
+                int ec = SSL_get_error(wb, r);
+                if (ec == SSL_ERROR_ZERO_RETURN) eof = 1;
+                else if (ec != SSL_ERROR_WANT_READ && ec != SSL_ERROR_WANT_WRITE)
+                    break;
+                SSL_handle_events(conn);
+                usleep(500);
+            }
+            check(eof, "wt-bidi-fin");
+            SSL_free(wb);
+        } else {
+            check(0, "wt-bidi-echo");
+            check(0, "wt-bidi-fin");
+        }
+        /* Unidirectional WebTransport stream: stream type 0x54 + session ID. */
+        if (wc) {
+            SSL *wu = SSL_new_stream(conn, SSL_STREAM_FLAG_UNI);
+            Buffer b = {0};
+            uint8_t vb[16];
+            int n = h3_varint_encode(vb, sizeof(vb), H3_STREAM_WEBTRANSPORT);
+            buffer_append(&b, vb, (size_t)n);
+            n = h3_varint_encode(vb, sizeof(vb), sid);
+            buffer_append(&b, vb, (size_t)n);
+            buffer_append(&b, "wt-uni", 6);
+            check(wu && write_all(wu, (const unsigned char *)b.data, b.len) == 0 &&
+                  SSL_stream_conclude(wu, 0), "wt-uni-stream-sent");
+            buffer_free(&b);
+            if (wu) SSL_free(wu);
+        } else {
+            check(0, "wt-uni-stream-sent");
+        }
+        /* Close session with WT_CLOSE_SESSION capsule on CONNECT DATA stream;
+         * server must send FIN on the CONNECT stream. */
+        if (wc) {
+            uint8_t code[4] = { 0, 0, 0, 0 };
+            Buffer cap = {0}, frame = {0}, vb = {0};
+            uint8_t hb[16];
+            int n = h3_varint_encode(hb, sizeof(hb), H3_WT_CLOSE_SESSION);
+            buffer_append(&cap, hb, (size_t)n);
+            n = h3_varint_encode(hb, sizeof(hb), 4);
+            buffer_append(&cap, hb, (size_t)n);
+            buffer_append(&cap, code, 4);
+            h3_frame_encode(&frame, H3_FRAME_DATA,
+                            (const unsigned char *)cap.data, cap.len);
+            check(write_all(wc, (const unsigned char *)frame.data,
+                            frame.len) == 0, "wt-close-capsule-sent");
+            SSL_stream_conclude(wc, 0);
+            buffer_free(&cap); buffer_free(&frame); buffer_free(&vb);
+            int eof = 0;
+            for (int i = 0; i < 5000 && !eof; i++) {
+                unsigned char tmp[128];
+                size_t nread = 0;
+                int r = SSL_read_ex(wc, tmp, sizeof(tmp), &nread);
+                if (r == 1) continue;
+                int ec = SSL_get_error(wc, r);
+                if (ec == SSL_ERROR_ZERO_RETURN) eof = 1;
+                else if (ec != SSL_ERROR_WANT_READ && ec != SSL_ERROR_WANT_WRITE)
+                    break;
+                SSL_handle_events(conn);
+                usleep(500);
+            }
+            check(eof, "wt-close-session-fin");
+            SSL_free(wc);
+        } else {
+            check(0, "wt-close-capsule-sent");
+            check(0, "wt-close-session-fin");
+        }
     }
 
     for (int i = 0; i < nins; i++) {
