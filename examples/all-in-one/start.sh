@@ -1,5 +1,5 @@
 #!/bin/sh
-# Start the all-in-one front door: ONE webserver process, ONE config file
+# Start the all-in-one front door: ONE Minnow process, ONE config file
 # hosting every sample app (webui, guestbook, cgi-retro, ws-chat,
 # sse-dashboard, gallery, fastapi, sinatra) plus name-vhost demo blocks.
 #
@@ -12,15 +12,15 @@ LOGDIR=/tmp/minnow
 LOG="$LOGDIR/all-in-one.log"
 mkdir -p "$LOGDIR"
 
-if [ ! -x "$ROOT/webserver" ]; then
-  echo "building webserver..."
+if [ ! -x "$ROOT/minnow" ]; then
+  echo "building minnow..."
   make -C "$ROOT" >/dev/null
 fi
 
 fuser -k 8080/tcp 8081/tcp 8082/tcp 8083/tcp 8084/tcp 8085/tcp 8086/tcp 8087/tcp 8090/tcp 8091/tcp 2>/dev/null || true
 sleep 0.3
 
-setsid nohup "$ROOT/webserver" "$HERE/webserver.conf" >"$LOG" 2>&1 </dev/null &
+setsid nohup "$ROOT/minnow" "$HERE/minnow.conf" >"$LOG" 2>&1 </dev/null &
 
 i=0
 while [ "$i" -lt 40 ]; do
