@@ -149,6 +149,11 @@ int mf_tls_context_reseed(MfTlsContext *ctx);
 /* Frees the context. */
 void mf_tls_context_destroy(MfTlsContext *ctx);
 
+/* Marks a context as retired (after a config reload swapped in a new one).
+ * It is freed immediately when no live connection references it, otherwise
+ * when the last such connection is destroyed. */
+void mf_tls_context_retire(MfTlsContext *ctx);
+
 /* ---- per-connection lifecycle (worker processes) ---- */
 
 /* Creates a TLS connection state bound to fd (nonblocking). site_mask is a
