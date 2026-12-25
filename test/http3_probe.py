@@ -114,6 +114,59 @@ def find_openssl_prefix():
     return None
 
 
+def start_backend(cmd, logname):
+    lf = open(os.path.join(TMP, logname), 'wb')
+    p = subprocess.Popen(cmd, stdout=lf, stderr=lf,
+                         start_new_session=True)
+    p._lf = lf
+    p._path = os.path.join(TMP, logname)
+    PROCS.append(p)
+    return p
+
+
+def wait_port(port, timeout=5.0):
+    end = time.time() + timeout
+    while time.time() < end:
+        try:
+            s = socket.create_connection(('127.0.0.1', port), timeout=0.2)
+            s.close()
+            return True
+        except OSError:
+            time.sleep(0.05)
+    return False
+
+
+WS_ECHO_SRC = r"""
+import socket, sys, threading
+port = int(sys.argv[1])
+s = socket.socket()
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(('127.0.0.1', port))
+s.listen(8)
+def handle(c):
+    try:
+        pre = b''
+        while b'\n' not in pre:
+            d = c.recv(4096)
+            if not d:
+                return
+            pre += d
+        rest = pre.split(b'\n', 1)[1]
+        if rest:
+            c.sendall(rest)
+        while True:
+            d = c.recv(4096)
+            if not d:
+                break
+            c.sendall(d)
+    finally:
+        c.close()
+while True:
+    c, _ = s.accept()
+    threading.Thread(target=handle, args=(c,), daemon=True).start()
+"""
+
+
 def main():
     features = subprocess.check_output([WS, '--tls-features'],
                                        text=True, timeout=10).strip()
@@ -171,15 +224,43 @@ def main():
             '    tls_early_data 1\n'
             '    health_path /healthz\n'
             '    metrics_path /metrics\n'
+            '    proxy /node 127.0.0.1:18190\n'
+            '    fastcgi /php 127.0.0.1:18191 /index.php\n'
+            '    ws /ws 127.0.0.1:18192\n'
+            '    proxy /down 127.0.0.1:18199\n'
             '}\n' % (TCP_PORT, root, CERT, KEY, UDP_PORT))
     p = start_server(conf)
+    ws_echo_script = os.path.join(TMP, 'ws_echo.py')
+    with open(ws_echo_script, 'w') as f:
+        f.write(WS_ECHO_SRC)
+    b_node = start_backend(['node', os.path.join(HERE, 'node_backend.js'),
+                            '18190'], 'node_be.log')
+    b_fcgi = start_backend(['python3', os.path.join(HERE, 'fcgi_responder.py'),
+                            '127.0.0.1:18191'], 'fcgi_be.log')
+    b_ws = start_backend(['python3', ws_echo_script, '18192'], 'ws_be.log')
     try:
+        if not (wait_port(18190) and wait_port(18191) and wait_port(18192)):
+            check('backends-started', False,
+                  open(b_node._path, errors='replace').read()[:200] +
+                  open(b_fcgi._path, errors='replace').read()[:200] +
+                  open(b_ws._path, errors='replace').read()[:200])
+        else:
+            check('backends-started', True)
         env = dict(os.environ)
         env['LD_LIBRARY_PATH'] = (os.path.join(prefix, 'lib') + ':' +
                                   env.get('LD_LIBRARY_PATH', ''))
-        run = subprocess.run([client_bin, str(UDP_PORT)], capture_output=True,
-                             text=True, timeout=45, env=env)
-        out = (run.stdout or '') + (run.stderr or '')
+        try:
+            run = subprocess.run([client_bin, str(UDP_PORT)],
+                                 capture_output=True, text=True, timeout=90,
+                                 env=env)
+            out = (run.stdout or '') + (run.stderr or '')
+            rc = run.returncode
+        except subprocess.TimeoutExpired as ex:
+            out = ((ex.stdout or b'').decode(errors='replace')
+                   if isinstance(ex.stdout, bytes) else (ex.stdout or ''))
+            out += ((ex.stderr or b'').decode(errors='replace')
+                    if isinstance(ex.stderr, bytes) else (ex.stderr or ''))
+            rc = -1
         seen = 0
         for line in out.splitlines():
             if line.startswith('H3C-PASS '):
@@ -188,13 +269,15 @@ def main():
             elif line.startswith('H3C-FAIL '):
                 check(line[len('H3C-FAIL '):].strip(), False)
                 seen += 1
-        check('h3-client-suite-ran', seen > 0 and run.returncode == 0,
-              'rc=%d out=%s' % (run.returncode, out[:300]))
+        check('h3-client-suite-ran', seen > 0 and rc == 0,
+              'rc=%d out=%s' % (rc, out[-600:]))
         check('server-alive-after-http3', p.poll() is None,
               'server exited %r log=%s' %
               (p.poll(), open(p._path + '.log', errors='replace').read()[:300]))
     finally:
         stop_proc(p)
+        for bp in (b_node, b_fcgi, b_ws):
+            stop_proc(bp)
 
     print('http3 probe: %d passed, %d failed' % (len(PASS), len(FAIL)),
           flush=True)
