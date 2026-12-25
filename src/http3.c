@@ -886,10 +886,8 @@ static int h3_build_response(H3Conn *h3, H3Stream *st, H3Response *resp,
             if (h3_connection_header(h->name, h->name_len)) continue;
             total += h->name_len;
         }
-        if (total) {
-            lname = malloc(total);
-            if (!lname) { rc = H3_ERR_INTERNAL_ERROR; goto done; }
-        }
+        lname = malloc(total ? total : 1);
+        if (!lname) { rc = H3_ERR_INTERNAL_ERROR; goto done; }
         for (i = 0; i < resp->header_count; i++) {
             HHeader *h = &resp->headers[i];
             if (h->name_len == 0 || h->name[0] == ':') continue;
@@ -1804,10 +1802,8 @@ static uint64_t h3_encode_and_send_headers(H3Conn *h3, uint64_t stream_id,
             }
             total += h->name_len;
         }
-        if (total) {
-            lname = malloc(total);
-            if (!lname) return H3_ERR_INTERNAL_ERROR;
-        }
+        lname = malloc(total ? total : 1);
+        if (!lname) return H3_ERR_INTERNAL_ERROR;
         for (i = 0; i < header_count; i++) {
             const HHeader *h = &headers[i];
             if (with_status) {
