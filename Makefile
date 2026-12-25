@@ -98,11 +98,13 @@ fuzz: test/fuzz_lite
 	./test/fuzz_lite
 
 # Standalone RFC 7541 HPACK + RFC 9113 frame codec unit tests (no TLS needed).
-test-codecs: test/test_hpack_h2 test/test_qpack test/test_http3 test/test_deflate test/test_quic_recovery test/test_quic test/test_quic_crypto
+test-codecs: test/test_hpack_h2 test/test_qpack test/test_http3 test/test_deflate test/test_memory test/test_uring test/test_quic_recovery test/test_quic test/test_quic_crypto
 	./test/test_hpack_h2
 	./test/test_qpack
 	./test/test_http3
 	./test/test_deflate
+	./test/test_memory
+	./test/test_uring
 	./test/test_quic_recovery
 	./test/test_quic
 	./test/test_quic_crypto
@@ -118,6 +120,12 @@ test/test_http3: test/test_http3.c src/http3.c src/http3.h src/qpack.c src/qpack
 
 test/test_deflate: test/test_deflate.c src/deflate.c src/deflate.h src/util.c src/util.h
 	$(CC) $(CFLAGS) -Isrc -o $@ test/test_deflate.c src/deflate.c src/util.c
+
+test/test_memory: test/test_memory.c src/slab.c src/slab.h src/pool.c src/pool.h src/util.c src/util.h
+	$(CC) $(CFLAGS) -Isrc -o $@ test/test_memory.c src/slab.c src/pool.c src/util.c
+
+test/test_uring: test/test_uring.c src/uring.c src/uring.h
+	$(CC) $(CFLAGS) -Isrc -o $@ test/test_uring.c src/uring.c
 
 test/test_quic_recovery: test/test_quic_recovery.c src/quic_recovery.c src/quic_recovery.h
 	$(CC) $(CFLAGS) -Isrc -o $@ test/test_quic_recovery.c src/quic_recovery.c
@@ -155,5 +163,5 @@ install: $(TARGET)
 	install -m 644 $(CONF) $(DESTDIR)$(PREFIX)/etc/$(TARGET)/$(CONF)
 
 clean:
-	rm -f $(OBJS) src/tls/tls_mbedtls.o src/tls/tls_openssl.o src/header_end_x86_64.o test/pq/test_pq test/pq/test_dsa test/test_hpack_h2 test/test_qpack test/test_http3 test/test_deflate test/test_quic_recovery test/test_quic test/test_quic_crypto test/fuzz_lite $(TARGET) $(TLS_STAMP)
+	rm -f $(OBJS) src/tls/tls_mbedtls.o src/tls/tls_openssl.o src/header_end_x86_64.o test/pq/test_pq test/pq/test_dsa test/test_hpack_h2 test/test_qpack test/test_http3 test/test_deflate test/test_quic_recovery test/test_quic test/test_quic_crypto test/fuzz_lite test/test_memory test/test_uring $(TARGET) $(TLS_STAMP)
 	$(MAKE) -C $(MBEDTLS_DIR) clean
