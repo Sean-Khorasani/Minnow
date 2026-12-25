@@ -43,7 +43,7 @@ and `curl`.
 ```sh
 # from the repository root
 sh examples/sse-dashboard/start-backend.sh   # Node SSE + JSON backend :4001
-sh examples/sse-dashboard/start-frontend.sh  # C webserver on :8084
+sh examples/sse-dashboard/start-frontend.sh  # Minnow on :8084
 # open http://127.0.0.1:8084/
 ```
 
@@ -62,7 +62,7 @@ curl -sN --max-time 1 http://127.0.0.1:8084/events
 sse-dashboard/
 ├── public/             # index.html, style.css, app.js (canvas charts, logs)
 ├── server.js           # zero-dep Node SSE + JSON backend
-├── webserver.conf      # C front door (:8084, proxy /events + /api -> :4001)
+├── minnow.conf      # C front door (:8084, proxy /events + /api -> :4001)
 ├── start-backend.sh    # start Node backend on :4001
 ├── start-frontend.sh   # start C front door on :8084
 └── README.md
