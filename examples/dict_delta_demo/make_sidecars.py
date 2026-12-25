@@ -12,7 +12,7 @@ dictionary stream, per RFC 9842 Section 4).
 The server serves these sidecar files verbatim (zero runtime compression
 library dependency) only when the client's Available-Dictionary SHA-256 hash
 matches the embedded hash. Neither Minnow nor this script is linked into
-`webserver`; ctypes calls into system libzstd/libbrotli only run offline here.
+`minnow`; ctypes calls into system libzstd/libbrotli only run offline here.
 
 Also prints zstd --patch-from CLI equivalent for dcz streams if preferred.
 """
