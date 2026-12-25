@@ -849,7 +849,14 @@ static void conn_update(Conn *c) {
     /* Apply configured response transforms before any eager flush; this also
      * covers static responses queued inside serve_static() (which calls us
      * before dispatch_request returns). */
-    if (c->state == 2 && !c->gw_resp_filtered) gateway_filter_response(c);
+    if (c->state == 2 && !c->gw_resp_filtered) {
+        if (c->site && (c->site->resp_header_set_count ||
+                        c->site->resp_header_remove_count ||
+                        c->site->resp_body_replace_count))
+            gateway_filter_response(c);
+        else
+            c->gw_resp_filtered = 1;
+    }
     if (c->is_h2) { h2_conn_update(c); return; }
     /* Eager write pump: try the nonblocking flush immediately from the event
      * that produced the response. Only fall back to EPOLLOUT when the socket
@@ -1387,6 +1394,7 @@ static int serve_static(Conn *c) {
     const Site *site = c->site;
     size_t root_len;
     int r, is_head;
+    int gw_resp_xform = mf_gateway_has_response_transform(site);
 
     /* Preconditions only run after method and existence checks (RFC 9110
      * §13.2.1: non-2xx/412 outcomes take precedence). */
@@ -1755,7 +1763,7 @@ static int serve_static(Conn *c) {
         c->fast_size == (size_t)entry->stat.size &&
         c->fast_path_hash == path_hash64(fs) &&
         c->req.keep_alive && c->req_id[0] && strlen(c->req_id) == 16 &&
-        !mf_gateway_has_response_transform(site) && !site->early_hints &&
+        !gw_resp_xform && !site->early_hints &&
         strcmp(c->fast_etag, entry->etag) == 0 &&
         c->out.data && c->out.cap >= c->fast_len + 1) {
         memcpy(c->out.data + c->fast_reqid_off, c->req_id, 16);
@@ -1774,7 +1782,7 @@ static int serve_static(Conn *c) {
     conn_out_reset(c);
     if (!content_encoding) {
         int fast_candidate = !c->is_h2 && !c->tls && !c->fake && !is_head &&
-                             !mf_gateway_has_response_transform(site) &&
+                             !gw_resp_xform &&
                              !site->early_hints && c->req.keep_alive &&
                              c->req_id[0] && strlen(c->req_id) == 16 &&
                              entry->data && entry->stat.size < 4096 &&
@@ -2032,7 +2040,11 @@ static void dispatch_request(Conn *c) {
     /* API gateway: API key auth, rate limits, request signing and request
      * header transformations run before path-error responses or routing so
      * unauthenticated/tampered requests cannot probe path decoding first. */
-    if (gateway_apply_request(c, c->in.data, c->req.header_len)) return;
+    if (c->site->api_auth || c->site->rate_limit_count ||
+        c->site->request_signing || c->site->req_header_set_count ||
+        c->site->req_header_remove_count) {
+        if (gateway_apply_request(c, c->in.data, c->req.header_len)) return;
+    }
     if (r) {
         send_error(c, r);
         conn_update(c);
