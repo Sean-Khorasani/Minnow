@@ -1,11 +1,11 @@
 # Minnow build
 #
-#   make          build webserver (mbedTLS backend, vendored static)
+#   make          build minnow (mbedTLS backend, vendored static)
 #   make TLS_BACKEND=openssl   build against system OpenSSL shared libs
 #   make TLS_BACKEND=openssl OPENSSL_PREFIX=/path/to/openssl
 #                             build against a non-system OpenSSL (e.g. 4.1.1)
 #   make test     run the test suite (needs node + python3 + openssl CLI)
-#   make run      build and run with webserver.conf
+#   make run      build and run with minnow.conf
 #   make clean
 
 CC      ?= gcc
@@ -47,15 +47,15 @@ ASMS    := src/header_end_x86_64.S
 OBJS    := $(SRCS:.c=.o) src/header_end_x86_64.o
 # Compile all primitives for warning coverage, but link only what the selected
 # backend uses: mbedTLS's patched glue calls ML-KEM (+Keccak), OpenSSL uses
-# its native ML-KEM/ML-DSA. Phase 6 QUIC can link the rest from src/crypto/.
+# its native ML-KEM/ML-DSA. QUIC builds can link the rest from src/crypto/.
 ifeq ($(TLS_BACKEND),mbedtls)
 CRYPTO_LINK_OBJS := src/crypto/kem_ml.o src/crypto/keccak.o
 else
 CRYPTO_LINK_OBJS :=
 endif
 LINK_OBJS := $(filter-out src/crypto/%,$(OBJS)) $(CRYPTO_LINK_OBJS)
-TARGET  := webserver
-CONF    := webserver.conf
+TARGET  := minnow
+CONF    := minnow.conf
 
 .PHONY: all clean test test-pq test-dsa test-codecs fuzz fuzz-libfuzzer \
         fuzz-afl analyze test-qa bench perf stability bench-matrix compare run install FORCE
