@@ -96,6 +96,14 @@ else
     bad "asan-no-reports (server failed to start)"
     bad "asan-server-clean-exit (server failed to start)"
 fi
+if ASAN_OPTIONS="detect_leaks=1:halt_on_error=1:abort_on_error=0:print_stats=0" \
+   UBSAN_OPTIONS="halt_on_error=1:print_stacktrace=1" \
+   python3 test/stability_probe.py "$BIN" --seconds 2 --asan \
+   >"$TMP/stability.log" 2>&1; then
+    ok "asan-stability-soak"
+else
+    bad "asan-stability-soak ($(tail -3 "$TMP/stability.log" | tr '\n' ' '))"
+fi
 fuser -k "$PORT/tcp" >/dev/null 2>&1 || true
 rm -rf "$TMP"
 echo "asan probe: $PASS passed, $FAIL failed"
