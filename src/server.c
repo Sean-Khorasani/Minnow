@@ -771,9 +771,12 @@ static void send_error(Conn *c, int status) {
                                "Content-Type: text/plain; charset=utf-8\r\n"
                                "Content-Length: %zu\r\n"
                                "%s"
+                               "%s"
                                "X-Request-Id: %s\r\n"
                                "Connection: %s\r\n\r\n%s",
-                          status, text, date, strlen(text), alt, reqid,
+                          status, text, date, strlen(text), alt,
+                          status == 405 ? "Allow: GET, HEAD\r\n" : "",
+                          reqid,
                           c->req.keep_alive ? "keep-alive" : "close", body);
         }
     }
@@ -5386,7 +5389,7 @@ static void refresh_listener_defaults(void) {
  * the connection address-validated; TLS CRYPTO handling is wired on top of
  * this layer in a later step. Bounded per-worker CID table + idle expiry. */
 
-#define MF_QUIC_UDP_MAX_CONNS 64
+#define MF_QUIC_UDP_MAX_CONNS 256
 #define MF_QUIC_SCID_LEN 8
 #define MF_QUIC_TOKEN_LEN 24
 #define MF_QUIC_RETRY_MAX_AGE_MS 60000ull
