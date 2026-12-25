@@ -1,7 +1,8 @@
 #!/bin/sh
 # Comprehensive QA runner: fuzzing (fuzz-lite + libFuzzer + optional AFL++),
-# Hypothesis property tests, h2spec conformance, benchmark regression,
-# nginx/Caddy comparison, Valgrind leak check, ASan/UBSan live probe, Clang
+# Hypothesis property tests, h2spec conformance, multi-scenario perf +
+# stability soak + benchmark matrix, benchmark regression, nginx/Caddy
+# comparison, Valgrind leak check, ASan/UBSan live/stability probe, Clang
 # Static Analyzer (optional Coverity hook) and OSV dependency scan.
 # Usage: sh test/run_qa.sh [webserver_binary]
 set -u
@@ -59,6 +60,7 @@ run_step hypothesis-properties "" python3 test/test_properties.py "$WS"
 run_step conformance-h2spec "" python3 test/conformance_probe.py "$WS"
 run_step perf-suite "" python3 test/perf_suite.py "$WS" --requests 2000 --no-probe
 run_step stability-probe "" python3 test/stability_probe.py "$WS" --seconds 2
+run_step bench-matrix "" python3 test/bench_matrix.py "$WS" --quick --no-compare --no-wrk
 run_step benchmark-regression "" python3 test/bench_regression.py "$WS" --count "${QA_BENCH_COUNT:-800}"
 if [ -n "${CADDY:-}" ] || command -v caddy >/dev/null 2>&1 || [ -x "$HOME/.local/bin/caddy" ]; then
     run_step benchmark-compare "" python3 test/compare_probe.py "$WS" --requests 1000
