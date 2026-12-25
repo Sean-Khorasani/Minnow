@@ -8,7 +8,7 @@ binary size / idle RSS / TLS / QUIC metrics. Supports JSON snapshots and
 before/after comparison so each major change can be measured consistently.
 
 Usage:
-  python3 test/perf_suite.py ./webserver [--requests N] [--rounds R]
+  python3 test/perf_suite.py ./minnow [--requests N] [--rounds R]
       [--json FILE] [--compare BEFORE.json] [--no-syscalls] [--no-probe]
 """
 import argparse
@@ -180,7 +180,7 @@ def signed_headers(method='GET', path='/', body=b''):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument('binary', nargs='?', default='./webserver')
+    ap.add_argument('binary', nargs='?', default='./minnow')
     ap.add_argument('--requests', type=int, default=5000)
     ap.add_argument('--rounds', type=int, default=3)
     ap.add_argument('--json', default='')
@@ -194,7 +194,7 @@ def main():
         # allow relative to current directory when invoked from elsewhere
         ws = os.path.abspath(args.binary)
     if not os.path.isfile(ws):
-        print('missing webserver: ' + args.binary)
+        print('missing minnow: ' + args.binary)
         return 2
     tmp = tempfile.mkdtemp(prefix='minnow-perf-')
     root = os.path.join(tmp, 'root')
