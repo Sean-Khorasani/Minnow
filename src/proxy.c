@@ -21,6 +21,11 @@
 #include <sys/un.h>
 #endif
 
+/* Responses larger than this are streamed to the client instead of being
+ * buffered in memory (response transforms/gzip only apply to buffered
+ * responses). */
+#define PROXY_STREAM_THRESHOLD (256u * 1024u)
+
 typedef struct Proxy {
     const BackendOps *ops;
     int fd;
@@ -33,7 +38,8 @@ typedef struct Proxy {
     Buffer pending;  /* streaming mode: body bytes the client socket took */
     int connected;
     int headers_done;
-    int streaming;   /* 1 = text/event-stream: body goes straight to client */
+    int streaming;   /* 1 = body goes straight to client */
+    int stream_with_length; /* streamed response carries Content-Length */
     int body_mode;    /* 0 = content-length, 1 = chunked, 2 = until EOF */
     uint64_t content_length, body_done;
     int chunk_state;  /* 0 = size line, 1 = data, 2 = data CRLF */
@@ -204,6 +210,7 @@ static void parse_headers(Proxy *p) {
         probe.header_len = (size_t)end;
         p->content_length = 0;
         p->body_mode = 2; /* default: response ends with the connection */
+        p->stream_with_length = 0;
         http_header_iter_init(&probe, p->recv.data, &iter);
         while (http_header_next(&iter, &name, &value)) {
             if (slice_ieq(name, "content-length")) {
@@ -225,9 +232,18 @@ static void parse_headers(Proxy *p) {
             }
         }
     }
+    if (!p->streaming && p->body_mode == 0 &&
+        p->content_length > PROXY_STREAM_THRESHOLD) {
+        /* Large fixed-length response: stream it instead of buffering the
+         * whole body in memory. */
+        p->streaming = 1;
+        p->stream_with_length = 1;
+    }
     build_response_head(p, p->recv.data, (size_t)end);
     if (p->streaming) {
-        /* De-chunked raw body, terminated by connection close. */
+        if (p->stream_with_length)
+            buffer_printf(&p->response, "Content-Length: %llu\r\n",
+                          (unsigned long long)p->content_length);
         buffer_puts(&p->response, "Connection: close\r\n\r\n");
         stream_to_client(p, p->response.data, p->response.len);
     }
