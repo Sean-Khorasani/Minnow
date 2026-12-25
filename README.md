@@ -226,7 +226,9 @@ redirect https://example.com/
 | `tls_min_version <1.2\|1.3>` | Minimum protocol version |
 | `tls_alpn <list>` | ALPN protocols: `http/1.1` or `h2,http/1.1` |
 | `tls_tickets <0\|1>` | Session tickets/resumption (default `1`) |
-| `tls_crl <file>` | CRL loaded into the verify store |
+| `tls_crl <file>` | CRL for client-certificate verification (enforced when mTLS is active) |
+| `tls_client_ca <file>` | CA bundle used to verify client certificates |
+| `tls_verify_client <0\|1\|optional\|required>` | Client certificate policy: off, required, or optional (default `0`) |
 | `tls_ocsp_staple <der>` | Static DER OCSP response (OpenSSL backend) |
 | `tls_cert_compression <0\|1>` | RFC 8879 zlib certificate compression (OpenSSL ≥ 4.0 built with zlib) |
 | `tls_cert_pq`, `tls_key_pq` | Optional ML-DSA dual-certificate pair (OpenSSL ≥ 3.5) |
@@ -260,11 +262,17 @@ ChaCha20-Poly1305-SHA256. TLS 1.2 uses ECDHE-ECDSA/RSA with those AEAD suites
 `SecP256r1MLKEM768`, `SecP384r1MLKEM1024`, `MLKEM768`/`512`/`1024` where the
 backend supports them, plus classical `X25519`, `P-256` and `P-384`.
 
-| Backend | ML-KEM groups | ML-DSA auth | OCSP stapling | QUIC/HTTP/3 | ECH |
-|---|---|---|---|---|---|
-| mbedTLS 3.6.5 (vendored) | yes | no | no | no | no |
-| OpenSSL 3.0.13 | no | no | yes | no | no |
-| OpenSSL ≥ 3.5 (tested 4.1.1) | yes | yes | yes | yes | OpenSSL ≥ 4 |
+**mTLS:** add `tls_client_ca` plus `tls_verify_client required` (numeric `1`
+is an alias for required) or `tls_verify_client optional` to request client
+certificates. Optional mode allows an absent certificate but rejects a
+presented certificate that fails chain or CRL verification. `tls_crl` is
+loaded per site and enforced as part of client-certificate verification.
+
+| Backend | ML-KEM groups | ML-DSA auth | OCSP stapling | mTLS/CRL | QUIC/HTTP/3 | ECH |
+|---|---|---|---|---|---|---|
+| mbedTLS 3.6.5 (vendored) | yes | no | no | yes | no | no |
+| OpenSSL 3.0.13 | no | no | yes | yes | no | no |
+| OpenSSL ≥ 3.5 (tested 4.1.1) | yes | yes | yes | yes | yes | OpenSSL ≥ 4 |
 
 Unsupported directives fail closed with line-numbered configuration errors.
 
@@ -438,11 +446,12 @@ connections.
 Reload keeps the site count, listener set, cache policy, timing limits,
 global worker/connection limits and TLS policy (minimum version, tickets,
 ALPN, certificate compression) unchanged; these require a restart. TLS
-certificate, key, CRL and OCSP files are re-read into a fresh TLS context, so
-certificate rotation takes effect for new connections without a restart
-(existing TLS connections finish with the previous context). Other per-site
-settings (`root`, `index`, `server_name`, `strict_host`, routes, HTTP/2
-settings, early hints, redirects and logging) can be changed live.
+certificate, key, CRL, OCSP, client-CA files and client verification policy are
+re-read into a fresh TLS context, so certificate rotation takes effect for new
+connections without a restart (existing TLS connections finish with the
+previous context). Other per-site settings (`root`, `index`, `server_name`,
+`strict_host`, routes, HTTP/2 settings, early hints, redirects and logging) can
+be changed live.
 
 ### Production notes
 
@@ -605,11 +614,12 @@ See [`examples/README.md`](examples/README.md) for setup details.
   signing has no replay cache within the skew window.
   Secrets are plaintext in the config file and are never logged.
 - TLS 1.2/1.3 suites and groups are fixed for predictable security. mbedTLS
-  supports ML-KEM key exchange but not ML-DSA, OCSP stapling, QUIC/HTTP3,
-  ECH or server certificate compression. ECH requires OpenSSL ≥ 4.0;
-  certificate compression requires OpenSSL ≥ 4.0 built with zlib.
-  `tls_crl` is parsed into the verify store, but client-certificate (mTLS)
-  enforcement is not implemented yet. SLH-DSA is not implemented.
+  supports ML-KEM key exchange and client-certificate mTLS/CRL verification but
+  not ML-DSA, OCSP stapling, QUIC/HTTP3, ECH or server certificate compression.
+  ECH requires OpenSSL ≥ 4.0; certificate compression requires OpenSSL ≥ 4.0
+  built with zlib. `tls_client_ca` + `tls_verify_client` enforce client
+  certificates per site, and `tls_crl` revocation is enforced when configured
+  (no OCSP client-certificate revocation). SLH-DSA is not implemented.
 - `tls_early_data` requires `quic_listen`; `tls_sct` is rejected as
   unsupported.
 - WebSocket support is an opaque frame tunnel: extensions, subprotocol
