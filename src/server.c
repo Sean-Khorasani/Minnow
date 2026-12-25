@@ -1720,14 +1720,39 @@ static int serve_static(Conn *c) {
         c->file_rem = is_head ? 0 : (uint64_t)entry->stat.size;
         c->state = 2;
         buffer_append(&c->out, entry->header, entry->header_len);
-        buffer_puts(&c->out, "Accept-Ranges: bytes\r\n");
-        append_static_vary(c);
-        append_dict_link_and_uad(c);
-        append_alt_svc(c);
-        buffer_printf(&c->out, "X-Request-Id: %s\r\n",
-                      c->req_id[0] ? c->req_id : "-");
-        buffer_puts(&c->out, c->req.keep_alive ? "Connection: keep-alive\r\n\r\n"
-                                               : "Connection: close\r\n\r\n");
+        if (!site->dict_rule_count && !site->quic_listen_count &&
+            site_vary_accept_encoding(site)) {
+            char tail[192];
+            int tn = snprintf(tail, sizeof(tail),
+                              "Accept-Ranges: bytes\r\n"
+                              "Vary: Accept-Encoding\r\n"
+                              "X-Request-Id: %s\r\nConnection: %s\r\n\r\n",
+                              c->req_id[0] ? c->req_id : "-",
+                              c->req.keep_alive ? "keep-alive" : "close");
+            if (tn > 0 && (size_t)tn < sizeof(tail))
+                buffer_append(&c->out, tail, (size_t)tn);
+            else {
+                buffer_puts(&c->out, "Accept-Ranges: bytes\r\n");
+                append_static_vary(c);
+                buffer_printf(&c->out, "X-Request-Id: %s\r\n",
+                              c->req_id[0] ? c->req_id : "-");
+                buffer_puts(&c->out,
+                            c->req.keep_alive
+                                ? "Connection: keep-alive\r\n\r\n"
+                                : "Connection: close\r\n\r\n");
+            }
+        } else {
+            buffer_puts(&c->out, "Accept-Ranges: bytes\r\n");
+            append_static_vary(c);
+            append_dict_link_and_uad(c);
+            append_alt_svc(c);
+            buffer_printf(&c->out, "X-Request-Id: %s\r\n",
+                          c->req_id[0] ? c->req_id : "-");
+            buffer_puts(&c->out,
+                        c->req.keep_alive
+                            ? "Connection: keep-alive\r\n\r\n"
+                            : "Connection: close\r\n\r\n");
+        }
         if (entry->data) {
             if (is_head) {
                 c->file_off = entry->stat.size;
