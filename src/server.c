@@ -157,6 +157,7 @@ struct Conn {
     uint64_t fast_path_hash;
     const Site *fast_site;
     char fast_etag[48];
+    char fast_api_key_id[MF_GW_NAME_LEN]; /* identity baked into gw template */
     CacheEntry *cache_hint; /* last live static entry (not pinned) */
     int sent_100_continue; /* interim 100 Continue already sent for request */
     uint64_t deadline;      /* ms, 0 = none */
@@ -702,6 +703,26 @@ static void gateway_filter_response(Conn *c) {
     (void)mf_gateway_filter_response(c->site, &c->out, &vars);
 }
 
+/* Response-header transforms that can be baked into the per-connection
+ * static response template.  The template only patches X-Request-Id and is
+ * keyed by api_key_id, so rules that themselves use $request_id or rewrite
+ * X-Request-Id stay on the generic per-request path. */
+static int gateway_response_template_eligible(const Site *site) {
+    unsigned i;
+    if (!site || !site->resp_header_set_count ||
+        site->resp_header_remove_count || site->resp_body_replace_count)
+        return 0;
+    for (i = 0; i < site->resp_header_set_count; i++) {
+        const MfHeaderRule *hr = &site->resp_header_set[i];
+        if (strcasecmp(hr->name, "X-Request-Id") == 0)
+            return 0;
+        if (strstr(hr->value, "$request_id") ||
+            strstr(hr->value, "${request_id}"))
+            return 0;
+    }
+    return 1;
+}
+
 static int gateway_apply_request(Conn *c, const char *raw, size_t raw_len) {
     MfGatewayResult res;
     if (!c || !c->site) return 0;
@@ -714,7 +735,6 @@ static int gateway_apply_request(Conn *c, const char *raw, size_t raw_len) {
         snprintf(c->api_key_id, sizeof(c->api_key_id), "%s", res.api_key_id);
     }
     if (c->site->rate_limit_count) {
-        memset(&res, 0, sizeof(res));
         if (mf_gateway_rate_limit(&g_gateway, c->site,
                                   (unsigned)(c->site - cfg.sites),
                                   c->client, c->api_key_id, now_ms(), &res)) {
@@ -723,7 +743,6 @@ static int gateway_apply_request(Conn *c, const char *raw, size_t raw_len) {
         }
     }
     if (c->site->request_signing) {
-        memset(&res, 0, sizeof(res));
         if (mf_gateway_check_signature(c->site, raw, raw_len,
                                        c->req.method.p, c->req.method.n,
                                        c->req.target.p, c->req.target.n,
@@ -1416,6 +1435,8 @@ static int serve_static(Conn *c) {
     size_t root_len;
     int r, is_head;
     int gw_resp_xform = mf_gateway_has_response_transform(site);
+    int gw_template_ok = !gw_resp_xform ||
+                         gateway_response_template_eligible(site);
 
     /* Preconditions only run after method and existence checks (RFC 9110
      * §13.2.1: non-2xx/412 outcomes take precedence). */
@@ -1784,7 +1805,9 @@ static int serve_static(Conn *c) {
         c->fast_size == (size_t)entry->stat.size &&
         c->fast_path_hash == path_hash64(fs) &&
         c->req.keep_alive && c->req_id[0] && strlen(c->req_id) == 16 &&
-        !gw_resp_xform && !site->early_hints &&
+        gw_template_ok && !site->early_hints &&
+        (!gw_resp_xform ||
+         strcmp(c->fast_api_key_id, c->api_key_id) == 0) &&
         strcmp(c->fast_etag, entry->etag) == 0 &&
         c->out.data && c->out.cap >= c->fast_len + 1) {
         memcpy(c->out.data + c->fast_reqid_off, c->req_id, 16);
@@ -1795,6 +1818,7 @@ static int serve_static(Conn *c) {
         c->state = 2;
         c->fast_sending = 1;
         c->fast_send_off = 0;
+        if (gw_resp_xform) c->gw_resp_filtered = 1;
         c->ctl_status = 200;
         c->ctl_bytes = is_head ? 0 : (uint64_t)entry->stat.size;
         conn_update(c);
@@ -1803,7 +1827,7 @@ static int serve_static(Conn *c) {
     conn_out_reset(c);
     if (!content_encoding) {
         int fast_candidate = !c->is_h2 && !c->tls && !c->fake && !is_head &&
-                             !gw_resp_xform &&
+                             gw_template_ok &&
                              !site->early_hints && c->req.keep_alive &&
                              c->req_id[0] && strlen(c->req_id) == 16 &&
                              entry->data && entry->stat.size < 4096 &&
@@ -1847,19 +1871,6 @@ static int serve_static(Conn *c) {
                             ? "Connection: keep-alive\r\n\r\n"
                             : "Connection: close\r\n\r\n");
         }
-        if (fast_candidate) {
-            const char *rid = "X-Request-Id: ";
-            size_t hlen = c->out.len, k;
-            int found = 0;
-            for (k = 0; k + 14 + 16 <= hlen; k++) {
-                if (memcmp(c->out.data + k, rid, 14) == 0) {
-                    fast_reqid_off = k + 14;
-                    found = 1;
-                    break;
-                }
-            }
-            if (!found) fast_candidate = 0;
-        }
         if (entry->data) {
             if (is_head) {
                 c->file_off = entry->stat.size;
@@ -1880,6 +1891,32 @@ static int serve_static(Conn *c) {
                 c->file_rem = 0;
             }
         }
+        if (fast_candidate && gw_resp_xform) {
+            /* Bake the static response-header transform into the template
+             * once so keep-alive requests reuse it with just the request-id
+             * patch.  conn_update() will skip re-applying it. */
+            gateway_filter_response(c);
+        }
+        if (fast_candidate) {
+            const char *rid = "X-Request-Id: ";
+            size_t hlen = c->out.len, hdr_end = hlen, k;
+            int found = 0;
+            for (k = 0; k + 3 < hlen; k++) {
+                if (c->out.data[k] == '\r' && c->out.data[k + 1] == '\n' &&
+                    c->out.data[k + 2] == '\r' && c->out.data[k + 3] == '\n') {
+                    hdr_end = k + 4;
+                    break;
+                }
+            }
+            for (k = 0; k + 14 + 16 <= hdr_end; k++) {
+                if (memcmp(c->out.data + k, rid, 14) == 0) {
+                    fast_reqid_off = k + 14;
+                    found = 1;
+                    break;
+                }
+            }
+            if (!found) fast_candidate = 0;
+        }
         if (fast_candidate && !c->closing) {
             c->fast_entry = entry;
             c->fast_data = entry->data;
@@ -1887,6 +1924,8 @@ static int serve_static(Conn *c) {
             c->fast_path_hash = path_hash64(fs);
             c->fast_site = site;
             snprintf(c->fast_etag, sizeof(c->fast_etag), "%s", entry->etag);
+            snprintf(c->fast_api_key_id, sizeof(c->fast_api_key_id), "%s",
+                     c->api_key_id);
             c->fast_len = c->out.len;
             c->fast_reqid_off = fast_reqid_off;
             c->fast_valid = 0;
