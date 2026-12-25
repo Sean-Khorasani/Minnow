@@ -362,11 +362,13 @@ static const BackendOps fcgi_ops = {
 Backend *backend_create_fastcgi(const Route *route,
                                 const HttpRequest *request,
                                 const char *raw_headers,
-                                const char *client_addr, uint16_t server_port,
+                                const char *client_addr,
+                                const char *server_addr, uint16_t server_port,
                                 const char *decoded_path,
                                 const MfClient *client) {
     FastCGI *f = calloc(1, sizeof(FastCGI));
     (void)client;
+    (void)server_addr;
     if (!f || !request) { free(f); return NULL; }
     f->ops = &fcgi_ops;
     f->fd = -1;
