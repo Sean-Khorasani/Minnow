@@ -40,6 +40,7 @@
 #include <netinet/tcp.h>
 #include <pthread.h>
 #include <sys/epoll.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/uio.h>
@@ -7679,36 +7680,60 @@ static int cfg_reload_validate_locked(const Config *nc, char *err,
     return 0;
 }
 
+/* Config is several MiB (fixed-size site tables), so config reloads must
+ * not allocate it on a thread stack: the default 8 MiB stack can be close
+ * to exhaustion and touched pages would stay resident per worker. */
+static Config *cfg_load_alloc(const char *path, char *e, size_t elen) {
+    Config *nc = mmap(NULL, sizeof(*nc), PROT_READ | PROT_WRITE,
+                      MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (nc == MAP_FAILED) {
+        snprintf(e, elen, "out of memory");
+        return NULL;
+    }
+    /* config_load expects a pre-defaulted Config (as in main). */
+    config_defaults(nc);
+    if (config_load(path, nc, e, elen)) {
+        munmap(nc, sizeof(*nc));
+        return NULL;
+    }
+    return nc;
+}
+
+static void cfg_free_alloc(Config *nc) {
+    if (nc) munmap(nc, sizeof(*nc));
+}
+
 int mf_cfg_validate(const char *path, char *err, size_t err_len) {
-    Config nc;
+    Config *nc;
     char e[256];
     int rc;
-    config_defaults(&nc);
-    if (config_load(path, &nc, e, sizeof(e))) {
+    nc = cfg_load_alloc(path, e, sizeof(e));
+    if (!nc) {
         snprintf(err, err_len, "config error: %s", e);
         return -1;
     }
     mf_cfg_lock();
-    rc = cfg_reload_validate_locked(&nc, err, err_len);
+    rc = cfg_reload_validate_locked(nc, err, err_len);
     mf_cfg_unlock();
+    cfg_free_alloc(nc);
     return rc;
 }
 
 int mf_cfg_reload(const char *path, char *err, size_t err_len) {
-    Config nc;
+    Config *nc;
     char e[256];
     Site *old_base;
     unsigned old_count;
 
-    /* config_load expects a pre-defaulted Config (as in main). */
-    config_defaults(&nc);
-    if (config_load(path, &nc, e, sizeof(e))) {
+    nc = cfg_load_alloc(path, e, sizeof(e));
+    if (!nc) {
         snprintf(err, err_len, "config error: %s", e);
         return -1;
     }
     mf_cfg_lock();
-    if (cfg_reload_validate_locked(&nc, err, err_len)) {
+    if (cfg_reload_validate_locked(nc, err, err_len)) {
         mf_cfg_unlock();
+        cfg_free_alloc(nc);
         return -1;
     }
     old_base = cfg.sites;
@@ -7731,8 +7756,9 @@ int mf_cfg_reload(const char *path, char *err, size_t err_len) {
     /* Atomic swap: the struct copy lands in the same cfg.sites storage,
      * so pointers taken above stay valid and alias the new Site
      * objects. */
-    cfg = nc;
+    cfg = *nc;
     mf_cfg_unlock();
+    cfg_free_alloc(nc);
     return 0;
 }
 
