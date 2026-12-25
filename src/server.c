@@ -4182,6 +4182,10 @@ static void h2_run(Conn *c) {
                         s->fr->settings_received && !s->goaway_peer &&
                         !s->close_after_flush;
     }
+    if (stopping && h2_count_active(s) == 0 && s->out.len == 0) {
+        conn_close(c);
+        return;
+    }
     if (s->out.len)
         dl_set(c, now_ms() + (uint64_t)c->site->send_timeout * 1000u);
     else if (h2_count_active(s) == 0)
@@ -7843,6 +7847,15 @@ static int run_master(void) {
     /* Forward the stop signal to all workers and wait for a clean exit. */
     for (i = 0; i < nchildren; i++) kill(children[i], SIGTERM);
     {
+        unsigned li;
+        for (li = 0; li < listener_count; li++) {
+            if (listeners[li].fd >= 0) { close(listeners[li].fd); listeners[li].fd = -1; }
+        }
+        for (li = 0; li < quic_listener_count; li++) {
+            if (quic_listeners[li].fd >= 0) { close(quic_listeners[li].fd); quic_listeners[li].fd = -1; }
+        }
+    }
+    {
         uint64_t deadline = now_ms() + 10000;
         while (nchildren > 0) {
             pid_t pid;
@@ -7862,12 +7875,6 @@ static int run_master(void) {
             kill(children[i], SIGKILL);
             waitpid(children[i], NULL, 0);
         }
-    }
-    for (i = 0; i < listener_count; i++) {
-        if (listeners[i].fd >= 0) close(listeners[i].fd);
-    }
-    for (i = 0; i < quic_listener_count; i++) {
-        if (quic_listeners[i].fd >= 0) close(quic_listeners[i].fd);
     }
     if (admin_fd >= 0) { close(admin_fd); admin_fd = -1; }
     if (admin_socket_path[0]) unlink(admin_socket_path);
@@ -7972,9 +7979,55 @@ static void worker_loop(void) {
         }
     }
 
-    while (!stopping) {
+    {
+    int shutting_down = 0;
+    uint64_t shutdown_deadline = 0;
+    while (!shutting_down || active_conns > 0) {
         int timeout = -1;
         int n, i;
+        if (!shutting_down && stopping) {
+            shutting_down = 1;
+            shutdown_deadline = now_ms() + 5000;
+            /* Stop accepting new work and detach listeners from this worker.
+             * Close idle connections; give active requests up to 5 s to finish. */
+            for (li = 0; li < listener_count; li++) {
+                if (listeners[li].fd >= 0) {
+                    epoll_ctl(ep_fd, EPOLL_CTL_DEL, listeners[li].fd, NULL);
+                    close(listeners[li].fd);
+                    listeners[li].fd = -1;
+                }
+            }
+            for (li = 0; li < quic_listener_count; li++) {
+                if (quic_listeners[li].fd >= 0) {
+                    epoll_ctl(ep_fd, EPOLL_CTL_DEL, quic_listeners[li].fd, NULL);
+                    close(quic_listeners[li].fd);
+                    quic_listeners[li].fd = -1;
+                }
+            }
+            {
+                Conn *kk = dl_head;
+                while (kk) {
+                    Conn *nx = kk->dl_next;
+                    if (!kk->closing) {
+                        if (kk->is_h2 && !kk->h2_stream) {
+                            if (kk->h2s && h2_count_active(kk->h2s) == 0 &&
+                                kk->h2s->out.len == 0)
+                                conn_close(kk);
+                            else
+                                dl_set(kk, shutdown_deadline);
+                        } else if (!kk->is_h2 && kk->state == 0 &&
+                                   kk->in.len == 0) {
+                            conn_close(kk);
+                        } else {
+                            dl_set(kk, shutdown_deadline);
+                        }
+                    }
+                    kk = nx;
+                }
+            }
+        }
+        if (shutting_down && active_conns == 0) break;
+        if (shutting_down && now_ms() >= shutdown_deadline) break;
         /* Zero-downtime config reload: pick up config path/generation
          * published in the SHM control block by the admin `reload`
          * command. Each process swaps its own cfg copy and re-points
@@ -8017,6 +8070,12 @@ static void worker_loop(void) {
          * socket traffic is arriving. 10 wakeups/s per idle worker is
          * negligible and avoids stale config on quiet workers. */
         if (timeout < 0 || timeout > 100) timeout = 100;
+        if (shutting_down) {
+            int64_t rem = (int64_t)shutdown_deadline - (int64_t)now_ms();
+            if (rem <= 0) break;
+            if (timeout > (int)rem) timeout = (int)rem;
+            if (timeout > 50) timeout = 50;
+        }
         n = epoll_wait(ep_fd, events, (int)(sizeof(events) / sizeof(events[0])),
                        timeout);
         if (n < 0) {
@@ -8188,6 +8247,7 @@ static void worker_loop(void) {
         }
         reap_closed();
     }
+    }
     reap_closed();
     {
         unsigned s;
@@ -8196,8 +8256,10 @@ static void worker_loop(void) {
     free(caches);
     {
         unsigned l;
-        for (l = 0; l < listener_count; l++) close(listeners[l].fd);
-        for (l = 0; l < quic_listener_count; l++) close(quic_listeners[l].fd);
+        for (l = 0; l < listener_count; l++)
+            if (listeners[l].fd >= 0) close(listeners[l].fd);
+        for (l = 0; l < quic_listener_count; l++)
+            if (quic_listeners[l].fd >= 0) close(quic_listeners[l].fd);
     }
     if (tls_ctx) {
         mf_tls_context_destroy(tls_ctx);
