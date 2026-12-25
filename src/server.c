@@ -612,7 +612,7 @@ static void send_gateway_error(Conn *c, const MfGatewayResult *res,
     }
     if (blen < 0) blen = 0;
     if ((size_t)blen >= sizeof(body)) blen = (int)sizeof(body) - 1;
-    buffer_free(out);
+    buffer_clear(out);
     buffer_printf(out, "HTTP/1.1 %d %s\r\n"
                        "Content-Type: application/json\r\n"
                        "Content-Length: %d\r\n",
@@ -700,7 +700,7 @@ static void send_error(Conn *c, int status) {
     int is_head = slice_ieq(c->req.method, "HEAD");
     const char *body = is_head ? "" : text;
     Buffer *out = &c->out;
-    buffer_free(out);
+    buffer_clear(out);
     /* X-Request-Id for tracing: echo client-supplied ID or our generated one. */
     const char *reqid = c->req_id[0] ? c->req_id : "-";
     {
@@ -755,7 +755,7 @@ static void send_error(Conn *c, int status) {
 
 static void send_redirect(Conn *c, const char *url) {
     Buffer *out = &c->out;
-    buffer_free(out);
+    buffer_clear(out);
     const char *reqid = c->req_id[0] ? c->req_id : "-";
     buffer_printf(out, "HTTP/1.1 301 Moved Permanently\r\n"
                        "Location: %s\r\n"
@@ -1052,7 +1052,7 @@ static void serve_304_variant(Conn *c, const char *etag, uint64_t mtime,
     Buffer *out = &c->out;
     char date[30];
     http_format_date(mtime, date);
-    buffer_free(out);
+    buffer_clear(out);
     const char *reqid = c->req_id[0] ? c->req_id : "-";
     buffer_printf(out, "HTTP/1.1 304 Not Modified\r\n"
                        "ETag: %s\r\n"
@@ -1248,7 +1248,7 @@ static void queue_static_status(Conn *c, CacheEntry *entry, int status,
     const char *mime = ctype ? ctype : http_mime(c->path);
     char lm[30];
     http_format_date(entry->stat.mtime_sec, lm);
-    buffer_free(out);
+    buffer_clear(out);
     if (status == 206)
         buffer_puts(out, "HTTP/1.1 206 Partial Content\r\n");
     else
@@ -1589,7 +1589,7 @@ static int serve_static(Conn *c) {
                     (unsigned long long)a, (unsigned long long)b,
                     (unsigned long long)entry->stat.size,
                     entry->etag, date);
-                buffer_free(&c->out);
+                buffer_clear(&c->out);
                 if (hn > 0) buffer_append(&c->out, hdr, (size_t)hn);
                 append_static_vary(c);
                 if (c->cache && c->cache->cache_max_age)
@@ -1664,7 +1664,7 @@ static int serve_static(Conn *c) {
                         "Content-Type: %s\r\nContent-Length: %zu\r\n"
                         "Accept-Ranges: bytes\r\nETag: %s\r\nLast-Modified: %s\r\n",
                         ctype, mb.len, entry->etag, date);
-                    buffer_free(&c->out);
+                    buffer_clear(&c->out);
                     if (hn > 0) buffer_append(&c->out, hdr, (size_t)hn);
                     append_static_vary(c);
                     append_alt_svc(c);
@@ -1688,7 +1688,7 @@ static int serve_static(Conn *c) {
     }
 
     /* Full 200 response (identity, dynamic gzip or precompressed sidecar). */
-    buffer_free(&c->out);
+    buffer_clear(&c->out);
     if (!content_encoding) {
         c->entry = entry;
         c->file_off = 0;
@@ -4410,7 +4410,7 @@ static void handle_backend_done(Conn *c) {
     if (response) {
         uint64_t body_bytes = 0;
         int resp_status = response_status_body(response, &body_bytes);
-        buffer_free(&c->out);
+        buffer_clear(&c->out);
         buffer_append(&c->out, response->data ? response->data : "",
                       response->len);
         /* Append X-Request-Id before the final blank line. The response
