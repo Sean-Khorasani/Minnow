@@ -15,6 +15,8 @@ typedef struct {
 } Buffer;
 
 void buffer_free(Buffer *buffer);
+/* Reset length to 0 while keeping a bounded reusable allocation. */
+void buffer_clear(Buffer *buffer);
 int buffer_reserve(Buffer *buffer, size_t extra);
 int buffer_append(Buffer *buffer, const void *data, size_t len);
 int buffer_puts(Buffer *buffer, const char *text);
