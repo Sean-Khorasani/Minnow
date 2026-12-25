@@ -62,6 +62,8 @@ static void site_defaults(Site *site) {
     site->http2_max_header_list_line = 0;
     site->log_level = MF_LOG_INFO;      /* default verbosity */
     site->log_format = MF_LOG_FORMAT_COMMON;
+    strcpy(site->api_key_header, "X-API-Key");
+    site->signing_max_skew = 300;
 }
 
 void config_defaults(Config *cfg) {
@@ -450,6 +452,46 @@ static int site_add_name(Site *site, const char *text) {
     if (name->name[0] == '*' && name->name[1] == '.') name->is_wildcard = 1;
     site->name_count++;
     return 0;
+}
+
+static int gw_token_valid(const char *s) {
+    size_t i, n = strlen(s);
+    if (!n || n >= MF_GW_NAME_LEN) return 0;
+    for (i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+              (c >= '0' && c <= '9') || c == '-' || c == '_'))
+            return 0;
+    }
+    return 1;
+}
+
+static int gw_visible_value(const char *s) {
+    size_t i, n = strlen(s);
+    if (n >= MF_GW_VALUE_LEN) return 0;
+    for (i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (c < 0x20 || c == 0x7f) return 0;
+    }
+    return 1;
+}
+
+static int gw_secret_valid(const char *s) {
+    size_t i, n = strlen(s);
+    if (!n || n >= MF_GW_SECRET_LEN) return 0;
+    for (i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (c < 0x21 || c > 0x7e) return 0;
+    }
+    return 1;
+}
+
+static int gw_body_value_valid(const char *s) {
+    size_t i, n = strlen(s);
+    if (n >= MF_GW_BODY_LEN) return 0;
+    for (i = 0; i < n; i++)
+        if ((unsigned char)s[i] < 0x20 && s[i] != '\t') return 0;
+    return 1;
 }
 
 /* ---------- directive application ---------- */
@@ -905,6 +947,142 @@ static int apply_directive(Parser *ps, char **words, int n) {
         REQUIRE(2);
         if (!site) site = &cfg->sites[0];
         if (parse_size(words[1], &site->max_body)) BAD_VALUE();
+    } else if (!strcmp(words[0], "api_auth")) {
+        unsigned v;
+        if (!site) site = &cfg->sites[0];
+        if (n != 2 || parse_uint(words[1], 1, &v)) BAD_VALUE();
+        site->api_auth = (int)v;
+        site->api_auth_line = ps->line_no;
+    } else if (!strcmp(words[0], "api_key")) {
+        MfApiKey *k;
+        if (!site) site = &cfg->sites[0];
+        if (n != 3) return parser_fail_at(ps, ps->line_no,
+                                          "api_key expects <id> <secret>");
+        if (site->api_key_count >= MF_MAX_API_KEYS)
+            return parser_fail_at(ps, ps->line_no, "too many api_key entries");
+        if (!gw_token_valid(words[1]) || !gw_secret_valid(words[2]))
+            return parser_fail_at(ps, ps->line_no, "invalid api_key id or secret");
+        k = &site->api_keys[site->api_key_count];
+        memset(k, 0, sizeof(*k));
+        snprintf(k->id, sizeof(k->id), "%s", words[1]);
+        snprintf(k->secret, sizeof(k->secret), "%s", words[2]);
+        k->line = ps->line_no;
+        site->api_key_count++;
+    } else if (!strcmp(words[0], "api_key_header")) {
+        if (!site) site = &cfg->sites[0];
+        if (n != 2 || !gw_token_valid(words[1])) BAD_VALUE();
+        if (copy_string(site->api_key_header, sizeof(site->api_key_header),
+                        words[1])) BAD_VALUE();
+    } else if (!strcmp(words[0], "rate_limit")) {
+        MfRateLimitRule *rl;
+        unsigned lim, win, scope;
+        if (!site) site = &cfg->sites[0];
+        if (n != 4) return parser_fail_at(ps, ps->line_no,
+                                          "rate_limit expects <requests> <window_seconds> <ip|api_key|client>");
+        if (parse_uint(words[1], 1000000000u, &lim) || !lim ||
+            parse_uint(words[2], 86400u, &win) || !win)
+            return parser_fail_at(ps, ps->line_no, "rate_limit numeric values must be positive (window <= 86400)");
+        if (!strcmp(words[3], "ip")) scope = MF_RATE_IP;
+        else if (!strcmp(words[3], "api_key")) scope = MF_RATE_API_KEY;
+        else if (!strcmp(words[3], "client")) scope = MF_RATE_CLIENT;
+        else return parser_fail_at(ps, ps->line_no,
+                                   "rate_limit scope must be ip, api_key or client");
+        if (site->rate_limit_count >= MF_MAX_RATE_LIMITS)
+            return parser_fail_at(ps, ps->line_no, "too many rate_limit rules (max 3 per site)");
+        {
+            unsigned j;
+            for (j = 0; j < site->rate_limit_count; j++)
+                if (site->rate_limits[j].scope == scope)
+                    return parser_fail_at(ps, ps->line_no,
+                                          "duplicate rate_limit scope (one rule per scope)");
+        }
+        rl = &site->rate_limits[site->rate_limit_count++];
+        rl->limit = lim; rl->window = win; rl->scope = scope;
+        rl->line = ps->line_no;
+    } else if (!strcmp(words[0], "request_signing")) {
+        unsigned v;
+        if (!site) site = &cfg->sites[0];
+        if (n != 2 || parse_uint(words[1], 1, &v)) BAD_VALUE();
+        site->request_signing = (int)v;
+        site->request_signing_line = ps->line_no;
+    } else if (!strcmp(words[0], "signing_key")) {
+        MfSigningKey *k;
+        if (!site) site = &cfg->sites[0];
+        if (n != 3) return parser_fail_at(ps, ps->line_no,
+                                          "signing_key expects <id> <secret>");
+        if (site->signing_key_count >= MF_MAX_SIGNING_KEYS)
+            return parser_fail_at(ps, ps->line_no, "too many signing_key entries");
+        if (!gw_token_valid(words[1]) || !gw_secret_valid(words[2]))
+            return parser_fail_at(ps, ps->line_no, "invalid signing_key id or secret");
+        k = &site->signing_keys[site->signing_key_count];
+        memset(k, 0, sizeof(*k));
+        snprintf(k->id, sizeof(k->id), "%s", words[1]);
+        snprintf(k->secret, sizeof(k->secret), "%s", words[2]);
+        k->line = ps->line_no;
+        site->signing_key_count++;
+    } else if (!strcmp(words[0], "signing_max_skew")) {
+        if (!site) site = &cfg->sites[0];
+        if (n != 2 || parse_uint(words[1], 86400u, &site->signing_max_skew) ||
+            !site->signing_max_skew)
+            return parser_fail_at(ps, ps->line_no,
+                                  "signing_max_skew expects 1..86400 seconds");
+        site->signing_max_skew_line = ps->line_no;
+    } else if (!strcmp(words[0], "request_header_set") ||
+               !strcmp(words[0], "response_header_set")) {
+        MfHeaderRule *hr;
+        int is_req = strncmp(words[0], "request_header_", 15) == 0;
+        if (!site) site = &cfg->sites[0];
+        if (n != 3) return parser_fail_at(ps, ps->line_no,
+                                          "%s expects <Name> <Value>", words[0]);
+        if (!gw_token_valid(words[1]) || !gw_visible_value(words[2]))
+            return parser_fail_at(ps, ps->line_no,
+                                  "invalid transformation header name or value");
+        if (is_req) {
+            if (site->req_header_set_count >= MF_MAX_GW_HEADER_RULES)
+                return parser_fail_at(ps, ps->line_no, "too many request_header_set rules");
+            hr = &site->req_header_set[site->req_header_set_count++];
+        } else {
+            if (site->resp_header_set_count >= MF_MAX_GW_HEADER_RULES)
+                return parser_fail_at(ps, ps->line_no, "too many response_header_set rules");
+            hr = &site->resp_header_set[site->resp_header_set_count++];
+        }
+        memset(hr, 0, sizeof(*hr));
+        snprintf(hr->name, sizeof(hr->name), "%s", words[1]);
+        snprintf(hr->value, sizeof(hr->value), "%s", words[2]);
+        hr->line = ps->line_no;
+    } else if (!strcmp(words[0], "request_header_remove") ||
+               !strcmp(words[0], "response_header_remove")) {
+        int is_req = strncmp(words[0], "request_header_", 15) == 0;
+        if (!site) site = &cfg->sites[0];
+        if (n != 2 || !gw_token_valid(words[1]))
+            return parser_fail_at(ps, ps->line_no,
+                                  "%s expects <Name>", words[0]);
+        if (is_req) {
+            if (site->req_header_remove_count >= MF_MAX_GW_HEADER_RULES)
+                return parser_fail_at(ps, ps->line_no, "too many request_header_remove rules");
+            snprintf(site->req_header_remove[site->req_header_remove_count++],
+                     MF_GW_NAME_LEN, "%s", words[1]);
+        } else {
+            if (site->resp_header_remove_count >= MF_MAX_GW_HEADER_RULES)
+                return parser_fail_at(ps, ps->line_no, "too many response_header_remove rules");
+            snprintf(site->resp_header_remove[site->resp_header_remove_count++],
+                     MF_GW_NAME_LEN, "%s", words[1]);
+        }
+    } else if (!strcmp(words[0], "response_body_replace")) {
+        MfBodyRule *br;
+        if (!site) site = &cfg->sites[0];
+        if (n != 3) return parser_fail_at(ps, ps->line_no,
+                                          "response_body_replace expects <match> <replacement>");
+        if (!gw_body_value_valid(words[1]) || !gw_body_value_valid(words[2]))
+            return parser_fail_at(ps, ps->line_no,
+                                  "response_body_replace values are too long or contain control characters");
+        if (site->resp_body_replace_count >= MF_MAX_GW_BODY_RULES)
+            return parser_fail_at(ps, ps->line_no, "too many response_body_replace rules");
+        br = &site->resp_body_replace[site->resp_body_replace_count++];
+        memset(br, 0, sizeof(*br));
+        snprintf(br->match, sizeof(br->match), "%s", words[1]);
+        snprintf(br->replace, sizeof(br->replace), "%s", words[2]);
+        br->line = ps->line_no;
     } else if (!strcmp(words[0], "proxy") || !strcmp(words[0], "fastcgi") ||
                !strcmp(words[0], "ws")) {
         Route *route;
@@ -970,6 +1148,93 @@ static int validate(Parser *ps) {
                       site->tls_early_data_line,
                       "tls_early_data 1 requires quic_listen (QUIC 0-RTT)");
             return -1;
+        }
+        if (site->api_auth && site->api_key_count == 0) {
+            set_error(ps->error, ps->error_len, ps->path,
+                      site->api_auth_line,
+                      "api_auth 1 requires at least one api_key");
+            return -1;
+        }
+        if (site->request_signing && site->signing_key_count == 0) {
+            set_error(ps->error, ps->error_len, ps->path,
+                      site->request_signing_line,
+                      "request_signing 1 requires at least one signing_key");
+            return -1;
+        }
+        {
+            unsigned a, b;
+            for (a = 0; a < site->api_key_count; a++) {
+                for (b = a + 1; b < site->api_key_count; b++) {
+                    if (!strcmp(site->api_keys[a].id, site->api_keys[b].id)) {
+                        set_error(ps->error, ps->error_len, ps->path,
+                                  site->api_keys[b].line,
+                                  "duplicate api_key id '%s'",
+                                  site->api_keys[b].id);
+                        return -1;
+                    }
+                    if (!strcmp(site->api_keys[a].secret,
+                                site->api_keys[b].secret)) {
+                        set_error(ps->error, ps->error_len, ps->path,
+                                  site->api_keys[b].line,
+                                  "duplicate api_key secret");
+                        return -1;
+                    }
+                }
+            }
+            for (a = 0; a < site->signing_key_count; a++) {
+                for (b = a + 1; b < site->signing_key_count; b++) {
+                    if (!strcmp(site->signing_keys[a].id,
+                                site->signing_keys[b].id)) {
+                        set_error(ps->error, ps->error_len, ps->path,
+                                  site->signing_keys[b].line,
+                                  "duplicate signing_key id '%s'",
+                                  site->signing_keys[b].id);
+                        return -1;
+                    }
+                    if (!strcmp(site->signing_keys[a].secret,
+                                site->signing_keys[b].secret)) {
+                        set_error(ps->error, ps->error_len, ps->path,
+                                  site->signing_keys[b].line,
+                                  "duplicate signing_key secret");
+                        return -1;
+                    }
+                }
+            }
+            for (a = 0; a < site->req_header_set_count; a++) {
+                for (b = 0; b < site->req_header_remove_count; b++) {
+                    if (!strcasecmp(site->req_header_set[a].name,
+                                    site->req_header_remove[b])) {
+                        set_error(ps->error, ps->error_len, ps->path,
+                                  site->req_header_set[a].line,
+                                  "request header transform set/remove conflict for '%s'",
+                                  site->req_header_set[a].name);
+                        return -1;
+                    }
+                }
+            }
+            for (a = 0; a < site->resp_header_set_count; a++) {
+                for (b = 0; b < site->resp_header_remove_count; b++) {
+                    if (!strcasecmp(site->resp_header_set[a].name,
+                                    site->resp_header_remove[b])) {
+                        set_error(ps->error, ps->error_len, ps->path,
+                                  site->resp_header_set[a].line,
+                                  "response header transform set/remove conflict for '%s'",
+                                  site->resp_header_set[a].name);
+                        return -1;
+                    }
+                }
+            }
+            if (site->resp_body_replace_count) {
+                for (b = 0; b < site->resp_header_remove_count; b++) {
+                    if (!strcasecmp(site->resp_header_remove[b],
+                                    "content-length")) {
+                        set_error(ps->error, ps->error_len, ps->path,
+                                  site->resp_body_replace[0].line,
+                                  "response_body_replace cannot be combined with response_header_remove Content-Length");
+                        return -1;
+                    }
+                }
+            }
         }
         {
             unsigned k;
@@ -1243,6 +1508,25 @@ int config_load(const char *path, Config *cfg, char *error, size_t error_len) {
                 cfg->sites[cfg->site_count].early_hint_count = 0;
                 cfg->sites[cfg->site_count].dict_rule_count = 0;
                 cfg->sites[cfg->site_count].early_hint_line = 0;
+                /* API gateway rules are block-local (flat configs use the
+                 * implicit site above); reset inherited lists/toggles. */
+                cfg->sites[cfg->site_count].api_auth = 0;
+                cfg->sites[cfg->site_count].api_auth_line = 0;
+                snprintf(cfg->sites[cfg->site_count].api_key_header,
+                         sizeof(cfg->sites[cfg->site_count].api_key_header),
+                         "%s", "X-API-Key");
+                cfg->sites[cfg->site_count].api_key_count = 0;
+                cfg->sites[cfg->site_count].rate_limit_count = 0;
+                cfg->sites[cfg->site_count].request_signing = 0;
+                cfg->sites[cfg->site_count].request_signing_line = 0;
+                cfg->sites[cfg->site_count].signing_max_skew = 300;
+                cfg->sites[cfg->site_count].signing_max_skew_line = 0;
+                cfg->sites[cfg->site_count].signing_key_count = 0;
+                cfg->sites[cfg->site_count].req_header_set_count = 0;
+                cfg->sites[cfg->site_count].req_header_remove_count = 0;
+                cfg->sites[cfg->site_count].resp_header_set_count = 0;
+                cfg->sites[cfg->site_count].resp_header_remove_count = 0;
+                cfg->sites[cfg->site_count].resp_body_replace_count = 0;
                 /* Own-scope line markers (not inherited from global). */
                 cfg->sites[cfg->site_count].http2_max_streams_line = 0;
                 cfg->sites[cfg->site_count].http2_max_header_list_line = 0;
