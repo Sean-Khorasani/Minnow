@@ -1494,6 +1494,39 @@ else
     for grp in 1 2 3 4 5 6 7 8 9 10 11; do bad "http3 unit group #$grp (build failed)"; done
 fi
 
+# Memory efficiency primitives (slab, pool, cache-line aligned calloc).
+if "${CC:-cc}" -O2 -Wall -Wextra -Isrc \
+    test/test_memory.c src/slab.c src/pool.c src/util.c \
+    -o "$TMP/test_memory" >$TMP/test_memory_build.log 2>&1; then
+    ok "memory allocator unit test compiles warning-free"
+    MEM_OUT=$("$TMP/test_memory" 2>$TMP/test_memory.err || true)
+    for grp in slab-alloc-align-reuse pool-zeroed-reuse aligned-calloc; do
+        case "$MEM_OUT" in
+            *"UNIT-PASS $grp"*) ok "memory unit group $grp" ;;
+            *) bad "memory unit group $grp ($(cat $TMP/test_memory.err | head -3))" ;;
+        esac
+    done
+else
+    bad "memory allocator unit test compiles warning-free ($(cat $TMP/test_memory_build.log | head -3))"
+    for grp in 1 2 3; do bad "memory unit group #$grp (build failed)"; done
+fi
+
+# Raw io_uring wrapper unit test (async read/write + splice; skips cleanly
+# when the kernel disables io_uring).
+if "${CC:-cc}" -O2 -Wall -Wextra -Isrc \
+    test/test_uring.c src/uring.c \
+    -o "$TMP/test_uring" >$TMP/test_uring_build.log 2>&1; then
+    ok "io_uring wrapper unit test compiles warning-free"
+    URING_OUT=$("$TMP/test_uring" 2>$TMP/test_uring.err || true)
+    case "$URING_OUT" in
+        *"UNIT-PASS io_uring-read-write-splice"*|*"UNIT-PASS io_uring-unavailable-skip"*)
+            ok "io_uring wrapper unit test" ;;
+        *) bad "io_uring wrapper unit test ($(cat $TMP/test_uring.err | head -3))" ;;
+    esac
+else
+    bad "io_uring wrapper unit test compiles warning-free ($(cat $TMP/test_uring_build.log | head -3))"
+fi
+
 # QUIC RFC 9002 loss detection / recovery + CUBIC unit groups.
 if "${CC:-cc}" -O2 -Wall -Wextra -Isrc \
     test/test_quic_recovery.c src/quic_recovery.c \
