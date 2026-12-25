@@ -4,7 +4,7 @@
 Exercises API key auth, per-IP/per-API-key rate limiting, HMAC-SHA256 request
 signing, request/response transformations (including proxy upstream headers
 and body replacement), HTTP/2 gateway dispatch, and fail-closed config
-validation. Usage: python3 test/gateway_probe.py <webserver_binary>
+validation. Usage: python3 test/gateway_probe.py <minnow_binary>
 """
 import hashlib
 import hmac
@@ -19,7 +19,7 @@ import tempfile
 import threading
 import time
 
-WS = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else './webserver')
+WS = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else './minnow')
 PASS = 0
 FAIL = 0
 
@@ -172,7 +172,7 @@ def run_bad_config(conf_text, expect):
 
 def main():
     if not os.path.isfile(WS):
-        print('missing webserver: ' + WS)
+        print('missing minnow: ' + WS)
         return 2
     tmp = tempfile.mkdtemp(prefix='minnow-gateway-probe-')
     root_a = os.path.join(tmp, 'a')
