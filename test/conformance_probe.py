@@ -5,7 +5,7 @@ Starts a Minnow h2c prior-knowledge listener, runs h2spec against it and
 reports the official summary. Exits 2 if h2spec is not installed (install via
 test/install_qa_tools.sh or GOOS/GOARCH go install).
 
-Usage: python3 test/conformance_probe.py [webserver_binary]
+Usage: python3 test/conformance_probe.py [minnow_binary]
 """
 import os
 import re
@@ -17,7 +17,7 @@ import sys
 import tempfile
 import time
 
-WS = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else './webserver')
+WS = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else './minnow')
 PORT = int(os.environ.get('MF_H2SPEC_PORT', '18220'))
 
 
