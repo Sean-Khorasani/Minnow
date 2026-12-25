@@ -298,8 +298,11 @@ Unsupported directives fail closed with line-numbered configuration errors.
 **HTTP/2** is available over TLS ALPN `h2` and cleartext h2c (prior knowledge
 or `Upgrade: h2c`). It supports HPACK, multiplexed streams with flow control,
 RFC 8441 WebSocket Extended CONNECT, RFC 9218 urgency ordering, Rapid Reset
-protection and static/proxy/FastCGI/SSE dispatch. Server push is intentionally
-not implemented.
+protection and static/proxy/FastCGI/SSE dispatch. Requests map directly into
+the HTTP/1-compatible request structure without reparsing a synthesized text
+request, and cached static responses emit HPACK headers and flow-controlled
+DATA frames directly from the cache entry without intermediate HTTP/1.1 text
+or body copies. Server push is intentionally not implemented.
 
 **HTTP/3** provides QUIC v1 with Retry, anti-amplification, loss recovery and
 CUBIC, QPACK, HTTP/3 static responses (GET/HEAD/Range/conditional/errors),
