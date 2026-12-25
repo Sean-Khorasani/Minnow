@@ -127,6 +127,8 @@ struct MfTlsContext {
     size_t alpn_wire_len;
     unsigned min_major;
     unsigned min_minor;
+    int refs;                   /* live TLS/QUIC connections using this ctx */
+    int retired;               /* swapped out by config reload */
 };
 
 struct MfTlsConn {
@@ -1422,6 +1424,7 @@ MfTlsConn *mf_tls_conn_create(MfTlsContext *ctx, int fd, uint64_t site_mask,
     /* SSL_set_bio takes ownership of both BIOs. */
     SSL_set_bio(c->ssl, rbio, wbio);
     SSL_set_accept_state(c->ssl);
+    ctx->refs++;
     return c;
 }
 
@@ -1587,10 +1590,20 @@ void mf_tls_close_notify(MfTlsConn *conn) {
 }
 
 void mf_tls_conn_destroy(MfTlsConn *conn) {
+    MfTlsContext *ctx;
     if (!conn) return;
+    ctx = conn->ctx;
     if (conn->ssl) SSL_free(conn->ssl); /* also frees the attached BIOs */
     buffer_free(&conn->in);
     free(conn);
+    if (ctx && --ctx->refs <= 0 && ctx->retired)
+        mf_tls_context_destroy(ctx);
+}
+
+void mf_tls_context_retire(MfTlsContext *ctx) {
+    if (!ctx) return;
+    ctx->retired = 1;
+    if (ctx->refs <= 0) mf_tls_context_destroy(ctx);
 }
 
 
@@ -1784,6 +1797,7 @@ MfQuicTls *mf_quic_tls_new(MfTlsContext *ctx, const MfQuicTlsCb *cb,
                      "SSL_set_quic_tls_early_data_enabled failed");
         goto fail;
     }
+    ctx->refs++;
     return qt;
 fail:
     mf_quic_tls_destroy(qt);
@@ -1792,11 +1806,15 @@ fail:
 
 void mf_quic_tls_destroy(MfQuicTls *qt) {
     int i;
+    MfTlsContext *ctx;
     if (!qt) return;
+    ctx = qt->ctx;
     if (qt->ssl) SSL_free(qt->ssl);
     for (i = 0; i < 4; i++) buffer_free(&qt->in[i]);
     free(qt->local_params);
     free(qt);
+    if (ctx && --ctx->refs <= 0 && ctx->retired)
+        mf_tls_context_destroy(ctx);
 }
 
 int mf_quic_tls_feed(MfQuicTls *qt, int level,
