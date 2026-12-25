@@ -130,6 +130,8 @@ void mf_admin_accept(void);
 
 /* Registers this worker's PID in the registry (idempotent per worker). */
 void mf_ctl_register_worker(MfCtl *ctl, pid_t pid);
+/* Removes a worker PID (master reaps a dead worker). */
+void mf_ctl_unregister_worker(MfCtl *ctl, pid_t pid);
 
 /* Per-site state helpers. idx >= cfg.site_count is inert. */
 int mf_site_state(unsigned idx);                 /* SiteState, or -1 */
