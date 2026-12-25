@@ -49,6 +49,7 @@ typedef struct {
     unsigned min_minor;
     int is_default;
     int loaded;
+    char alpn[256];               /* per-site ALPN list (validated post-handshake) */
 } SiteTlsMaterial;
 
 struct MfTlsContext {
@@ -403,6 +404,14 @@ int mf_tls_context_add_cert(MfTlsContext *ctx, const MfTlsCertSource *source,
     for (k = 0; k < mat->name_count; k++)
         if (mat->names[k].is_default) mat->is_default = 1;
     mat->min_minor = (source->min_minor == 3) ? 3 : 2;
+    if (source->alpn) {
+        size_t al = strlen(source->alpn);
+        if (al >= sizeof(mat->alpn)) al = sizeof(mat->alpn) - 1;
+        memcpy(mat->alpn, source->alpn, al);
+        mat->alpn[al] = 0;
+    } else {
+        mat->alpn[0] = 0;
+    }
     mat->loaded = 1;
     ctx->any_cert = 1;
     return 0;
@@ -426,13 +435,29 @@ int mf_tls_context_add_crl(MfTlsContext *ctx, const char *path,
     return 0;
 }
 
-int mf_tls_context_add_ocsp(MfTlsContext *ctx, const char *path,
+int mf_tls_context_add_ocsp(MfTlsContext *ctx, unsigned site_index,
+                            const char *path,
                             char *error, size_t error_len) {
-    (void)ctx;
+    (void)ctx; (void)site_index;
     if (error && error_len)
         snprintf(error, error_len, "OCSP stapling is not supported by the mbedTLS backend%s",
                  path && path[0] ? "" : " (empty path)");
     return -1;
+}
+
+int mf_tls_context_update_site_names(MfTlsContext *ctx, unsigned site_index,
+                                     const SiteName *names,
+                                     unsigned name_count, int is_default) {
+    SiteTlsMaterial *mat;
+    unsigned k;
+    if (!ctx || site_index >= MF_MAX_SITES || !ctx->site_mat) return -1;
+    mat = &ctx->site_mat[site_index];
+    if (!mat->loaded || (!names && name_count)) return -1;
+    mat->name_count = 0;
+    for (k = 0; k < name_count && k < MF_MAX_NAMES; k++)
+        mat->names[mat->name_count++] = names[k];
+    mat->is_default = is_default ? 1 : 0;
+    return 0;
 }
 
 int mf_tls_context_set_min_version(MfTlsContext *ctx, unsigned major,
@@ -755,6 +780,37 @@ int mf_tls_handshake(MfTlsConn *conn) {
                                              MBEDTLS_SSL_ALERT_MSG_PROTOCOL_VERSION);
         conn->dead = 1;
         return MF_TLS_ERROR;
+    }
+    /* mbedTLS has a context-wide ALPN configuration; enforce each site's
+     * configured list here so a negotiated protocol not allowed for the
+     * SNI-selected site is rejected. */
+    if (conn->site >= 0 && conn->site < MF_MAX_SITES &&
+        conn->ctx->site_mat[conn->site].loaded &&
+        conn->ctx->site_mat[conn->site].alpn[0]) {
+        const char *negotiated = mbedtls_ssl_get_alpn_protocol(&conn->ssl);
+        if (negotiated) {
+            const char *list = conn->ctx->site_mat[conn->site].alpn;
+            size_t nl = strlen(negotiated);
+            int allowed = 0;
+            const char *p = list;
+            while (*p) {
+                const char *comma = strchr(p, ',');
+                size_t tl = comma ? (size_t)(comma - p) : strlen(p);
+                if (tl == nl && memcmp(p, negotiated, nl) == 0) {
+                    allowed = 1;
+                    break;
+                }
+                if (!comma) break;
+                p = comma + 1;
+            }
+            if (!allowed) {
+                (void)mbedtls_ssl_send_alert_message(
+                    &conn->ssl, MBEDTLS_SSL_ALERT_LEVEL_FATAL,
+                    MBEDTLS_SSL_ALERT_MSG_NO_APPLICATION_PROTOCOL);
+                conn->dead = 1;
+                return MF_TLS_ERROR;
+            }
+        }
     }
     conn->want_read = conn->want_write = 0;
     conn->handshake_done = 1;
