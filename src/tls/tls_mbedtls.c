@@ -311,6 +311,7 @@ const MfTlsCapability *mf_tls_context_create(MfTlsContext **ctx_out,
     cap.alpn = 1;
     cap.resumption = ctx->ticket_ready;
     cap.quic_tls = 0;       /* QUIC TLS callbacks need staged secret export patch */
+    cap.early_data = 0;
     cap.cert_compression = 0;
     *ctx_out = ctx;
     if (capability_out) *capability_out = &cap;
@@ -847,6 +848,12 @@ void mf_tls_conn_destroy(MfTlsConn *conn) {
     free(conn);
 }
 
+
+int mf_tls_context_set_early_data(MfTlsContext *ctx, int enabled) {
+    (void)ctx;
+    (void)enabled;
+    return -1;
+}
 
 /* ---------- RFC 9001 QUIC TLS: not available on vendored mbedTLS 3.6.5 yet ---------- */
 
