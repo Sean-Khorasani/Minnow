@@ -56,7 +56,7 @@ Sidecar formats on disk are the exact RFC 9842 wire payloads (36-byte `\xffDCB`
 header or 40-byte Zstandard skippable header `5e 2a 4d 18 20 00 00 00` with the
 32-byte SHA-256 of the raw dictionary, followed by the compressed stream). Minnow
 serves them byte-for-byte and does not link `libzstd` or `libbrotli` into the
-`webserver` binary. For `dcz` you can also compress with Zstandard's
+`minnow` binary. For `dcz` you can also compress with Zstandard's
 `zstd --patch-from=<dict> <target> -o body.zst` and prepend the 40-byte header.
 
 ## Config directive
