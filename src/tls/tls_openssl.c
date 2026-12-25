@@ -1655,7 +1655,7 @@ MfQuicTls *mf_quic_tls_new(MfTlsContext *ctx, const MfQuicTlsCb *cb,
             snprintf(error, error_len, "invalid QUIC TLS arguments");
         return NULL;
     }
-    qt = calloc(1, sizeof(*qt));
+    qt = mf_aligned_calloc(64, sizeof(*qt));
     if (!qt) {
         if (error && error_len) snprintf(error, error_len, "out of memory");
         return NULL;
