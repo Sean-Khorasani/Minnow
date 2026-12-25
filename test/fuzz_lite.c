@@ -9,6 +9,7 @@
 #include "hpack.h"
 #include "http2.h"
 #include "http3.h"
+#include "gateway.h"
 #include "qpack.h"
 #include "quic.h"
 #include "quic_recovery.h"
@@ -304,6 +305,96 @@ static void fuzz_recovery(int iters) {
     printf("FUZZ-PASS quic-recovery (%d ops)\n", iters);
 }
 
+static void fuzz_gateway(int iters) {
+    static const uint8_t seed[] =
+        "POST /api/v1?x=1 HTTP/1.1\r\nHost: a\r\n"
+        "X-API-Key: secret-one\r\nX-MF-Key-Id: signer1\r\n"
+        "X-MF-Timestamp: 1700000000\r\n"
+        "X-MF-Signature: v1=0000000000000000000000000000000000000000000000000000000000000000\r\n"
+        "Content-Length: 4\r\n\r\nbody";
+    MfGateway gw;
+    mf_gateway_init(&gw);
+    for (int i = 0; i < iters; i++) {
+        uint8_t buf[2048];
+        size_t len = gen_buf(buf, seed, sizeof(seed) - 1);
+        Site site;
+        MfGatewayResult res;
+        MfGatewayVars vars;
+        char hdrval[256];
+        memset(&site, 0, sizeof(site));
+        site.api_auth = 1;
+        snprintf(site.api_key_header, sizeof(site.api_key_header), "X-API-Key");
+        snprintf(site.api_keys[0].id, sizeof(site.api_keys[0].id), "client-a");
+        snprintf(site.api_keys[0].secret, sizeof(site.api_keys[0].secret),
+                 "secret-one");
+        site.api_key_count = 1;
+        site.rate_limit_count = 1;
+        site.rate_limits[0].limit = 2;
+        site.rate_limits[0].window = 60;
+        site.rate_limits[0].scope = (unsigned)rndn(3);
+        site.request_signing = 1;
+        site.signing_max_skew = 300;
+        snprintf(site.signing_keys[0].id, sizeof(site.signing_keys[0].id),
+                 "signer1");
+        snprintf(site.signing_keys[0].secret,
+                 sizeof(site.signing_keys[0].secret), "sign-secret");
+        site.signing_key_count = 1;
+        snprintf(site.req_header_set[0].name,
+                 sizeof(site.req_header_set[0].name), "X-GW-Key");
+        snprintf(site.req_header_set[0].value,
+                 sizeof(site.req_header_set[0].value), "$api_key_id");
+        site.req_header_set_count = 1;
+        snprintf(site.req_header_remove[0],
+                 sizeof(site.req_header_remove[0]), "X-API-Key");
+        site.req_header_remove_count = 1;
+        snprintf(site.resp_header_set[0].name,
+                 sizeof(site.resp_header_set[0].name), "X-GW-Id");
+        snprintf(site.resp_header_set[0].value,
+                 sizeof(site.resp_header_set[0].value), "$api_key_id");
+        site.resp_header_set_count = 1;
+        snprintf(site.resp_body_replace[0].match,
+                 sizeof(site.resp_body_replace[0].match), "hello");
+        snprintf(site.resp_body_replace[0].replace,
+                 sizeof(site.resp_body_replace[0].replace), "HI");
+        site.resp_body_replace_count = 1;
+        memset(&res, 0, sizeof(res));
+        sink += (uint64_t)(mf_gateway_header_get((const char *)buf, len,
+                                                 "X-API-Key", hdrval,
+                                                 sizeof(hdrval)) + 1);
+        sink += (uint64_t)mf_gateway_authenticate(&site, (const char *)buf,
+                                                  len, &res);
+        sink += (uint64_t)mf_gateway_rate_limit(&gw, &site, 0, "127.0.0.1",
+                                                res.api_key_id, rnd64(),
+                                                &res);
+        sink += (uint64_t)mf_gateway_check_signature(
+            &site, (const char *)buf, len, "POST", 4, "/api/v1?x=1", 10,
+            "body", 4, 1700000000ULL + rndn(600), &res);
+        memset(&vars, 0, sizeof(vars));
+        vars.api_key_id = "client-a";
+        vars.client_ip = "127.0.0.1";
+        vars.request_id = "req";
+        vars.method = "POST"; vars.method_len = 4;
+        vars.path = "/api/v1"; vars.path_len = 7;
+        {
+            Buffer out = {0};
+            if (mf_gateway_build_request_headers(&site, (const char *)buf,
+                                                 len, &vars, &out) == 0)
+                sink += (uint64_t)out.len;
+            buffer_free(&out);
+        }
+        {
+            Buffer resp = {0};
+            buffer_append(&resp, "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello", 42);
+            if (len > 4)
+                buffer_append(&resp, (const char *)buf, len < 256 ? len : 256);
+            sink += (uint64_t)mf_gateway_filter_response(&site, &resp, &vars);
+            buffer_free(&resp);
+        }
+        (void)rnd64();
+    }
+    printf("FUZZ-PASS gateway (%d inputs)\n", iters);
+}
+
 int main(int argc, char **argv) {
     int iters = argc > 1 ? atoi(argv[1]) : 2000;
     if (iters < 1) iters = 1;
@@ -315,6 +406,7 @@ int main(int argc, char **argv) {
     fuzz_http3(iters);
     fuzz_quic(iters);
     fuzz_recovery(iters);
+    fuzz_gateway(iters);
     printf("FUZZ-OK sink=%llu\n", (unsigned long long)sink);
     return 0;
 }
