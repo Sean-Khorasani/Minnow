@@ -188,10 +188,46 @@ static void test_quic_derive_initial_keys(void) {
     check(ok, "quic-derive-initial-keys-rfc9001");
 }
 
+
+/* RFC 9001 Appendix A.4: Retry integrity tag (AES-128-GCM with fixed
+ * key/nonce over ODCID || Retry packet without tag). */
+static void test_rfc9001_retry_tag(void) {
+    static const uint8_t retry_no_tag[] = {
+        0xff, 0x00, 0x00, 0x00, 0x01, 0x00, 0x08,
+        0xf0, 0x67, 0xa5, 0x50, 0x2a, 0x42, 0x62, 0xb5,
+        't', 'o', 'k', 'e', 'n'
+    };
+    static const uint8_t odcid[8] = {0x83,0x94,0xc8,0xf0,0x3e,0x51,0x57,0x08};
+    static const uint8_t key[16] = {
+        0xbe,0x0c,0x69,0x0b,0x9f,0x66,0x57,0x5a,
+        0x1d,0x76,0x6b,0x54,0xe3,0x68,0xc8,0x4e
+    };
+    static const uint8_t nonce[12] = {
+        0x46,0x15,0x99,0xd3,0x5d,0x63,0x2b,0xf2,0x23,0x98,0x25,0xbb
+    };
+    static const uint8_t exp_tag[16] = {
+        0x04,0xa2,0x65,0xba,0x2e,0xff,0x4d,0x82,0x90,0x58,0xfb,0x3f,0x0f,0x24,0x96,0xba
+    };
+    uint8_t pseudo[64], out[32];
+    size_t plen = 0, olen = 0;
+    int ok = 1;
+
+    pseudo[plen++] = (uint8_t)sizeof(odcid);
+    memcpy(pseudo + plen, odcid, sizeof(odcid)); plen += sizeof(odcid);
+    memcpy(pseudo + plen, retry_no_tag, sizeof(retry_no_tag));
+    plen += sizeof(retry_no_tag);
+    if (quic_tls_aead_seal(QUIC_AEAD_AES128GCM, key, sizeof(key), nonce, sizeof(nonce),
+                           pseudo, plen, (const uint8_t *)"", 0, out, &olen) != 0)
+        ok = 0;
+    if (olen != 16 || memcmp(out, exp_tag, 16) != 0) ok = 0;
+    check(ok, "quic-crypto-rfc9001-retry-tag");
+}
+
 int main(void) {
     test_rfc9001_initial_secrets();
     test_rfc9001_header_protection();
     test_aead_roundtrip();
+    test_rfc9001_retry_tag();
     test_quic_derive_initial_keys();
     if (failures) {
         fprintf(stderr, "%d QUIC crypto test(s) failed\n", failures);
