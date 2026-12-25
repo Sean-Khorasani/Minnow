@@ -263,6 +263,36 @@ int quic_derive_packet_keys(int hash, int aead, const uint8_t *secret,
     return 0;
 }
 
+int quic_update_packet_keys(int hash, int aead, const uint8_t *secret,
+                            size_t secret_len, uint8_t *next_secret,
+                            QuicPacketKeys *keys) {
+    uint8_t next[48];
+    size_t hlen, key_len;
+    if (!secret || !next_secret || !keys) return -1;
+    if (hash == QUIC_HASH_SHA256) hlen = 32;
+    else if (hash == QUIC_HASH_SHA384) hlen = 48;
+    else return -1;
+    if (secret_len == 0) return -1;
+    switch (aead) {
+    case QUIC_AEAD_AES128GCM: key_len = 16; break;
+    case QUIC_AEAD_AES256GCM:
+    case QUIC_AEAD_CHACHA20POLY1305: key_len = 32; break;
+    default: return -1;
+    }
+    if (quic_tls_hkdf_expand_label(hash, secret, secret_len, "quic ku",
+                                   NULL, 0, next, hlen) != 0)
+        return -1;
+    if (quic_tls_hkdf_expand_label(hash, next, hlen, "quic key",
+                                   NULL, 0, keys->key, key_len) != 0)
+        return -1;
+    if (quic_tls_hkdf_expand_label(hash, next, hlen, "quic iv",
+                                   NULL, 0, keys->iv, 12) != 0)
+        return -1;
+    keys->key_len = key_len;
+    memcpy(next_secret, next, hlen);
+    return 0;
+}
+
 /* Apply/remove header protection XOR (symmetric). */
 static void quic_hp_xor(uint8_t *pkt, int pn_offset, int pn_len,
                         const uint8_t mask[5], int is_long) {
@@ -987,6 +1017,45 @@ int quic_frame_encode_connection_close(uint8_t *out, size_t cap,
     if (reason_len > cap - off) return -1;
     if (reason_len) memcpy(out + off, reason, reason_len);
     off += reason_len;
+    return (int)off;
+}
+
+int quic_frame_encode_connection_close_app(uint8_t *out, size_t cap,
+                                           uint64_t error_code,
+                                           const uint8_t *reason,
+                                           size_t reason_len) {
+    size_t off = 0;
+    if (!out) return -1;
+    if (qf_put(out, cap, &off, QUIC_FRAME_CONNECTION_CLOSE_APP) != 0 ||
+        qf_put(out, cap, &off, error_code) != 0 ||
+        qf_put(out, cap, &off, (uint64_t)reason_len) != 0)
+        return -1;
+    if (reason_len > cap - off) return -1;
+    if (reason_len) memcpy(out + off, reason, reason_len);
+    off += reason_len;
+    return (int)off;
+}
+
+int quic_frame_encode_reset_stream(uint8_t *out, size_t cap, uint64_t stream_id,
+                                   uint64_t error_code, uint64_t final_size) {
+    size_t off = 0;
+    if (!out) return -1;
+    if (qf_put(out, cap, &off, QUIC_FRAME_RESET_STREAM) != 0 ||
+        qf_put(out, cap, &off, stream_id) != 0 ||
+        qf_put(out, cap, &off, error_code) != 0 ||
+        qf_put(out, cap, &off, final_size) != 0)
+        return -1;
+    return (int)off;
+}
+
+int quic_frame_encode_stop_sending(uint8_t *out, size_t cap, uint64_t stream_id,
+                                   uint64_t error_code) {
+    size_t off = 0;
+    if (!out) return -1;
+    if (qf_put(out, cap, &off, QUIC_FRAME_STOP_SENDING) != 0 ||
+        qf_put(out, cap, &off, stream_id) != 0 ||
+        qf_put(out, cap, &off, error_code) != 0)
+        return -1;
     return (int)off;
 }
 
