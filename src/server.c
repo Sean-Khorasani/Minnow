@@ -9487,6 +9487,7 @@ int main(int argc, char **argv) {
     }
     {
         int rc = run_master();
+        mf_ctl_destroy();
         if (cfg.pid_file[0]) unlink(cfg.pid_file);
         return rc;
     }
