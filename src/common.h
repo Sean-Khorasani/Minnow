@@ -181,6 +181,9 @@ typedef struct {
     int early_hint_line;      /* own-scope early_hint line (0 if none) */
     char redirect_url[MF_PATH_LEN];  /* HTTP->HTTPS redirect target (optional) */
     int redirect_line;
+    char health_path[MF_PATH_LEN];   /* built-in /healthz-style endpoint */
+    char metrics_path[MF_PATH_LEN];  /* built-in Prometheus metrics endpoint */
+    int health_path_line, metrics_path_line;
     /* Logging: per-site verbosity and format (inherit from global defaults). */
     unsigned log_level;            /* MF_LOG_SILENT/ERROR/WARN/INFO/DEBUG */
     unsigned log_format;           /* MF_LOG_FORMAT_COMMON or MF_LOG_FORMAT_JSON */
