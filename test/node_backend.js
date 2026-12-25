@@ -21,9 +21,35 @@ http.createServer((req, res) => {
                 req_headers: req.headers
             }));
         });
-    } else if (path.startsWith('/big')) {
+    } else if (path.startsWith('/bighead')) {
+        res.setHeader('X-Big', 'A'.repeat(70 * 1024));
+        res.writeHead(200, {'Content-Type': 'text/plain'});
+        res.end('bighead body');
+    } else if (path === '/big' || path.startsWith('/big?')) {
         res.writeHead(200, {'Content-Type': 'application/octet-stream'});
         res.end(Buffer.alloc(512 * 1024, 0x5a)); // 512 KiB
+    } else if (path.startsWith('/chunked')) {
+        const big = Buffer.from('0123456789abcdef'.repeat(600 * 1024 / 16));
+        res.writeHead(200, {'Content-Type': 'text/plain'});
+        if (path.startsWith('/chunked-slow')) {
+            res.write(big.subarray(0, 400 * 1024));
+            setTimeout(() => {
+                for (let i = 400 * 1024; i < big.length; i += 16384)
+                    res.write(big.subarray(i, Math.min(i + 16384, big.length)));
+                res.end();
+            }, 500);
+        } else {
+            for (let i = 0; i < big.length; i += 16384)
+                res.write(big.subarray(i, Math.min(i + 16384, big.length)));
+            res.end();
+        }
+    } else if (path.startsWith('/close-delimited')) {
+        const big = Buffer.from('0123456789abcdef'.repeat(600 * 1024 / 16));
+        res.useChunkedEncodingByDefault = false;
+        res.writeHead(200, {'Content-Type': 'text/plain', 'Connection': 'close'});
+        for (let i = 0; i < big.length; i += 16384)
+            res.write(big.subarray(i, Math.min(i + 16384, big.length)));
+        res.end();
     } else if (path.startsWith('/status/')) {
         const code = parseInt(path.split('/')[2], 10) || 500;
         res.writeHead(code, {'Content-Type': 'text/plain'});
