@@ -8,8 +8,8 @@ LOGDIR=/tmp/minnow
 ADMIN=/tmp/minnow-gateway-admin.sock
 mkdir -p "$LOGDIR"
 
-if [ ! -x "$ROOT/webserver" ]; then
-    echo "building webserver..."
+if [ ! -x "$ROOT/minnow" ]; then
+    echo "building minnow..."
     make -C "$ROOT" >/dev/null
 fi
 
@@ -39,7 +39,7 @@ if [ "$i" -ge 40 ]; then
     exit 1
 fi
 
-setsid nohup "$ROOT/webserver" "$HERE/webserver.conf" \
+setsid nohup "$ROOT/minnow" "$HERE/minnow.conf" \
     >"$LOGDIR/gateway.log" 2>&1 </dev/null &
 
 i=0
@@ -59,11 +59,11 @@ while [ "$i" -lt 40 ]; do
         echo
         echo "  logs: tail -f $LOGDIR/gateway.log"
         echo "  runtime logging (workers=2, shared, via --admin socket):"
-        echo "    $ROOT/webserver --admin $ADMIN log_level debug"
-        echo "    $ROOT/webserver --admin $ADMIN log_format json"
-        echo "    $ROOT/webserver --admin $ADMIN log_level"
+        echo "    $ROOT/minnow --admin $ADMIN log_level debug"
+        echo "    $ROOT/minnow --admin $ADMIN log_format json"
+        echo "    $ROOT/minnow --admin $ADMIN log_level"
         echo "  zero-downtime canary promotion:"
-        echo "    $ROOT/webserver --admin $ADMIN reload $HERE/webserver-reloaded.conf"
+        echo "    $ROOT/minnow --admin $ADMIN reload $HERE/minnow-reloaded.conf"
         exit 0
     fi
     i=$((i + 1))
