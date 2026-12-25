@@ -8,15 +8,15 @@ LOGDIR=/tmp/minnow
 LOG="$LOGDIR/cgi-retro-frontend.log"
 mkdir -p "$LOGDIR"
 
-if [ ! -x "$ROOT/webserver" ]; then
-  echo "building webserver..."
+if [ ! -x "$ROOT/minnow" ]; then
+  echo "building minnow..."
   make -C "$ROOT" >/dev/null
 fi
 
 fuser -k 8082/tcp 2>/dev/null || true
 sleep 0.3
 
-setsid nohup "$ROOT/webserver" "$HERE/webserver.conf" >"$LOG" 2>&1 </dev/null &
+setsid nohup "$ROOT/minnow" "$HERE/minnow.conf" >"$LOG" 2>&1 </dev/null &
 
 i=0
 while [ "$i" -lt 40 ]; do
