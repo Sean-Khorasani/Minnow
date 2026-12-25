@@ -367,11 +367,11 @@ Backend *backend_create_fastcgi(const Route *route,
                                 const MfClient *client) {
     FastCGI *f = calloc(1, sizeof(FastCGI));
     (void)client;
-    if (!f) return NULL;
+    if (!f || !request) { free(f); return NULL; }
     f->ops = &fcgi_ops;
     f->fd = -1;
     f->status = 502;
-    f->client_keep_alive = request ? request->keep_alive : 0;
+    f->client_keep_alive = request->keep_alive;
     build_request(f, request, raw_headers, client_addr, server_port,
                   decoded_path, route);
     f->fd = connect_backend(&route->address);
