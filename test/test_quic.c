@@ -882,6 +882,31 @@ static void test_transport_params_datagram_reset(void) {
     check(ok, "quic-transport-params-datagram-reset");
 }
 
+
+static void test_ack_frame_ranges(void) {
+    /* largest=10, delay=0, range_count=2, first_range=1 -> [9,10]
+     * gap=0, len=2 -> next_hi=9-0-2=7, next_lo=7-2=5 -> [5,7]
+     * gap=1, len=4 -> next_hi=5-1-2=2, next_lo=2-4 underflow -> invalid */
+    static const uint8_t okf[] = { QUIC_FRAME_ACK, 10, 0, 2, 1, 0, 2, 1, 1 };
+    static const uint8_t badf[] = { QUIC_FRAME_ACK, 10, 0, 2, 1, 0, 2, 1, 4 };
+    static const uint8_t badfirst[] = { QUIC_FRAME_ACK, 3, 0, 0, 4 };
+    static const uint8_t ok2[] = { QUIC_FRAME_ACK, 10, 0, 1, 1, 0, 2 };
+    QuicFrame f;
+    size_t consumed = 0;
+    int ok = 1;
+    if (quic_frame_decode(okf, sizeof(okf), &f, &consumed) != 0) ok = 0;
+    if (f.ack_nranges != 3 || f.ack_lo[0] != 9 || f.ack_hi[0] != 10 ||
+        f.ack_lo[1] != 5 || f.ack_hi[1] != 7 ||
+        f.ack_lo[2] != 1 || f.ack_hi[2] != 2 ||
+        consumed != sizeof(okf)) ok = 0;
+    if (quic_frame_decode(badf, sizeof(badf), &f, &consumed) == 0) ok = 0;
+    if (quic_frame_decode(badfirst, sizeof(badfirst), &f, &consumed) == 0)
+        ok = 0;
+    if (quic_frame_decode(ok2, sizeof(ok2), &f, &consumed) != 0 ||
+        f.ack_nranges != 2 || f.ack_lo[1] != 5 || f.ack_hi[1] != 7) ok = 0;
+    check(ok, "quic-ack-frame-ranges");
+}
+
 int main(void) {
     test_varint_rfc_examples();
     test_hp_rfc9001();
@@ -903,6 +928,7 @@ int main(void) {
     test_conn_state_init();
     test_datagram_frames();
     test_transport_params_datagram_reset();
+    test_ack_frame_ranges();
     if (failures) {
         fprintf(stderr, "%d QUIC test(s) failed\n", failures);
         return 1;
