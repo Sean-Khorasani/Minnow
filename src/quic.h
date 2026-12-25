@@ -101,6 +101,14 @@ typedef struct {
 /* Derive key/iv/hp from a traffic secret using the suite's hash function. */
 int quic_derive_packet_keys(int hash, int aead, const uint8_t *secret,
                             size_t secret_len, QuicPacketKeys *out);
+/* RFC 9001 §6.1 key update: derive the next traffic secret with
+ * HKDF-Expand-Label("quic ku") and update key/IV in *keys. The header
+ * protection key is intentionally unchanged (§6.1: "The header protection
+ * key is not updated"). next_secret receives the new secret (hash length:
+ * 32 or 48 bytes). */
+int quic_update_packet_keys(int hash, int aead, const uint8_t *secret,
+                            size_t secret_len, uint8_t *next_secret,
+                            QuicPacketKeys *keys);
 
 /* Protect a packet: copy header (unprotected, including packet number),
  * AEAD-seal payload with AAD = header, then apply header protection using
@@ -255,6 +263,14 @@ int quic_frame_encode_max_stream_data(uint8_t *out, size_t cap,
 int quic_frame_encode_connection_close(uint8_t *out, size_t cap,
                                        uint64_t error_code, uint64_t frame_type,
                                        const uint8_t *reason, size_t reason_len);
+int quic_frame_encode_connection_close_app(uint8_t *out, size_t cap,
+                                           uint64_t error_code,
+                                           const uint8_t *reason,
+                                           size_t reason_len);
+int quic_frame_encode_reset_stream(uint8_t *out, size_t cap, uint64_t stream_id,
+                                   uint64_t error_code, uint64_t final_size);
+int quic_frame_encode_stop_sending(uint8_t *out, size_t cap, uint64_t stream_id,
+                                   uint64_t error_code);
 /* RFC 9221 DATAGRAM frames. with_len=1 uses type 0x31 + Length; with_len=0
  * uses type 0x30 and must be the last frame in the packet. */
 int quic_frame_encode_datagram(uint8_t *out, size_t cap,
