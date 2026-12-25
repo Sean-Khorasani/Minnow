@@ -76,7 +76,7 @@ $(MBEDTLS_A): $(MBEDTLS_DIR)/Makefile $(MBEDTLS_PATCHES) $(MBEDTLS_DIR)/entropy_
 	$(MAKE) -C $(MBEDTLS_DIR)
 
 src/%.o: src/%.c src/common.h src/http.h src/util.h src/backend.h src/cache.h src/ws.h src/sha1.h src/tls_api.h src/logging.h src/hpack.h src/http2.h src/deflate.h
-	$(CC) $(CFLAGS) -c $< -o $@
+	$(CC) $(CFLAGS) -Isrc -c $< -o $@
 
 src/tls/%.o: src/tls/%.c src/tls_api.h src/common.h $(TLS_STAMP)
 	$(CC) $(CFLAGS) $(TLS_CFLAGS) -Isrc -c $< -o $@
@@ -103,11 +103,11 @@ test/test_hpack_h2: test/test_hpack_h2.c test/hpack_vectors.h src/hpack.c src/hp
 test/test_deflate: test/test_deflate.c src/deflate.c src/deflate.h src/util.c src/util.h
 	$(CC) $(CFLAGS) -Isrc -o $@ test/test_deflate.c src/deflate.c src/util.c
 
-test/test_quic: test/test_quic.c src/quic.c src/quic.h
-	$(CC) $(CFLAGS) -Isrc -o $@ test/test_quic.c src/quic.c
+test/test_quic: test/test_quic.c src/quic.c src/quic.h src/tls/quic_tls.h $(TLS_SRC) $(MBEDTLS_A)
+	$(CC) $(CFLAGS) $(TLS_CFLAGS) -Isrc -Isrc/tls -o $@ test/test_quic.c src/quic.c $(filter src/tls/quic_tls_%.c,$(TLS_SRC)) $(TLS_LIBS) $(LDFLAGS)
 
-test/test_quic_crypto: test/test_quic_crypto.c src/tls/quic_tls.h $(TLS_SRC) $(MBEDTLS_A)
-	$(CC) $(CFLAGS) $(TLS_CFLAGS) -Isrc -Isrc/tls -o $@ test/test_quic_crypto.c $(filter src/tls/quic_tls_%.c,$(TLS_SRC)) $(TLS_LIBS) $(LDFLAGS)
+test/test_quic_crypto: test/test_quic_crypto.c src/quic.c src/quic.h src/tls/quic_tls.h $(TLS_SRC) $(MBEDTLS_A)
+	$(CC) $(CFLAGS) $(TLS_CFLAGS) -Isrc -Isrc/tls -o $@ test/test_quic_crypto.c src/quic.c $(filter src/tls/quic_tls_%.c,$(TLS_SRC)) $(TLS_LIBS) $(LDFLAGS)
 
 # ML-KEM known-answer test against the reduced NIST ACVP vector subset.
 test-pq: test/pq/test_pq
