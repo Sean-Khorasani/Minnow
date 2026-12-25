@@ -1,7 +1,7 @@
 # CGI Retro Bulletin Board
 
 A deliberately 1996-style guestbook/bulletin board written as a single-binary
-C CGI/1.1 program and served through `fcgiwrap`, with the C webserver as the
+C CGI/1.1 program and served through `fcgiwrap`, with the Minnow as the
 front door. It exercises classic CGI offloading (environment variables,
 request bodies, headers) while poking fun at Web 1.0 design.
 
@@ -31,7 +31,7 @@ Requirements: the C server built from the repo root (`make`), `cc`,
 ```sh
 # from the repository root
 sh examples/cgi-retro/start-backend.sh   # compiles cgi-retro + starts fcgiwrap :9003
-sh examples/cgi-retro/start-frontend.sh  # C webserver on :8082
+sh examples/cgi-retro/start-frontend.sh  # Minnow on :8082
 # open http://127.0.0.1:8082/
 ```
 
@@ -40,7 +40,7 @@ missing or older than the source (the binary is generated in this folder and
 git-ignored). Both scripts are idempotent and only replace their own port.
 Logs: `/tmp/minnow/cgi-retro-*.log`.
 
-`webserver.conf` routes `/` to `127.0.0.1:9003` (fcgiwrap) with the relative
+`minnow.conf` routes `/` to `127.0.0.1:9003` (fcgiwrap) with the relative
 script name `cgi-retro`, which the C server resolves against this folder.
 
 ## Files
@@ -49,7 +49,7 @@ script name `cgi-retro`, which the C server resolves against this folder.
 cgi-retro/
 ├── main.c             # single-file CGI/1.1 front controller in C
 ├── public/robots.txt
-├── webserver.conf     # C front door (:8082, fastcgi / -> :9003)
+├── minnow.conf     # C front door (:8082, fastcgi / -> :9003)
 ├── start-backend.sh   # compile + start fcgiwrap
 ├── start-frontend.sh  # start C front door
 └── README.md
