@@ -1791,7 +1791,8 @@ if [ "$QUIC_BUILD_OK" -eq 1 ]; then
                quic-crypto-reassembly quic-crypto-full-window \
                quic-stream-flow-control quic-anti-amplification \
                quic-conn-state-init quic-datagram-frame-codec \
-               quic-transport-params-datagram-reset quic-ack-frame-ranges; do
+               quic-transport-params-datagram-reset quic-ack-frame-ranges \
+               quic-control-frame-codecs; do
         case "$QUIC_OUT" in
             *"UNIT-PASS $grp"*) ok "quic unit: $grp" ;;
             *) bad "quic unit: $grp ($(cat $TMP/test_quic.err | head -3))" ;;
@@ -1799,7 +1800,7 @@ if [ "$QUIC_BUILD_OK" -eq 1 ]; then
     done
 else
     bad "QUIC codec unit test compiles warning-free ($(cat $TMP/test_quic_build.log | head -3))"
-    for grp in $(seq 1 32); do bad "quic unit #$grp (build failed)"; done
+    for grp in $(seq 1 33); do bad "quic unit #$grp (build failed)"; done
 fi
 
 # QUIC v1 crypto primitives (RFC 9001 initial secrets / HKDF / AEAD / HP).
@@ -1813,7 +1814,8 @@ if "${CC:-cc}" -O2 -Wall -Wextra -Isrc -Isrc/tls -Ithird-party/mbedTLS/include \
                quic-crypto-aead-roundtrip quic-crypto-rfc9001-retry-tag \
                quic-crypto-packet-keys-chacha-hp quic-crypto-rfc9001-chacha-short-packet \
                quic-crypto-rfc9001-server-initial-packet \
-               quic-crypto-aes256-sha384-roundtrip; do
+               quic-crypto-aes256-sha384-roundtrip \
+               quic-crypto-key-update; do
         case "$QCRYPTO_OUT" in
             *"UNIT-PASS $grp"*) ok "quic crypto: $grp" ;;
             *) bad "quic crypto: $grp ($(cat $TMP/test_quic_crypto.err | head -3))" ;;
@@ -1831,7 +1833,8 @@ else
                    quic-crypto-aead-roundtrip quic-crypto-rfc9001-retry-tag \
                    quic-crypto-packet-keys-chacha-hp quic-crypto-rfc9001-chacha-short-packet \
                    quic-crypto-rfc9001-server-initial-packet \
-                   quic-crypto-aes256-sha384-roundtrip; do
+                   quic-crypto-aes256-sha384-roundtrip \
+                   quic-crypto-key-update; do
             case "$QCRYPTO_OUT" in
                 *"UNIT-PASS $grp"*) ok "quic crypto: $grp" ;;
                 *) bad "quic crypto: $grp ($(cat $TMP/test_quic_crypto.err | head -3))" ;;
@@ -1839,7 +1842,7 @@ else
         done
     else
         bad "QUIC crypto unit test compiles warning-free ($(cat $TMP/test_quic_crypto_build.log | head -3))"
-        for grp in 1 2 3 4 5 6 7 8; do bad "quic crypto #$grp (build failed)"; done
+        for grp in 1 2 3 4 5 6 7 8 9; do bad "quic crypto #$grp (build failed)"; done
     fi
 fi
 
