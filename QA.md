@@ -246,13 +246,13 @@ Performance/stability highlights (one-file-per-commit):
 
 | backend | result |
 |---|---|
-| mbedTLS 3.6.5 (default vendored) | `passed: 492  failed: 0` |
-| OpenSSL 3.0.13 (system) | `passed: 481  failed: 0` |
-| OpenSSL 4.1.1 (non-zlib) | `passed: 548  failed: 0` |
+| mbedTLS 3.6.5 (default vendored) | `passed: 498  failed: 0` |
+| OpenSSL 3.0.13 (system) | `passed: 487  failed: 0` |
+| OpenSSL 4.1.1 (non-zlib) | `passed: 554  failed: 0` |
 | OpenSSL 4.1.1 (zlib build, earlier pass) | `passed: 558  failed: 0` |
 
 `make test-codecs`: 99 `UNIT-PASS`. `test/gateway_probe.py`: 46/0.
 `test/http3_probe.py`: 30/0. `test/ech_probe.py`: 14/0.
-Final verification run on this tree: mbedTLS 492/0, OpenSSL 3.0.13 481/0,
-OpenSSL 4.1.1 548/0; QA 15/0/0; stability 51/0; Valgrind 7/0; ASan 5/0;
+Final verification run on this tree: mbedTLS 498/0, OpenSSL 3.0.13 487/0,
+OpenSSL 4.1.1 554/0; QA 15/0/0; stability 51/0; Valgrind 7/0; ASan 5/0;
 fuzz-lite/gateway/h2spec/static analyzer/OSV all green.
