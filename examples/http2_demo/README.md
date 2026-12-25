@@ -66,14 +66,14 @@ body bytes and headers (`Referer`, `User-Agent`).
 
 ## Logging: config and runtime
 
-Edit `log_level` / `log_format` in `/tmp/minnow/http2_demo/webserver.conf`
+Edit `log_level` / `log_format` in `/tmp/minnow/http2_demo/minnow.conf`
 (or inside a `server { }` block) and restart, or change at runtime via the
 admin socket:
 
 ```sh
-./webserver --admin /tmp/minnow-h2-demo-admin.sock log_level debug
-./webserver --admin /tmp/minnow-h2-demo-admin.sock log_format json
-./webserver --admin /tmp/minnow-h2-demo-admin.sock log_level
+./minnow --admin /tmp/minnow-h2-demo-admin.sock log_level debug
+./minnow --admin /tmp/minnow-h2-demo-admin.sock log_format json
+./minnow --admin /tmp/minnow-h2-demo-admin.sock log_level
 ```
 
 ## Config knobs shown
