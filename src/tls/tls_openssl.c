@@ -53,6 +53,7 @@
 #include <openssl/rand.h>
 #include <openssl/ssl.h>
 #include <openssl/x509.h>
+#include <openssl/x509_vfy.h>
 
 /* Bound raw ciphertext queued for one handshake/read pump. The server feeds
  * one socket read chunk at a time and immediately pumps OpenSSL; this cap is
@@ -105,6 +106,9 @@ typedef struct {
     size_t alpn_wire_len;
     unsigned char *ocsp_der;      /* per-site DER OCSP staple */
     size_t ocsp_len;
+    unsigned verify_client;       /* 0 off, 1 optional, 2 required */
+    X509_STORE *client_store;     /* client CA + CRLs for mTLS */
+    STACK_OF(X509_NAME) *client_ca_names; /* CA DNs sent in CertificateRequest */
 } SiteTlsMaterial;
 
 struct MfTlsContext {
@@ -233,6 +237,8 @@ static int select_site(MfTlsContext *ctx, const char *host, uint64_t mask,
  * listener's site mask and installs that site's cert/key on this SSL object.
  * SSL_use_certificate/SSL_use_PrivateKey up-ref the parsed material, so the
  * context-owned X509/EVP_PKEY stay valid for the connection lifetime. */
+static int tls_apply_ssl_verify(SSL *s, const SiteTlsMaterial *mat);
+
 static int sni_callback(SSL *s, int *al, void *arg) {
     MfTlsConn *conn = (MfTlsConn *)SSL_get_app_data(s);
     MfTlsContext *ctx = conn ? conn->ctx : NULL;
@@ -272,6 +278,10 @@ static int sni_callback(SSL *s, int *al, void *arg) {
             *al = SSL_AD_INTERNAL_ERROR;
             return SSL_TLSEXT_ERR_ALERT_FATAL;
         }
+        if (tls_apply_ssl_verify(s, mat) != 0) {
+            *al = SSL_AD_INTERNAL_ERROR;
+            return SSL_TLSEXT_ERR_ALERT_FATAL;
+        }
         conn->site = idx;
         return SSL_TLSEXT_ERR_OK;
     }
@@ -288,6 +298,10 @@ static int sni_callback(SSL *s, int *al, void *arg) {
     if (mat->has_pq &&
         (SSL_use_certificate(s, mat->pq_x509) != 1 ||
          SSL_use_PrivateKey(s, mat->pq_pkey) != 1)) {
+        *al = SSL_AD_INTERNAL_ERROR;
+        return SSL_TLSEXT_ERR_ALERT_FATAL;
+    }
+    if (tls_apply_ssl_verify(s, mat) != 0) {
         *al = SSL_AD_INTERNAL_ERROR;
         return SSL_TLSEXT_ERR_ALERT_FATAL;
     }
@@ -371,6 +385,156 @@ static X509_CRL *load_crl_file(const char *path) {
     }
     BIO_free(bio);
     return crl;
+}
+
+static int tls_add_ca_cert(X509_STORE *store, STACK_OF(X509_NAME) *names,
+                           X509 *x) {
+    X509_NAME *nm;
+    if (X509_STORE_add_cert(store, x) != 1) return -1;
+    nm = X509_NAME_dup(X509_get_subject_name(x));
+    if (!nm) return -1;
+    if (!sk_X509_NAME_push(names, nm)) {
+        X509_NAME_free(nm);
+        return -1;
+    }
+    return 0;
+}
+
+/* Loads a PEM bundle (or single DER certificate) of trusted client CAs into
+ * a fresh X509_STORE and collects the subject DNs for CertificateRequest. */
+static int tls_load_client_ca(const char *path, X509_STORE **store_out,
+                              STACK_OF(X509_NAME) **names_out,
+                              char *error, size_t error_len) {
+    BIO *bio = NULL;
+    X509_STORE *store = X509_STORE_new();
+    STACK_OF(X509_NAME) *names = sk_X509_NAME_new_null();
+    int count = 0;
+    if (!store || !names) {
+        if (error && error_len)
+            snprintf(error, error_len, "out of memory loading client CA bundle %s",
+                     path);
+        goto fail;
+    }
+    bio = BIO_new_file(path, "r");
+    if (!bio) {
+        if (error && error_len)
+            snprintf(error, error_len, "failed to read client CA bundle %s",
+                     path);
+        goto fail;
+    }
+    for (;;) {
+        X509 *x = PEM_read_bio_X509(bio, NULL, deny_password_cb, NULL);
+        if (!x) break;
+        if (tls_add_ca_cert(store, names, x) != 0) {
+            X509_free(x);
+            if (error && error_len)
+                snprintf(error, error_len,
+                         "failed to parse client CA bundle %s", path);
+            BIO_free(bio);
+            goto fail;
+        }
+        X509_free(x);
+        count++;
+    }
+    BIO_free(bio);
+    bio = NULL;
+    ERR_clear_error();
+    if (!count) {
+        bio = BIO_new_file(path, "r");
+        if (bio) {
+            X509 *x = d2i_X509_bio(bio, NULL);
+            if (x) {
+                if (tls_add_ca_cert(store, names, x) != 0) {
+                    X509_free(x);
+                    BIO_free(bio);
+                    if (error && error_len)
+                        snprintf(error, error_len,
+                                 "failed to parse client CA bundle %s", path);
+                    ERR_clear_error();
+                    goto fail;
+                }
+                X509_free(x);
+                count++;
+            }
+            BIO_free(bio);
+        }
+    }
+    if (!count) {
+        if (error && error_len)
+            snprintf(error, error_len, "failed to parse client CA bundle %s",
+                     path);
+        goto fail;
+    }
+    *store_out = store;
+    *names_out = names;
+    return 0;
+fail:
+    ERR_clear_error();
+    sk_X509_NAME_pop_free(names, X509_NAME_free);
+    X509_STORE_free(store);
+    return -1;
+}
+
+static int tls_verify_mode(unsigned verify_client) {
+    if (!verify_client) return SSL_VERIFY_NONE;
+    return SSL_VERIFY_PEER | SSL_VERIFY_CLIENT_ONCE |
+           (verify_client >= 2 ? SSL_VERIFY_FAIL_IF_NO_PEER_CERT : 0);
+}
+
+static STACK_OF(X509_NAME) *tls_dup_client_ca_names(const SiteTlsMaterial *mat) {
+    STACK_OF(X509_NAME) *out;
+    int i;
+    if (!mat || !mat->client_ca_names) return NULL;
+    out = sk_X509_NAME_new_null();
+    if (!out) return NULL;
+    for (i = 0; i < sk_X509_NAME_num(mat->client_ca_names); i++) {
+        X509_NAME *nm = X509_NAME_dup(
+            sk_X509_NAME_value(mat->client_ca_names, i));
+        if (!nm || !sk_X509_NAME_push(out, nm)) {
+            X509_NAME_free(nm);
+            sk_X509_NAME_pop_free(out, X509_NAME_free);
+            return NULL;
+        }
+    }
+    return out;
+}
+
+static int tls_apply_ssl_verify(SSL *s, const SiteTlsMaterial *mat) {
+    if (!s || !mat) return -1;
+    if (!mat->verify_client) {
+        SSL_set_verify(s, SSL_VERIFY_NONE, NULL);
+        SSL_set_client_CA_list(s, NULL);
+        return 0;
+    }
+    SSL_set_verify(s, tls_verify_mode(mat->verify_client), NULL);
+    if (mat->client_store &&
+        SSL_set1_verify_cert_store(s, mat->client_store) != 1)
+        return -1;
+    if (mat->client_ca_names) {
+        STACK_OF(X509_NAME) *names = tls_dup_client_ca_names(mat);
+        if (!names) return -1;
+        SSL_set_client_CA_list(s, names);
+    }
+    return 0;
+}
+
+static int tls_apply_ctx_verify(SSL_CTX *c, const SiteTlsMaterial *mat) {
+    if (!c || !mat) return -1;
+    if (!mat->verify_client) {
+        SSL_CTX_set_verify(c, SSL_VERIFY_NONE, NULL);
+        SSL_CTX_set_client_CA_list(c, NULL);
+        return 0;
+    }
+    SSL_CTX_set_verify(c, tls_verify_mode(mat->verify_client), NULL);
+    if (mat->client_store &&
+        SSL_CTX_set1_verify_cert_store(c, mat->client_store) != 1)
+        return -1;
+    if (mat->client_ca_names) {
+        STACK_OF(X509_NAME) *names = tls_dup_client_ca_names(mat);
+        if (!names) return -1;
+        SSL_CTX_set_client_CA_list(c, names);
+    }
+    return 0;
 }
 
 #if OPENSSL_VERSION_NUMBER >= 0x30500000L
@@ -457,6 +621,7 @@ const MfTlsCapability *mf_tls_context_create(MfTlsContext **ctx_out,
     cap.tickets = ctx->ticket_ready;
     cap.ocsp_stapling = 1;
     cap.crl = 1;
+    cap.mtls = 1;
 #if OPENSSL_VERSION_NUMBER >= 0x30500000L
     cap.mlkem = 1;          /* TLS_GROUP_LIST above accepted by this OpenSSL */
     {
@@ -549,6 +714,8 @@ int mf_tls_context_add_cert(MfTlsContext *ctx, const MfTlsCertSource *source,
     EVP_PKEY *pkey;
     X509 *pq_x509 = NULL;
     EVP_PKEY *pq_pkey = NULL;
+    X509_STORE *client_store = NULL;
+    STACK_OF(X509_NAME) *client_names = NULL;
     int want_pq;
     unsigned k;
 
@@ -674,6 +841,50 @@ int mf_tls_context_add_cert(MfTlsContext *ctx, const MfTlsCertSource *source,
         }
     }
 #endif
+    if (source->client_ca_path[0]) {
+        if (tls_load_client_ca(source->client_ca_path, &client_store,
+                               &client_names, error, error_len) != 0) {
+            EVP_PKEY_free(pq_pkey);
+            X509_free(pq_x509);
+            X509_free(x509);
+            EVP_PKEY_free(pkey);
+            return -1;
+        }
+    }
+    if (source->crl_path[0]) {
+        X509_CRL *crl = load_crl_file(source->crl_path);
+        if (!crl) {
+            if (error && error_len)
+                snprintf(error, error_len, "failed to parse CRL %s",
+                         source->crl_path);
+            sk_X509_NAME_pop_free(client_names, X509_NAME_free);
+            X509_STORE_free(client_store);
+            EVP_PKEY_free(pq_pkey);
+            X509_free(pq_x509);
+            X509_free(x509);
+            EVP_PKEY_free(pkey);
+            return -1;
+        }
+        if (!client_store) client_store = X509_STORE_new();
+        if (!client_store ||
+            X509_STORE_add_crl(client_store, crl) != 1 ||
+            X509_STORE_set_flags(client_store,
+                                 X509_V_FLAG_CRL_CHECK |
+                                     X509_V_FLAG_CRL_CHECK_ALL) != 1) {
+            if (error && error_len)
+                snprintf(error, error_len, "failed to stage CRL %s",
+                         source->crl_path);
+            X509_CRL_free(crl);
+            sk_X509_NAME_pop_free(client_names, X509_NAME_free);
+            X509_STORE_free(client_store);
+            EVP_PKEY_free(pq_pkey);
+            X509_free(pq_x509);
+            X509_free(x509);
+            EVP_PKEY_free(pkey);
+            return -1;
+        }
+        X509_CRL_free(crl);
+    }
     mat->x509 = x509;
     mat->pkey = pkey;
     mat->pq_x509 = pq_x509;
@@ -693,14 +904,19 @@ int mf_tls_context_add_cert(MfTlsContext *ctx, const MfTlsCertSource *source,
     mat->min_minor = (source->min_minor == 3) ? 3 : 2;
     mat->cert_compression = source->cert_compression ? 1 : 0;
     mat->cert_comp_line = source->cert_comp_line;
+    mat->verify_client = source->verify_client > 2 ? 2 : source->verify_client;
     free(mat->alpn_wire);
     if (copy_alpn_wire(source->alpn, &mat->alpn_wire,
                         &mat->alpn_wire_len) != 0) {
+        sk_X509_NAME_pop_free(client_names, X509_NAME_free);
+        X509_STORE_free(client_store);
         if (error && error_len)
             snprintf(error, error_len, "invalid ALPN list for site %u",
                      source->site_index);
         return -1;
     }
+    mat->client_store = client_store;
+    mat->client_ca_names = client_names;
     mat->loaded = 1;
     ctx->any_cert = 1;
     return 0;
@@ -720,8 +936,8 @@ int mf_tls_context_add_crl(MfTlsContext *ctx, const char *path,
         return -1;
     }
     /* The CTX store takes its own reference (X509_STORE_add_crl up-refs);
-     * keep ours for the destroy path. Client-certificate verification is not
-     * enforced yet; the CRL is parsed fail-closed and staged. */
+     * keep ours for the destroy path. Context-wide CRL API; per-site mTLS
+     * verification loads CRLs into the site's client_store in add_cert. */
     if (X509_STORE_add_crl(SSL_CTX_get_cert_store(ctx->ssl_ctx), crl) != 1) {
         X509_CRL_free(crl);
         if (error && error_len)
@@ -1179,6 +1395,12 @@ int mf_tls_context_finalize(MfTlsContext *ctx, char *error, size_t error_len) {
                 snprintf(error, error_len, "failed to install default certificate");
             return -1;
         }
+        if (tls_apply_ctx_verify(ctx->ssl_ctx, defmat) != 0) {
+            if (error && error_len)
+                snprintf(error, error_len,
+                         "failed to configure default client certificate verification");
+            return -1;
+        }
     }
 #if OPENSSL_VERSION_MAJOR >= 4
     for (i = 0; i < MF_MAX_SITES; i++) {
@@ -1240,6 +1462,14 @@ int mf_tls_context_finalize(MfTlsContext *ctx, char *error, size_t error_len) {
             return -1;
         }
 #endif
+        if (tls_apply_ctx_verify(sc, m) != 0) {
+            SSL_CTX_free(sc);
+            if (error && error_len)
+                snprintf(error, error_len,
+                         "site %u: tls_cert_compression failed to configure client verification",
+                         i);
+            return -1;
+        }
         SSL_CTX_set_alpn_select_cb(sc, alpn_select_cb, ctx);
         SSL_CTX_set_tlsext_status_cb(sc, ocsp_status_callback);
         SSL_CTX_set_tlsext_status_arg(sc, ctx);
@@ -1296,6 +1526,9 @@ void mf_tls_context_destroy(MfTlsContext *ctx) {
                 EVP_PKEY_free(ctx->site_mat[i].pq_pkey);
                 free(ctx->site_mat[i].alpn_wire);
                 free(ctx->site_mat[i].ocsp_der);
+                X509_STORE_free(ctx->site_mat[i].client_store);
+                sk_X509_NAME_pop_free(ctx->site_mat[i].client_ca_names,
+                                      X509_NAME_free);
             }
         }
     }
