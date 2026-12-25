@@ -928,6 +928,17 @@ void http_format_date(uint64_t epoch, char output[30]) {
     }
 }
 
+const char *http_date_now(void) {
+    static time_t cached_t = (time_t)-1;
+    static char cached[30];
+    time_t now = time(NULL);
+    if (now != cached_t || !cached[0]) {
+        cached_t = now;
+        http_format_date((uint64_t)now, cached);
+    }
+    return cached;
+}
+
 static int parse_month_name3(const char *m) {
     static const char *months = "JanFebMarAprMayJunJulAugSepOctNovDec";
     const char *p;
