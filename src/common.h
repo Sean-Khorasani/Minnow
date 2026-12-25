@@ -4,6 +4,17 @@
 #include <stddef.h>
 #include <stdint.h>
 
+/* Branch prediction / prefetch hints for hot paths. */
+#if defined(__GNUC__) || defined(__clang__)
+#define MF_LIKELY(x)   __builtin_expect(!!(x), 1)
+#define MF_UNLIKELY(x) __builtin_expect(!!(x), 0)
+#define MF_PREFETCH(p) __builtin_prefetch(p)
+#else
+#define MF_LIKELY(x)   (x)
+#define MF_UNLIKELY(x) (x)
+#define MF_PREFETCH(p) ((void)0)
+#endif
+
 #define MF_VERSION "0.1"
 #define MF_MAX_ROUTES 64
 #define MF_NAME_LEN 128
