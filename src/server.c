@@ -1649,6 +1649,7 @@ static int serve_static(Conn *c) {
                 if (c->cache && c->cache->cache_max_age)
                     buffer_printf(&c->out, "Cache-Control: public, max-age=%u\r\n",
                                   c->cache->cache_max_age);
+                append_dict_link_and_uad(c);
                 append_alt_svc(c);
                 buffer_printf(&c->out, "X-Request-Id: %s\r\nConnection: %s\r\n\r\n",
                               c->req_id[0] ? c->req_id : "-",
@@ -1722,6 +1723,11 @@ static int serve_static(Conn *c) {
                     conn_out_reset(c);
                     if (hn > 0) buffer_append(&c->out, hdr, (size_t)hn);
                     append_static_vary(c);
+                    if (c->cache && c->cache->cache_max_age)
+                        buffer_printf(&c->out,
+                                      "Cache-Control: public, max-age=%u\r\n",
+                                      c->cache->cache_max_age);
+                    append_dict_link_and_uad(c);
                     append_alt_svc(c);
                     buffer_printf(&c->out, "X-Request-Id: %s\r\nConnection: %s\r\n\r\n",
                                   c->req_id[0] ? c->req_id : "-",
@@ -1784,6 +1790,15 @@ static int serve_static(Conn *c) {
         c->file_rem = is_head ? 0 : (uint64_t)entry->stat.size;
         c->state = 2;
         buffer_append(&c->out, entry->header, entry->header_len);
+        if (c->cache && c->cache->cache_max_age)
+            buffer_printf(&c->out, "Cache-Control: public, max-age=%u\r\n",
+                          c->cache->cache_max_age);
+        if (site->dict_rule_count) {
+            /* Use-As-Dictionary on dictionary resources and Link on targets
+             * (also ensures the dictionary default Cache-Control is only
+             * emitted when cache_max_age is unset). */
+            append_dict_link_and_uad(c);
+        }
         if (!site->dict_rule_count && !site->quic_listen_count &&
             site_vary_accept_encoding(site)) {
             char tail[224];
@@ -1811,7 +1826,6 @@ static int serve_static(Conn *c) {
         } else {
             buffer_puts(&c->out, "Accept-Ranges: bytes\r\n");
             append_static_vary(c);
-            append_dict_link_and_uad(c);
             append_alt_svc(c);
             buffer_printf(&c->out, "Date: %s\r\n", http_date_now());
             buffer_printf(&c->out, "X-Request-Id: %s\r\n",
@@ -5062,6 +5076,26 @@ static void build_listeners(void) {
     }
 }
 
+/* Recompute listener default sites after a config reload changed
+ * server_name/default_server entries. */
+static void refresh_listener_defaults(void) {
+    unsigned k, i, j;
+    for (k = 0; k < listener_count; k++) {
+        int found = 0;
+        listeners[k].default_site = listeners[k].first_site;
+        for (i = 0; i < cfg.site_count && !found; i++) {
+            if (!(listeners[k].site_mask & ((uint64_t)1 << i))) continue;
+            for (j = 0; j < cfg.sites[i].name_count; j++) {
+                if (cfg.sites[i].names[j].is_default) {
+                    listeners[k].default_site = i;
+                    found = 1;
+                    break;
+                }
+            }
+        }
+    }
+}
+
 /* ---------- QUIC over UDP (RFC 9000/9001 ingress: VN, Retry, anti-amplification) ----------
  *
  * Minimal QUIC v1 UDP listener layer: binds each distinct quic_listen address
@@ -7707,6 +7741,19 @@ int mf_cfg_reload(const char *path, char *err, size_t err_len) {
     for (unsigned i = 0; i < old_count; i++) cfg.sites[i] = nc->sites[i];
     cfg.site_count = nc->site_count;
     cfg.site_implicit = nc->site_implicit;
+    for (unsigned i = 0; i < old_count; i++) {
+        if (caches) caches[i].cache_max_age = cfg.sites[i].cache_max_age;
+        if (tls_ctx) {
+            int is_def = 0;
+            unsigned k;
+            for (k = 0; k < cfg.sites[i].name_count; k++)
+                if (cfg.sites[i].names[k].is_default) { is_def = 1; break; }
+            (void)mf_tls_context_update_site_names(
+                tls_ctx, i, cfg.sites[i].names, cfg.sites[i].name_count,
+                is_def);
+        }
+    }
+    refresh_listener_defaults();
     mf_cfg_unlock();
     cfg_free_alloc(nc);
     return 0;
@@ -7913,10 +7960,48 @@ static int setup_tls(void) {
         goto fail;
     }
     err[0] = 0;
-    if (mf_tls_context_set_alpn(tls_ctx, cfg.sites[first].tls_alpn,
-                                err, sizeof(err)) != 0) {
-        fprintf(stderr, "tls: tls_alpn: %s\n", err);
-        goto fail;
+    {
+        /* Global ALPN fallback is the union of every TLS site's list; the
+         * OpenSSL backend selects per-site from the SNI-selected material and
+         * mbedTLS enforces the per-site list after the handshake. */
+        char union_alpn[4096];
+        size_t ulen = 0;
+        for (i = 0; i < cfg.site_count; i++) {
+            const Site *s = &cfg.sites[i];
+            const char *p;
+            if (!s->tls_listen_count && !s->quic_listen_count) continue;
+            p = s->tls_alpn;
+            while (p && *p) {
+                const char *comma = strchr(p, ',');
+                size_t tl = comma ? (size_t)(comma - p) : strlen(p);
+                int dup = 0;
+                size_t k = 0;
+                if (tl == 0) break;
+                while (k < ulen) {
+                    const char *cp = memchr(union_alpn + k, ',', ulen - k);
+                    size_t have = cp ? (size_t)(cp - (union_alpn + k))
+                                      : (ulen - k);
+                    if (have == tl &&
+                        memcmp(union_alpn + k, p, tl) == 0) { dup = 1; break; }
+                    if (!cp) break;
+                    k += have + 1;
+                }
+                if (!dup && ulen + tl + (ulen ? 1 : 0) < sizeof(union_alpn)) {
+                    if (ulen) union_alpn[ulen++] = ',';
+                    memcpy(union_alpn + ulen, p, tl);
+                    ulen += tl;
+                }
+                if (!comma) break;
+                p = comma + 1;
+            }
+        }
+        union_alpn[ulen] = 0;
+        if (mf_tls_context_set_alpn(tls_ctx,
+                                    ulen ? union_alpn : "http/1.1",
+                                    err, sizeof(err)) != 0) {
+            fprintf(stderr, "tls: tls_alpn: %s\n", err);
+            goto fail;
+        }
     }
     if (mf_tls_context_set_tickets(tls_ctx, all_tickets) != 0) {
         fprintf(stderr, "tls: session tickets requested but unavailable\n");
@@ -7984,6 +8069,7 @@ static int setup_tls(void) {
             src.cert_comp_line = (unsigned)(s->tls_cert_compression_line
                                                 ? s->tls_cert_compression_line
                                                 : s->tls_listen_line[0]);
+            src.alpn = s->tls_alpn;
             err[0] = 0;
             if (mf_tls_context_add_cert(tls_ctx, &src, err, sizeof(err))) {
                 fprintf(stderr, "tls: site %u: %s\n", i, err);
@@ -8014,7 +8100,7 @@ static int setup_tls(void) {
         }
         if (s->tls_ocsp_staple[0]) {
             err[0] = 0;
-            if (mf_tls_context_add_ocsp(tls_ctx, s->tls_ocsp_staple,
+            if (mf_tls_context_add_ocsp(tls_ctx, i, s->tls_ocsp_staple,
                                         err, sizeof(err))) {
                 fprintf(stderr, "tls: site %u tls_ocsp_staple: %s\n",
                         i, err);
