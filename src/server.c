@@ -8037,15 +8037,13 @@ int main(int argc, char **argv) {
     config_defaults(&cfg);
     {
         int i = 1;
-        int end_opts = 0;
         while (i < argc) {
             const char *a = argv[i];
-            if (!end_opts && !strcmp(a, "--")) {
-                end_opts = 1;
+            if (!strcmp(a, "--")) {
                 i++;
                 break;
             }
-            if (!end_opts) {
+            {
                 if (!strcmp(a, "-h") || !strcmp(a, "--help")) {
                     print_usage(stdout, prog);
                     return 0;
