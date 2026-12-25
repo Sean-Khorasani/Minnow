@@ -312,6 +312,7 @@ const MfTlsCapability *mf_tls_context_create(MfTlsContext **ctx_out,
     cap.resumption = ctx->ticket_ready;
     cap.quic_tls = 0;       /* QUIC TLS callbacks need staged secret export patch */
     cap.early_data = 0;
+    cap.ech = 0;
     cap.cert_compression = 0;
     *ctx_out = ctx;
     if (capability_out) *capability_out = &cap;
@@ -848,6 +849,15 @@ void mf_tls_conn_destroy(MfTlsConn *conn) {
     free(conn);
 }
 
+
+int mf_tls_context_add_ech(MfTlsContext *ctx, const char *path,
+                           char *error, size_t error_len) {
+    (void)ctx;
+    (void)path;
+    if (error && error_len)
+        snprintf(error, error_len, "ECH is not supported by this mbedTLS build");
+    return -1;
+}
 
 int mf_tls_context_set_early_data(MfTlsContext *ctx, int enabled) {
     (void)ctx;
