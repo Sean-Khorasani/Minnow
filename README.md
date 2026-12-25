@@ -656,11 +656,12 @@ See [`examples/README.md`](examples/README.md) for setup details.
   addresses are literal IPs without DNS resolution.
 - HTTP/3 serves static routes, proxy/FastCGI routes (including streamed
   responses and request trailers) and RFC 9220 WebSocket extended CONNECT
-  tunnels; plain WebSocket upgrade requests return `501`. QPACK encoding is
-  literal-only while the decoder supports the full dynamic table. WebTransport
-  follows draft-17; native QUIC DATAGRAM support is bounded by OpenSSL's client
-  API. 0-RTT has no anti-replay cache and should be enabled only for
-  idempotent/static traffic.
+  tunnels; plain WebSocket upgrade requests return `501`. QPACK supports the
+  full dynamic-table decoder and an adaptive dynamic encoder bounded by the
+  peer's capacity and blocked-stream settings, with reference and Section
+  Acknowledgment tracking. WebTransport follows draft-17; native QUIC
+  DATAGRAM support is bounded by OpenSSL's client API. 0-RTT has no
+  anti-replay cache and should be enabled only for idempotent/static traffic.
 - HTTP/2 server push is not implemented. HTTP/2 priority uses dispatch-order
   urgency (RFC 9218).
 - Dynamic compression is gzip only; Brotli/Zstandard/dictionary responses are
