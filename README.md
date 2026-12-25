@@ -305,11 +305,12 @@ DATA frames directly from the cache entry without intermediate HTTP/1.1 text
 or body copies. Server push is intentionally not implemented.
 
 **HTTP/3** provides QUIC v1 with Retry, anti-amplification, loss recovery and
-CUBIC, QPACK, HTTP/3 static responses (GET/HEAD/Range/conditional/errors),
-proxy/FastCGI dispatch (buffered and streamed, with request trailers) and
-RFC 9220 WebSocket extended CONNECT tunnels. QUIC DATAGRAM and WebTransport
-draft-17 sessions are also supported. Plain WebSocket upgrade requests (not
-extended CONNECT) return `501` over HTTP/3.
+CUBIC, RFC 9001 key updates, per-CID stateless reset tokens, QPACK, HTTP/3
+static responses (GET/HEAD/Range/conditional/errors), proxy/FastCGI dispatch
+(buffered and streamed, with request trailers) and RFC 9220 WebSocket extended
+CONNECT tunnels. Stream resets/STOP_SENDING and connection close are handled;
+QUIC DATAGRAM and WebTransport draft-17 sessions are also supported. Plain
+WebSocket upgrade requests (not extended CONNECT) return `501` over HTTP/3.
 
 **Post-quantum and ECH:** ML-KEM hybrid/raw key exchange and ML-DSA dual
 certificates are enabled by backend capability. ECH uses both
@@ -659,9 +660,12 @@ See [`examples/README.md`](examples/README.md) for setup details.
   tunnels; plain WebSocket upgrade requests return `501`. QPACK supports the
   full dynamic-table decoder and an adaptive dynamic encoder bounded by the
   peer's capacity and blocked-stream settings, with reference and Section
-  Acknowledgment tracking. WebTransport follows draft-17; native QUIC
-  DATAGRAM support is bounded by OpenSSL's client API. 0-RTT has no
-  anti-replay cache and should be enabled only for idempotent/static traffic.
+  Acknowledgment tracking. QUIC key updates follow RFC 9001 (header
+  protection key retained), stateless reset tokens use a shared pre-fork
+  secret, and incoming RESET_STREAM/STOP_SENDING cancel per-stream backend
+  work. WebTransport follows draft-17; native QUIC DATAGRAM support is
+  bounded by OpenSSL's client API. 0-RTT has no anti-replay cache and should
+  be enabled only for idempotent/static traffic.
 - HTTP/2 server push is not implemented. HTTP/2 priority uses dispatch-order
   urgency (RFC 9218).
 - Dynamic compression is gzip only; Brotli/Zstandard/dictionary responses are
