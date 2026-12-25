@@ -176,12 +176,13 @@ static int qp_try_int(const uint8_t *d, size_t len, size_t *pos,
     size_t p = *pos;
     uint64_t mask, result;
     unsigned m = 0;
-    if (!d || !pos || !out || prefix_bits < 1 || prefix_bits > 8) return -1;
+    if (MF_UNLIKELY(!d || !pos || !out || prefix_bits < 1 || prefix_bits > 8))
+        return -1;
     if (p >= len) return -2;
     mask = ((uint64_t)1 << prefix_bits) - 1;
     result = (uint64_t)(d[p] & mask);
     p++;
-    if (result < mask) { *pos = p; *out = result; return 0; }
+    if (MF_LIKELY(result < mask)) { *pos = p; *out = result; return 0; }
     for (;;) {
         uint8_t b;
         uint64_t add;
@@ -389,13 +390,13 @@ static int qp_parse_encoder_instr(QpackDecoder *dec, const uint8_t *d,
 int qpack_decoder_feed_encoder(QpackDecoder *dec,
                                const uint8_t *data, size_t len) {
     size_t pos = 0;
-    if (!dec || (!data && len)) return -1;
-    if (dec->failed) return -1;
+    if (MF_UNLIKELY(!dec || (!data && len))) return -1;
+    if (MF_UNLIKELY(dec->failed)) return -1;
     if (len && buffer_append(&dec->enc_pending, data, len)) {
         dec->failed = 1;
         return -1;
     }
-    while (pos < dec->enc_pending.len) {
+    while (MF_LIKELY(pos < dec->enc_pending.len)) {
         int r = qp_parse_encoder_instr(dec,
                                        (const uint8_t *)dec->enc_pending.data,
                                        dec->enc_pending.len, &pos);
@@ -499,7 +500,7 @@ int qpack_decoder_decode_section(QpackDecoder *dec,
     if (req_insert_count) *req_insert_count = req;
     if (req > dec->insert_count) return QPACK_ERR_BLOCKED;
 
-    while (pos < block_len) {
+    while (MF_LIKELY(pos < block_len)) {
         uint8_t b = block[pos];
         if (b & 0x80u) {
             /* Indexed Field Line: 1 T Index(6+) */
