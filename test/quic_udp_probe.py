@@ -32,6 +32,8 @@ TMP = tempfile.mkdtemp(prefix='minnow-quic-')
 PASS = []
 FAIL = []
 PROCS = []
+FEATURES = subprocess.check_output([WS, '--tls-features'], text=True, timeout=10)
+QUIC_TLS = 'quic_tls=1' in FEATURES
 
 
 def check(name, cond, detail=''):
@@ -184,6 +186,15 @@ def udp_send(sock, data, timeout=1.0):
         return None
 
 
+def udp_drain(sock):
+    sock.settimeout(0.05)
+    try:
+        while True:
+            sock.recvfrom(4096)
+    except socket.timeout:
+        pass
+
+
 def http_get(port, path='/', curl_args=None):
     cmd = ['curl', '-s', '-D', '-', '-o', '/dev/null', '-m', '5']
     if curl_args:
@@ -277,18 +288,14 @@ def main():
                   r1['len'] <= 3 * len(init1),
                   repr(resp[:80] if resp else None))
 
-            # 5. Retry with DCID=Retry SCID + valid token -> accepted
-            # (address validated; no second Retry packet).
+            # 5/6. Corrupted token -> Retry again; then valid token ->
+            # accepted (address validated, never another Retry). Backends with
+            # QUIC TLS answer with a server Initial carrying ServerHello;
+            # backends without it accept the token but stay silent.
             if r1:
                 tok = r1['token']
                 retry_scid = r1['scid']
                 scid2 = bytes(range(120, 128))
-                init_tok = build_initial(retry_scid, scid2, tok, total=1200)
-                resp_tok = udp_send(sock, init_tok, timeout=0.6)
-                check('udp-valid-token-validates-without-retry',
-                      resp_tok is None, repr(resp_tok[:60] if resp_tok else None))
-
-                # 6. Corrupted token -> Retry again.
                 bad_tok = bytes([tok[0] ^ 0xff]) + tok[1:]
                 init_bad = build_initial(retry_scid, scid2, bad_tok, total=1200)
                 resp_bad = udp_send(sock, init_bad, timeout=1.5)
@@ -297,6 +304,16 @@ def main():
                       rb is not None and rb['version'] == 1 and
                       rb['dcid'] == scid2 and rb['dcid'] != scid1,
                       repr(resp_bad[:60] if resp_bad else None))
+
+                init_tok = build_initial(retry_scid, scid2, tok, total=1200)
+                resp_tok = udp_send(sock, init_tok, timeout=0.6)
+                # The probe Initial carries an opaque (non-TLS) payload, so a
+                # validated server silently drops it after failing AEAD open
+                # and never sends a second Retry. Full TLS handshakes use a
+                # real client in quic_tls_probe.py.
+                check('udp-valid-token-validates-without-retry',
+                      resp_tok is None,
+                      repr(resp_tok[:60] if resp_tok else None))
             else:
                 check('udp-valid-token-validates-without-retry', False, 'no Retry in #4')
                 check('udp-corrupted-token-gets-retry-again', False, 'no Retry in #4')
