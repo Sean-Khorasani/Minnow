@@ -72,4 +72,63 @@ uint64_t quic_pn_decode(uint64_t largest_pn, uint64_t truncated_pn, unsigned pn_
 int quic_is_long_header(uint8_t first_byte);
 int quic_long_packet_type(uint8_t first_byte);
 
+/* Header protection (RFC 9001 §5.4).
+ * Apply mask to first byte (low 4 bits for long, low 5 for short) and
+ * pn_len packet-number bytes. XOR is symmetric (apply == remove). */
+int quic_hp_apply(uint8_t *header, size_t header_len, int pn_offset, int pn_len,
+                  const uint8_t *mask, int is_long);
+
+/* Compute IV = base_iv XOR (0...0 || pn) padded to iv_len bytes. */
+void quic_compute_iv(const uint8_t *base_iv, size_t iv_len, uint64_t pn,
+                     uint8_t *iv_out);
+
+/* Packet number length from first byte low 2 bits (0..3 -> 1..4). */
+int quic_pn_len_from_first_byte(uint8_t first_byte);
+
+/* RFC 9001 §5.3 Initial packet protection.
+ * Protects an unprotected Initial packet: applies header protection and
+ * AEAD seal. Returns 0 on success, sets *out_len. */
+int quic_protect_initial_packet(const uint8_t *dcid, size_t dcid_len,
+                               uint64_t pn, int pn_len,
+                               const uint8_t *payload, size_t payload_len,
+                               const uint8_t *aad, size_t aad_len,
+                               uint8_t *packet, size_t *out_len);
+
+/* RFC 9001 §5.3 Initial packet unprotection.
+ * Removes header protection and AEAD-opens. Returns 0 on success. */
+int quic_unprotect_initial_packet(const uint8_t *dcid, size_t dcid_len,
+                                 const uint8_t *packet, size_t packet_len,
+                                 uint64_t *pn_out, uint8_t *payload_out,
+                                 size_t *payload_len_out);
+
+/* Header protection: apply mask to first byte and packet number bytes.
+ * For long headers, first byte XORs with mask[0] & 0x0f.
+ * For short headers, first byte XORs with mask[0] & 0x1f.
+ * pn_bytes are XORed with mask[1..pn_len]. Returns 0 on success. */
+int quic_hp_apply(uint8_t *header, size_t header_len, int pn_offset, int pn_len,
+                  const uint8_t *mask, int is_long);
+
+/* Remove header protection: recover pn_len and pn from protected header.
+ * mask must be pre-computed from the sample. Returns 0 on success. */
+int quic_hp_remove(uint8_t *header, size_t header_len, int pn_offset,
+                   const uint8_t *mask, int is_long, int *pn_len_out, uint64_t *pn_out);
+
+/* QUIC Initial packet protection (RFC 9001 §5.3).
+ * Seal: encrypts payload with AEAD, applies header protection.
+ * aead: QUIC_AEAD_AES128GCM (0) for Initial.
+ * hp: QUIC_HP_AES (0) for AES-based suites.
+ * Returns 0 on success, sets *packet_len. */
+int quic_protect_initial(const uint8_t *dcid, size_t dcid_len,
+                         uint64_t pn, int pn_len,
+                         const uint8_t *payload, size_t payload_len,
+                         const uint8_t *aad, size_t aad_len,
+                         uint8_t *packet, size_t *packet_len);
+
+/* Unprotect a QUIC Initial packet.
+ * Derives keys from dcid, unprotects header and payload.
+ * Returns 0 on success, sets *pn_out, *payload_out, *payload_len_out. */
+int quic_unprotect_initial(const uint8_t *dcid, size_t dcid_len,
+                           const uint8_t *packet, size_t packet_len,
+                           uint64_t *pn_out, uint8_t *payload_out, size_t *payload_len_out);
+
 #endif /* MF_QUIC_H */
