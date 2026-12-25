@@ -177,6 +177,9 @@ typedef struct {
      * HTTP/3). Called for each DATA frame payload (and fin=1 on FIN). */
     void (*connect_data)(void *arg, uint64_t stream_id,
                          const uint8_t *data, size_t len, int fin);
+    /* Stream cancelled by the peer (QUIC RESET_STREAM or STOP_SENDING).
+     * H3 has already released request state and marked the stream finished. */
+    void (*stream_reset)(void *arg, uint64_t stream_id, uint64_t error_code);
     /* WebTransport application callbacks (draft-17). */
     void (*wt_stream)(void *arg, uint64_t session_id, uint64_t stream_id,
                       int is_uni, const uint8_t *data, size_t len, int fin);
@@ -219,6 +222,13 @@ int h3_conn_has_pending(const H3Conn *h3);
 uint64_t h3_conn_control_stream_id(const H3Conn *h3);
 uint64_t h3_conn_qpack_encoder_stream_id(const H3Conn *h3);
 uint64_t h3_conn_qpack_decoder_stream_id(const H3Conn *h3);
+
+/* Notify H3 that the peer reset/stopped a request stream (QUIC RESET_STREAM
+ * or STOP_SENDING). Releases cached request state, closes any streamed file
+ * body, deactivates WebTransport sessions, marks the stream finished and
+ * invokes the stream_reset callback. */
+void h3_conn_on_stream_reset(H3Conn *h3, uint64_t stream_id,
+                             uint64_t error_code);
 
 /* Feed one received QUIC DATAGRAM payload (HTTP/3 Datagram: Quarter Stream ID
  * + payload). Returns 0 or an H3_ERR_* connection error code. */
