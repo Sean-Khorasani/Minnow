@@ -38,6 +38,7 @@
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <pthread.h>
 #include <sys/epoll.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -75,6 +76,25 @@ static char admin_socket_path[MF_PATH_LEN];
 static pid_t server_main_pid; /* original pre-fork PID (removes bound socket) */
 static volatile sig_atomic_t stopping;
 static unsigned active_conns;
+
+/* Configuration reload runs in each worker's data thread while the admin
+ * command thread may read config for status/list commands. */
+static pthread_mutex_t g_cfg_mutex;
+static pthread_once_t g_cfg_mutex_once = PTHREAD_ONCE_INIT;
+static void cfg_mutex_init(void) {
+    pthread_mutexattr_t a;
+    pthread_mutexattr_init(&a);
+    pthread_mutexattr_settype(&a, PTHREAD_MUTEX_RECURSIVE);
+    pthread_mutex_init(&g_cfg_mutex, &a);
+    pthread_mutexattr_destroy(&a);
+}
+void mf_cfg_lock(void) {
+    pthread_once(&g_cfg_mutex_once, cfg_mutex_init);
+    pthread_mutex_lock(&g_cfg_mutex);
+}
+void mf_cfg_unlock(void) {
+    pthread_mutex_unlock(&g_cfg_mutex);
+}
 
 /* ---------- time ---------- */
 
@@ -7350,6 +7370,8 @@ static void worker_loop(void) {
             if (mf_ctl->config_path[0]) {
                 if (mf_cfg_reload(mf_ctl->config_path, err, sizeof(err))) {
                     mf_log(MF_LOG_ERROR, "reload: %s", err);
+                } else {
+                    mf_gateway_init(&g_gateway);
                 }
             }
         }
@@ -7624,12 +7646,54 @@ static int site_reload_safe(const Site *a, const Site *b) {
     return 1;
 }
 
+static int cfg_reload_validate_locked(const Config *nc, char *err,
+                                      size_t err_len) {
+    unsigned i, old_count = cfg.site_count;
+    if (nc->site_count != old_count) {
+        snprintf(err, err_len,
+                 "reload: site count changed (%u -> %u); restart required",
+                 old_count, nc->site_count);
+        return -1;
+    }
+    if ((nc->workers ? nc->workers : 1) != cfg.workers ||
+        (nc->max_connections ? nc->max_connections : 10000) !=
+            cfg.max_connections ||
+        nc->admin_listen != cfg.admin_listen ||
+        strcmp(nc->admin_path, cfg.admin_path)) {
+        snprintf(err, err_len,
+                 "reload: global workers/max_connections/admin config changed; restart required");
+        return -1;
+    }
+    for (i = 0; i < nc->site_count; i++) {
+        if (!site_reload_safe(&cfg.sites[i], &nc->sites[i])) {
+            snprintf(err, err_len,
+                     "reload: site %u listener/cache/TLS policy changed; restart required", i);
+            return -1;
+        }
+    }
+    return 0;
+}
+
+int mf_cfg_validate(const char *path, char *err, size_t err_len) {
+    Config nc;
+    char e[256];
+    int rc;
+    config_defaults(&nc);
+    if (config_load(path, &nc, e, sizeof(e))) {
+        snprintf(err, err_len, "config error: %s", e);
+        return -1;
+    }
+    mf_cfg_lock();
+    rc = cfg_reload_validate_locked(&nc, err, err_len);
+    mf_cfg_unlock();
+    return rc;
+}
+
 int mf_cfg_reload(const char *path, char *err, size_t err_len) {
     Config nc;
     char e[256];
-    unsigned i;
-    Site *old_base = cfg.sites;
-    unsigned old_count = cfg.site_count;
+    Site *old_base;
+    unsigned old_count;
 
     /* config_load expects a pre-defaulted Config (as in main). */
     config_defaults(&nc);
@@ -7637,27 +7701,13 @@ int mf_cfg_reload(const char *path, char *err, size_t err_len) {
         snprintf(err, err_len, "config error: %s", e);
         return -1;
     }
-    if (nc.site_count != old_count) {
-        snprintf(err, err_len,
-                 "reload: site count changed (%u -> %u); restart required",
-                 old_count, nc.site_count);
+    mf_cfg_lock();
+    if (cfg_reload_validate_locked(&nc, err, err_len)) {
+        mf_cfg_unlock();
         return -1;
     }
-    if ((nc.workers ? nc.workers : 1) != cfg.workers ||
-        (nc.max_connections ? nc.max_connections : 10000) != cfg.max_connections ||
-        nc.admin_listen != cfg.admin_listen ||
-        strcmp(nc.admin_path, cfg.admin_path)) {
-        snprintf(err, err_len,
-                 "reload: global workers/max_connections/admin config changed; restart required");
-        return -1;
-    }
-    for (i = 0; i < nc.site_count; i++) {
-        if (!site_reload_safe(&cfg.sites[i], &nc.sites[i])) {
-            snprintf(err, err_len,
-                     "reload: site %u listener/cache/TLS policy changed; restart required", i);
-            return -1;
-        }
-    }
+    old_base = cfg.sites;
+    old_count = cfg.site_count;
     /* Re-validate the live Site* pointers: keep each connection's
      * site index (identity preserved) and re-derive the pointers
      * against the current cfg.sites. (Site count is unchanged, so
@@ -7669,11 +7719,15 @@ int mf_cfg_reload(const char *path, char *err, size_t err_len) {
             c->site = &cfg.sites[idx];
             c->cache = &caches[idx];
         }
+        /* Reloaded site policy/transform settings must not be masked by a
+         * previously cached response template on a keep-alive connection. */
+        c->fast_valid = 0;
     }
     /* Atomic swap: the struct copy lands in the same cfg.sites storage,
      * so pointers taken above stay valid and alias the new Site
      * objects. */
     cfg = nc;
+    mf_cfg_unlock();
     return 0;
 }
 
