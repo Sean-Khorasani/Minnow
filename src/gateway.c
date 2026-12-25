@@ -355,13 +355,18 @@ int mf_gateway_check_signature(const Site *site, const char *raw,
                                size_t body_len, uint64_t now_sec,
                                MfGatewayResult *res) {
     char keyid[MF_GW_NAME_LEN], ts[32], sig[160];
+    char stack_canon[512];
+    size_t keyid_len = 0, ts_len = 0, sig_len = 0;
+    int have_keyid = 0, have_ts = 0, have_sig = 0;
+    int bad_keyid = 0, bad_ts = 0, bad_sig = 0;
+    GwHdrIter it;
     unsigned char provided[32], mac[32];
     size_t sig_bytes = 0;
     uint64_t tsval;
-    int r;
     const MfSigningKey *key = NULL;
     unsigned i;
-    char *canon = NULL;
+    char *canon_heap = NULL;
+    char *canon;
     int clen;
     if (!site || !site->request_signing) return 0;
     if (res) { res->status = 0; res->error = NULL; res->reason = NULL; }
@@ -370,30 +375,60 @@ int mf_gateway_check_signature(const Site *site, const char *raw,
                    res->reason = "request headers unavailable"; }
         return 1;
     }
-    r = mf_gateway_header_get(raw, raw_len, "X-MF-Key-Id", keyid,
-                              sizeof(keyid));
-    if (r <= 0) {
+    /* Extract all three signature headers in one header-block pass. */
+    if (gw_hdr_iter_init(&it, raw, raw_len) != 0) {
+        bad_keyid = 1;
+    } else {
+        const char *nm, *val;
+        size_t nl, vl;
+        while (gw_hdr_next(&it, &nm, &nl, &val, &vl)) {
+            if (name_ieq(nm, nl, "X-MF-Key-Id")) {
+                have_keyid++;
+                if (have_keyid > 1 || vl + 1 > sizeof(keyid)) bad_keyid = 1;
+                else {
+                    memcpy(keyid, val, vl);
+                    keyid[vl] = 0;
+                    keyid_len = vl;
+                }
+            } else if (name_ieq(nm, nl, "X-MF-Timestamp")) {
+                have_ts++;
+                if (have_ts > 1 || vl + 1 > sizeof(ts)) bad_ts = 1;
+                else {
+                    memcpy(ts, val, vl);
+                    ts[vl] = 0;
+                    ts_len = vl;
+                }
+            } else if (name_ieq(nm, nl, "X-MF-Signature")) {
+                have_sig++;
+                if (have_sig > 1 || vl + 1 > sizeof(sig)) bad_sig = 1;
+                else {
+                    memcpy(sig, val, vl);
+                    sig[vl] = 0;
+                    sig_len = vl;
+                }
+            }
+        }
+    }
+    if (bad_keyid || !have_keyid) {
         if (res) { res->status = 401; res->error = "missing_signature";
-                   res->reason = r < 0 ? "duplicate key-id header"
-                                       : "missing X-MF-Key-Id"; }
+                   res->reason = bad_keyid ? "duplicate key-id header"
+                                           : "missing X-MF-Key-Id"; }
         return 1;
     }
-    r = mf_gateway_header_get(raw, raw_len, "X-MF-Timestamp", ts, sizeof(ts));
-    if (r <= 0) {
+    if (bad_ts || !have_ts) {
         if (res) { res->status = 401; res->error = "missing_signature";
-                   res->reason = r < 0 ? "duplicate timestamp header"
-                                       : "missing X-MF-Timestamp"; }
+                   res->reason = bad_ts ? "duplicate timestamp header"
+                                        : "missing X-MF-Timestamp"; }
         return 1;
     }
-    r = mf_gateway_header_get(raw, raw_len, "X-MF-Signature", sig, sizeof(sig));
-    if (r <= 0) {
+    if (bad_sig || !have_sig) {
         if (res) { res->status = 401; res->error = "missing_signature";
-                   res->reason = r < 0 ? "duplicate signature header"
-                                       : "missing X-MF-Signature"; }
+                   res->reason = bad_sig ? "duplicate signature header"
+                                         : "missing X-MF-Signature"; }
         return 1;
     }
-    if (strncmp(sig, "v1=", 3) != 0 ||
-        sha256_hex_decode(sig + 3, strlen(sig + 3), provided,
+    if (sig_len < 4 || strncmp(sig, "v1=", 3) != 0 ||
+        sha256_hex_decode(sig + 3, sig_len - 3, provided,
                           sizeof(provided), &sig_bytes) != 0 ||
         sig_bytes != 32) {
         if (res) { res->status = 401; res->error = "invalid_signature";
@@ -426,26 +461,31 @@ int mf_gateway_check_signature(const Site *site, const char *raw,
         }
     }
     {
-        size_t need = method_len + target_len + strlen(ts) + 64 + strlen(keyid)
+        size_t need = method_len + target_len + ts_len + 64 + keyid_len
                       + 4 + 1;
-        canon = malloc(need);
+        if (need <= sizeof(stack_canon)) {
+            canon = stack_canon;
+        } else {
+            canon_heap = malloc(need);
+            canon = canon_heap;
+        }
         if (!canon) {
             if (res) { res->status = 500; res->error = "internal_error";
                        res->reason = "out of memory"; }
             return 1;
         }
         clen = mf_gateway_canonical(method, method_len, target, target_len,
-                                    ts, strlen(ts), body, body_len, keyid,
-                                    strlen(keyid), canon, need);
+                                    ts, ts_len, body, body_len, keyid,
+                                    keyid_len, canon, need);
         if (clen < 0) {
-            free(canon);
+            free(canon_heap);
             if (res) { res->status = 401; res->error = "invalid_signature";
                        res->reason = "canonical string too long"; }
             return 1;
         }
     }
     hmac_sha256(key->secret, strlen(key->secret), canon, (size_t)clen, mac);
-    free(canon);
+    free(canon_heap);
     if (!mf_gateway_ct_equal(provided, sizeof(provided), mac, sizeof(mac))) {
         if (res) { res->status = 401; res->error = "invalid_signature";
                    res->reason = "HMAC mismatch"; }
