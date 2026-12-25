@@ -70,9 +70,9 @@ fuser -k 8086/tcp 4002/tcp
 fastapi-inventory/
 ├── app.py                 # FastAPI app, SQLite schema, seed data, REST routes
 ├── requirements.txt       # fastapi, uvicorn (pinned)
-├── webserver.conf         # C server :8086, proxy /api → 127.0.0.1:4002
+├── minnow.conf         # C server :8086, proxy /api → 127.0.0.1:4002
 ├── start-backend.sh       # Uvicorn on 127.0.0.1:4002 (venv auto-created)
-├── start-frontend.sh      # C webserver on :8086
+├── start-frontend.sh      # Minnow on :8086
 ├── public/
 │   ├── index.html         # Parts Bin dashboard
 │   ├── style.css          # dark glass/teal design system
