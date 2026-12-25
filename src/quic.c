@@ -2,6 +2,7 @@
 
 #include "tls/quic_tls.h"
 
+#include <stdlib.h>
 #include <string.h>
 
 const uint8_t QUIC_INITIAL_SALT[QUIC_INITIAL_SALT_LEN] = {
@@ -224,154 +225,199 @@ int quic_pn_len_from_first_byte(uint8_t first_byte) {
     return (first_byte & 0x03) + 1;
 }
 
-/* --- Packet protection (RFC 9001 §5.3) --- */
+/* --- Packet protection (RFC 9001 §5.1-5.4) --- */
 
-/* Protect a QUIC Initial packet.
- * dcid, dcid_len: destination connection ID.
- * pn: full packet number.
- * pn_len: packet number length (1-4).
- * payload: plaintext frames.
- * payload_len: length of plaintext.
- * aad: unprotected header bytes (including PN).
- * aad_len: length of unprotected header.
- * packet: output buffer for protected packet.
- * out_len: set to total protected packet length.
- * Returns 0 on success. */
+int quic_derive_packet_keys(int hash, int aead, const uint8_t *secret,
+                            size_t secret_len, QuicPacketKeys *out) {
+    size_t key_len, hp_len;
+    int hp;
+
+    if (!secret || !out) return -1;
+    switch (aead) {
+    case QUIC_AEAD_AES128GCM:
+        key_len = 16; hp = QUIC_HP_AES; hp_len = 16;
+        break;
+    case QUIC_AEAD_AES256GCM:
+        key_len = 32; hp = QUIC_HP_AES; hp_len = 32;
+        break;
+    case QUIC_AEAD_CHACHA20POLY1305:
+        key_len = 32; hp = QUIC_HP_CHACHA20; hp_len = 32;
+        break;
+    default:
+        return -1;
+    }
+    memset(out, 0, sizeof(*out));
+    out->aead = aead;
+    out->hp = hp;
+    out->key_len = key_len;
+    out->hp_key_len = hp_len;
+    if (quic_tls_hkdf_expand_label(hash, secret, secret_len, "quic key",
+                                   NULL, 0, out->key, key_len) != 0)
+        return -1;
+    if (quic_tls_hkdf_expand_label(hash, secret, secret_len, "quic iv",
+                                   NULL, 0, out->iv, 12) != 0)
+        return -1;
+    if (quic_tls_hkdf_expand_label(hash, secret, secret_len, "quic hp",
+                                   NULL, 0, out->hp_key, hp_len) != 0)
+        return -1;
+    return 0;
+}
+
+/* Apply/remove header protection XOR (symmetric). */
+static void quic_hp_xor(uint8_t *pkt, int pn_offset, int pn_len,
+                        const uint8_t mask[5], int is_long) {
+    int i;
+    pkt[0] ^= (uint8_t)(mask[0] & (is_long ? 0x0fu : 0x1fu));
+    for (i = 0; i < pn_len; i++)
+        pkt[pn_offset + i] ^= mask[1 + i];
+}
+
+int quic_packet_protect(const QuicPacketKeys *keys, int is_long,
+                        uint64_t pn, int pn_len,
+                        const uint8_t *header, size_t header_len,
+                        int pn_offset,
+                        const uint8_t *payload, size_t payload_len,
+                        uint8_t *out, size_t cap, size_t *out_len) {
+    uint8_t iv[12], sample[16], mask[5];
+    size_t ct_len = 0, total;
+
+    if (!keys || !header || !out || !out_len || pn_len < 1 || pn_len > 4)
+        return -1;
+    if (pn_offset < 0 || (size_t)pn_offset + (size_t)pn_len > header_len)
+        return -1;
+    if (header_len + payload_len + 16 > cap) return -1;
+
+    memcpy(out, header, header_len);
+    quic_compute_iv(keys->iv, 12, pn, iv);
+    if (quic_tls_aead_seal(keys->aead, keys->key, keys->key_len, iv, 12,
+                           header, header_len, payload, payload_len,
+                           out + header_len, &ct_len) != 0)
+        return -1;
+    total = header_len + ct_len;
+    /* RFC 9001 §5.4.2: the sample always starts 4 bytes after the start of
+     * the packet number field (packet number is assumed to be 4 bytes). */
+    if ((size_t)pn_offset + 4 + 16 > total) return -1;
+    memcpy(sample, out + pn_offset + 4, 16);
+    if (quic_tls_hp_mask(keys->hp, keys->hp_key, keys->hp_key_len,
+                         sample, 16, mask, 5) != 0)
+        return -1;
+    quic_hp_xor(out, pn_offset, pn_len, mask, is_long);
+    *out_len = total;
+    return 0;
+}
+
+int quic_packet_unprotect(const QuicPacketKeys *keys, int is_long,
+                          uint64_t largest_pn,
+                          uint8_t *packet, size_t packet_len,
+                          int pn_offset,
+                          uint8_t *plaintext, size_t plaintext_cap,
+                          size_t *plaintext_len,
+                          uint64_t *pn_out, size_t *header_len_out) {
+    uint8_t sample[16], mask[5], iv[12];
+    uint8_t first;
+    int pn_len, i;
+    uint64_t truncated = 0, pn;
+    size_t header_len, ct_len, pt_len;
+
+    if (!keys || !packet || !plaintext_len || !pn_out || !header_len_out)
+        return -1;
+    if (pn_offset < 1 || (size_t)pn_offset + 4 + 16 > packet_len) return -1;
+    memcpy(sample, packet + pn_offset + 4, 16);
+    if (quic_tls_hp_mask(keys->hp, keys->hp_key, keys->hp_key_len,
+                         sample, 16, mask, 5) != 0)
+        return -1;
+    first = (uint8_t)(packet[0] ^
+                      (mask[0] & (is_long ? 0x0fu : 0x1fu)));
+    pn_len = (first & 0x03) + 1;
+    if ((size_t)pn_offset + (size_t)pn_len > packet_len) return -1;
+    header_len = (size_t)pn_offset + (size_t)pn_len;
+    ct_len = packet_len - header_len;
+    if (ct_len < 16 || plaintext_cap < ct_len - 16) return -1;
+
+    /* Header protection is symmetric: xor to remove, in place. */
+    packet[0] = first;
+    for (i = 0; i < pn_len; i++) {
+        packet[pn_offset + i] ^= mask[1 + i];
+        truncated = (truncated << 8) | packet[pn_offset + i];
+    }
+    pn = quic_pn_decode(largest_pn, truncated, (unsigned)pn_len * 8);
+    quic_compute_iv(keys->iv, 12, pn, iv);
+    if (quic_tls_aead_open(keys->aead, keys->key, keys->key_len, iv, 12,
+                           packet, header_len,
+                           packet + header_len, ct_len,
+                           plaintext, &pt_len) != 0)
+        return -1;
+    *plaintext_len = pt_len;
+    *pn_out = pn;
+    *header_len_out = header_len;
+    return 0;
+}
+
+/* Initial packets always use AES-128-GCM / SHA-256 keys derived from the
+ * client-chosen Destination Connection ID (RFC 9001 §5.2). */
+static void quic_initial_to_packet_keys(const QuicInitialCrypto *ic,
+                                        QuicPacketKeys *out) {
+    memset(out, 0, sizeof(*out));
+    out->aead = QUIC_AEAD_AES128GCM;
+    out->hp = QUIC_HP_AES;
+    out->key_len = 16;
+    out->hp_key_len = 16;
+    memcpy(out->key, ic->key, 16);
+    memcpy(out->iv, ic->iv, 12);
+    memcpy(out->hp_key, ic->hp, 16);
+}
+
 int quic_protect_initial_packet(const uint8_t *dcid, size_t dcid_len,
                                uint64_t pn, int pn_len,
                                const uint8_t *payload, size_t payload_len,
                                const uint8_t *aad, size_t aad_len,
                                uint8_t *packet, size_t *out_len) {
-    QuicInitialKeys keys;
-    uint8_t iv[12];
-    uint8_t mask[5];
-    uint8_t sample[16];
-    size_t ct_len = 0;
+    QuicInitialKeys ik;
+    QuicPacketKeys k;
     int pn_offset;
+    size_t cap;
 
     if (!dcid || !payload || !packet || !out_len || pn_len < 1 || pn_len > 4)
         return -1;
-
-    if (quic_derive_initial_keys(dcid, dcid_len, &keys) != 0)
-        return -1;
-
-    /* Copy unprotected header to packet */
-    memcpy(packet, aad, aad_len);
-
-    /* Compute IV */
-    quic_compute_iv(keys.client.iv, 12, pn, iv);
-
-    /* AEAD seal with AAD = unprotected header */
-    if (quic_tls_aead_seal(QUIC_AEAD_AES128GCM, keys.client.key, 16,
-                           iv, 12, aad, aad_len,
-                           payload, payload_len,
-                           packet + aad_len, &ct_len) != 0)
-        return -1;
-
-    /* Extract sample for header protection.
-     * Sample = 16 bytes starting at PN position in the protected packet.
-     * PN position = aad_len - pn_len (PN is last pn_len bytes of header). */
+    if ((size_t)pn_len > aad_len) return -1;
     pn_offset = (int)aad_len - pn_len;
-    if (pn_offset < 0 || pn_offset + 16 > (int)(aad_len + ct_len))
-        return -1;
-    memcpy(sample, packet + pn_offset, 16);
-
-    /* Compute HP mask */
-    if (quic_tls_hp_mask(QUIC_HP_AES, keys.client.hp, 16, sample, 16, mask, 5) != 0)
-        return -1;
-
-    /* Apply header protection */
-    quic_hp_apply(packet, aad_len, pn_offset, pn_len, mask, 1);
-
-    *out_len = aad_len + ct_len;
-    return 0;
+    cap = *out_len; /* capacity of packet on input */
+    if (cap < aad_len + payload_len + 16) return -1;
+    if (quic_derive_initial_keys(dcid, dcid_len, &ik) != 0) return -1;
+    quic_initial_to_packet_keys(&ik.client, &k);
+    return quic_packet_protect(&k, 1, pn, pn_len, aad, aad_len, pn_offset,
+                               payload, payload_len, packet, cap, out_len);
 }
 
-/* Unprotect a QUIC Initial packet.
- * Derives keys from dcid, removes header protection, AEAD-opens payload.
- * packet: protected packet bytes.
- * packet_len: length of protected packet.
- * pn_out: set to packet number.
- * payload_out: buffer for plaintext payload.
- * payload_len_out: set to plaintext length.
- * Returns 0 on success. */
 int quic_unprotect_initial_packet(const uint8_t *dcid, size_t dcid_len,
                                  const uint8_t *packet, size_t packet_len,
                                  uint64_t *pn_out, uint8_t *payload_out,
                                  size_t *payload_len_out) {
-    QuicInitialKeys keys;
-    uint8_t iv[12];
-    uint8_t mask[5];
-    uint8_t sample[16];
-    uint8_t header[256];
-    int pn_len;
-    uint64_t pn = 0;
-    size_t ct_offset, ct_len, pt_len;
-    int i;
+    QuicInitialKeys ik;
+    QuicPacketKeys k;
+    QuicHeader h;
+    uint8_t *copy;
+    size_t hdr_len = 0, pt_len = 0;
+    int rc = -1;
 
     if (!dcid || !packet || !pn_out || !payload_out || !payload_len_out)
         return -1;
-
-    if (packet_len > sizeof(header) + 16) return -1;
-
-    if (quic_derive_initial_keys(dcid, dcid_len, &keys) != 0)
+    if (quic_header_parse(packet, packet_len, 0, &h) != 0) return -1;
+    if (!h.is_long || h.version != QUIC_VERSION_V1 ||
+        h.packet_type != QUIC_PKT_INITIAL)
         return -1;
-
-    /* Copy packet header portion (we'll modify in place) */
-    /* For Initial packets, the header is at least 20 bytes. Sample at offset 18. */
-    int sample_offset = 18;
-    if (sample_offset + 16 > (int)packet_len) return -1;
-    memcpy(sample, packet + sample_offset, 16);
-
-    /* Compute HP mask */
-    if (quic_tls_hp_mask(QUIC_HP_AES, keys.client.hp, 16, sample, 16, mask, 5) != 0)
-        return -1;
-
-    /* Copy header to work buffer */
-    /* Header length = packet_len - (ct_len). We don't know ct_len yet. */
-    /* For Initial, header is everything before ciphertext. */
-    /* Use sample_offset + 16 as minimum header, but actually header is sample_offset + pn_len */
-    /* We'll try: pn is at sample_offset, pn_len from first byte after unprotect */
-
-    /* First, unprotect first byte to get pn_len */
-    uint8_t first = packet[0] ^ (mask[0] & 0x0f);
-    pn_len = (first & 0x03) + 1;
-
-    /* PN is at sample_offset (pn_offset) */
-    int pn_offset = sample_offset;
-
-    /* Copy header */
-    size_t hdr_len = pn_offset + pn_len;
-    if (hdr_len > packet_len) return -1;
-    memcpy(header, packet, hdr_len);
-
-    /* Remove header protection */
-    header[0] = first;
-    for (i = 0; i < pn_len; i++) {
-        header[pn_offset + i] ^= mask[1 + i];
-    }
-
-    /* Extract PN */
-    pn = 0;
-    for (i = 0; i < pn_len; i++) {
-        pn = (pn << 8) | header[pn_offset + i];
-    }
-
-    /* AEAD open */
-    ct_offset = hdr_len;
-    ct_len = packet_len - ct_offset;
-    if (ct_len < 16) return -1; /* need at least tag */
-
-    quic_compute_iv(keys.client.iv, 12, pn, iv);
-    if (quic_tls_aead_open(QUIC_AEAD_AES128GCM, keys.client.key, 16,
-                           iv, 12, header, hdr_len,
-                           packet + ct_offset, ct_len,
-                           payload_out, &pt_len) != 0)
-        return -1;
-
-    *pn_out = pn;
-    *payload_len_out = pt_len;
-    return 0;
+    if (quic_derive_initial_keys(dcid, dcid_len, &ik) != 0) return -1;
+    quic_initial_to_packet_keys(&ik.client, &k);
+    if (*payload_len_out < packet_len) return -1; /* capacity check */
+    copy = (uint8_t *)malloc(packet_len);
+    if (!copy) return -1;
+    memcpy(copy, packet, packet_len);
+    rc = quic_packet_unprotect(&k, 1, 0, copy, packet_len, (int)h.pn_offset,
+                               payload_out, *payload_len_out, &pt_len,
+                               pn_out, &hdr_len);
+    free(copy);
+    if (rc == 0) *payload_len_out = pt_len;
+    return rc;
 }
 
 /* --- Transport parameters (RFC 9000 §18) --- */
