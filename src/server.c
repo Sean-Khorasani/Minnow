@@ -76,6 +76,7 @@ static char admin_socket_path[MF_PATH_LEN];
 static pid_t server_main_pid; /* original pre-fork PID (removes bound socket) */
 static volatile sig_atomic_t stopping;
 static unsigned active_conns;
+static int spare_fd = -1; /* reserve fd used to drain accept queue on EMFILE */
 
 /* Configuration reload runs in each worker's data thread while the admin
  * command thread may read config for status/list commands. */
@@ -7157,7 +7158,32 @@ static void accept_connections(int listener_index) {
         int one = 1;
         if (fd < 0) {
             if (errno == EINTR || errno == ECONNABORTED) continue;
-            break; /* EAGAIN, EMFILE, ENFILE, ENOBUFS */
+            if ((errno == EMFILE || errno == ENFILE) && spare_fd >= 0) {
+                /* Standard reserve-fd trick (as in nginx): release the spare
+                 * descriptor, accept and immediately close one connection so
+                 * the level-triggered listener cannot spin at 100% CPU, then
+                 * re-open the reserve. */
+                int e = errno;
+                int tmp;
+                close(spare_fd);
+                spare_fd = -1;
+                tmp = accept4(listen_fd, NULL, NULL,
+                              SOCK_NONBLOCK | SOCK_CLOEXEC);
+                if (tmp >= 0) close(tmp);
+                spare_fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
+                {
+                    static uint64_t last_log;
+                    uint64_t now = now_ms();
+                    if (!last_log || now - last_log >= 1000) {
+                        last_log = now;
+                        mf_log(MF_LOG_ERROR,
+                               "accept: %s (file descriptor limit reached)",
+                               strerror(e));
+                    }
+                }
+                break; /* epoll re-fires only while the accept queue has work */
+            }
+            break; /* EAGAIN, EMFILE (no reserve), ENFILE, ENOBUFS */
         }
         if (active_conns >= ln->max_conns) {
             close(fd);
@@ -7282,6 +7308,9 @@ static void worker_loop(void) {
         exit(1);
     }
     mf_ctl_register_worker(mf_ctl, getpid());
+    /* One reserved descriptor lets accept_connections() drain the accept
+     * queue instead of busy-looping when the fd limit is reached. */
+    spare_fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
     /* Admin control socket: the listener fd was bound once in main()
      * before fork; each worker runs its own epoll thread on it, so the
      * worker's data-plane tag scheme stays untouched. */
