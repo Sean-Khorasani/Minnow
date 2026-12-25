@@ -1481,7 +1481,9 @@ if "${CC:-cc}" -O2 -Wall -Wextra -Isrc \
                http3-request-out-of-order-reassembly \
                http3-control-stream-errors http3-request-error-paths \
                http3-request-body-trailers-unknown-frames \
-               http3-qpack-and-stream-errors; do
+               http3-qpack-and-stream-errors \
+               http3-datagrams-and-webtransport \
+               http3-datagram-webtransport-errors; do
         case "$H3_OUT" in
             *"UNIT-PASS $grp"*) ok "http3 unit group $grp" ;;
             *) bad "http3 unit group $grp ($(cat $TMP/test_http3.err | head -3))" ;;
@@ -1489,7 +1491,7 @@ if "${CC:-cc}" -O2 -Wall -Wextra -Isrc \
     done
 else
     bad "HTTP/3 unit test compiles warning-free ($(cat $TMP/test_http3_build.log | head -3))"
-    for grp in 1 2 3 4 5 6 7 8 9; do bad "http3 unit group #$grp (build failed)"; done
+    for grp in 1 2 3 4 5 6 7 8 9 10 11; do bad "http3 unit group #$grp (build failed)"; done
 fi
 
 # Hand-rolled DEFLATE / zlib / gzip unit groups (independent inflate decoder).
@@ -1540,7 +1542,8 @@ if [ "$QUIC_BUILD_OK" -eq 1 ]; then
                quic-ack-record-and-frame quic-ack-range-table-bounded \
                quic-crypto-reassembly quic-crypto-full-window \
                quic-stream-flow-control quic-anti-amplification \
-               quic-conn-state-init; do
+               quic-conn-state-init quic-datagram-frame-codec \
+               quic-transport-params-datagram-reset; do
         case "$QUIC_OUT" in
             *"UNIT-PASS $grp"*) ok "quic unit: $grp" ;;
             *) bad "quic unit: $grp ($(cat $TMP/test_quic.err | head -3))" ;;
