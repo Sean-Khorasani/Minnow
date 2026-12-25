@@ -9,6 +9,7 @@ ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 cd "$ROOT" || exit 2
 WS=${1:-./webserver}
 TMP=$(mktemp -d "${TMPDIR:-/tmp}/minnow-qa-XXXXXX")
+export TMP
 PASS=0
 FAIL=0
 SKIP=0
@@ -49,7 +50,7 @@ if command -v afl-fuzz >/dev/null 2>&1 && command -v afl-clang-fast >/dev/null 2
         AFL_SKIP_CPUFREQ=1 AFL_I_DONT_CARE_ABOUT_MISSING_CRASHES=1 \
         AFL_SKIP_CRASHES=1 timeout 15 afl-fuzz -i "$TMP/afl-in" -o "$TMP/afl-out" \
             -V 3 -- ./test/fuzz_target_afl >"$TMP/afl-fuzz.log" 2>&1
-        grep -Eq "Entering queue cycle|executions|fuzzing" "$TMP/afl-fuzz.log"
+        grep -Eqi "Statistics:|Fuzzing test case|Entering queue cycle" "$TMP/afl-fuzz.log"
     '
 else
     skip "fuzz-afl (afl-fuzz/afl-clang-fast not installed; libFuzzer covered)"
