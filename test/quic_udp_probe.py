@@ -4,9 +4,9 @@ Version Negotiation, Retry (RFC 9001 §5.8), anti-amplification/min-size rules,
 stateless token validation, CID table bound, idle-timeout eviction and
 RFC 7838 Alt-Svc emission on HTTP/1.1 + HTTP/2 TCP responses.
 
-Self-contained: starts and stops its own webserver processes with temp configs
+Self-contained: starts and stops its own Minnow processes with temp configs
 (process-group cleanup in finally). Usage:
-    python3 test/quic_udp_probe.py <webserver_binary>
+    python3 test/quic_udp_probe.py <minnow_binary>
 
 Prints QUIC-PASS <name> / QUIC-FAIL <name> per check; exits 0 iff all pass.
 """
