@@ -4304,6 +4304,11 @@ static void h2_on_backend_event(Conn *c, uint32_t evts) {
     if (evts & EPOLLOUT) {
         r = backend_event(c->backend, BEV_WRITE);
         if (r == 1) { handle_backend_done(c); goto done; }
+        if (r == BEV_RECONNECT) {
+            c->be_fd = backend_fd(c->backend);
+            c->be_ep_done = 0;
+            goto done;
+        }
         if (r < 0) {
             int stt = backend_status(c->backend);
             send_error(c, stt ? stt : 502);
@@ -4313,6 +4318,11 @@ static void h2_on_backend_event(Conn *c, uint32_t evts) {
     if (c->state == 1 && c->backend && (evts & (EPOLLIN | EPOLLERR | EPOLLHUP))) {
         r = backend_event(c->backend, BEV_READ);
         if (r == 1) { handle_backend_done(c); goto done; }
+        if (r == BEV_RECONNECT) {
+            c->be_fd = backend_fd(c->backend);
+            c->be_ep_done = 0;
+            goto done;
+        }
         if (r < 0) {
             int stt = backend_status(c->backend);
             send_error(c, stt ? stt : 502);
@@ -4878,6 +4888,14 @@ static void handle_backend_done(Conn *c) {
     if (response) {
         uint64_t body_bytes = 0;
         int resp_status = response_status_body(response, &body_bytes);
+        if (c->be_ep_done && c->be_fd >= 0) {
+            epoll_ctl(ep_fd, EPOLL_CTL_DEL, c->be_fd, NULL);
+            c->be_ep_done = 0;
+        }
+        if (c->be_ep_done && c->be_fd >= 0) {
+            epoll_ctl(ep_fd, EPOLL_CTL_DEL, c->be_fd, NULL);
+            c->be_ep_done = 0;
+        }
         c->fast_valid = 0;
         c->fast_sending = 0;
         c->fast_send_off = 0;
@@ -5098,6 +5116,12 @@ static void handle_write_body(Conn *c) {
             int r = backend_event(c->backend, BEV_WRITE);
             if (r == 1) {
                 handle_backend_done(c);
+                return;
+            }
+            if (r == BEV_RECONNECT) {
+                c->be_fd = backend_fd(c->backend);
+                c->be_ep_done = 0;
+                backend_update(c);
                 return;
             }
             if (r < 0) {
@@ -7699,11 +7723,23 @@ static void handle_backend_events(Conn *c, uint32_t evts) {
     if (evts & EPOLLOUT) {
         r = backend_event(c->backend, BEV_WRITE);
         if (r == 1) { handle_backend_done(c); return; }
+        if (r == BEV_RECONNECT) {
+            c->be_fd = backend_fd(c->backend);
+            c->be_ep_done = 0;
+            backend_update(c);
+            return;
+        }
         if (r < 0) { send_error(c, backend_status(c->backend)); return; }
     }
     if (evts & (EPOLLIN | EPOLLERR | EPOLLHUP)) {
         r = backend_event(c->backend, BEV_READ);
         if (r == 1) { handle_backend_done(c); return; }
+        if (r == BEV_RECONNECT) {
+            c->be_fd = backend_fd(c->backend);
+            c->be_ep_done = 0;
+            backend_update(c);
+            return;
+        }
         if (r < 0) { send_error(c, backend_status(c->backend)); return; }
     }
     if (c->state == 1 && c->backend && !c->closing) {
