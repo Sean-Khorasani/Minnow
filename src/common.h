@@ -65,6 +65,11 @@ typedef struct {
     Address tls_listen[8];       /* unique TLS (HTTPS) TCP listen addresses */
     unsigned tls_listen_count;
     int tls_listen_line[8];
+    Address quic_listen[8];      /* unique QUIC (HTTP/3 over UDP) listen addresses */
+    unsigned quic_listen_count;
+    int quic_listen_line[8];
+    unsigned quic_idle_timeout;  /* seconds before idle QUIC conns expire */
+    int quic_idle_timeout_line;
     SiteName names[MF_MAX_NAMES];
     unsigned name_count;
     int strict_host;             /* unknown Host -> 421 */
