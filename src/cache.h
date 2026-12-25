@@ -55,6 +55,10 @@ typedef struct {
 
 int cache_init(Cache *cache, const Site *site);
 void cache_destroy(Cache *cache);
+/* Preload regular files under site->root (bounded by cache entries/bytes and
+ * a traversal limit; no symlinks) so forked workers can share the cached
+ * pages copy-on-write. Returns number of entries loaded. */
+size_t cache_preload(Cache *cache, const Site *site);
 /* 0 = file, 404 = absent, 403 = non-regular, 500 = other failure. */
 int cache_lookup(Cache *cache, const char *path, uint64_t now, CacheEntry **entry);
 /* Like cache_lookup but force_revalidate != 0 forces entry_refresh() even
