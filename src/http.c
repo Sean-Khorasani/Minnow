@@ -67,7 +67,8 @@ enum {
     HK_HOST, HK_RANGE, HK_EXPECT, HK_PRAGMA, HK_REFERER,
     HK_IF_MATCH, HK_IF_RANGE, HK_PRIORITY,
     HK_CONNECTION, HK_USER_AGENT,
-    HK_CONTENT_TYPE, HK_CACHE_CONTROL, HK_IF_NONE_MATCH, HK_DICTIONARY_ID,
+    HK_CONTENT_TYPE, HK_X_REQUEST_ID, HK_CACHE_CONTROL, HK_IF_NONE_MATCH,
+    HK_DICTIONARY_ID,
     HK_CONTENT_LENGTH, HK_ACCEPT_ENCODING,
     HK_TRANSFER_ENCODING, HK_IF_MODIFIED_SINCE, HK_IF_UNMODIFIED_SINCE,
     HK_AVAILABLE_DICTIONARY
@@ -108,6 +109,7 @@ static int header_kind(const char *p, size_t n) {
         break;
     case 12:
         if (header_lit_eq(p, "content-type")) return HK_CONTENT_TYPE;
+        if (header_lit_eq(p, "x-request-id")) return HK_X_REQUEST_ID;
         break;
     case 13:
         if (header_lit_eq(p, "cache-control")) return HK_CACHE_CONTROL;
@@ -415,8 +417,13 @@ int http_parse(HttpRequest *r, const char *data, size_t len,
         colon = memchr(p, ':', (size_t)(line_end - p));
         if (!colon || colon == p) return 400;
         name = (Slice){p, (size_t)(colon - p)};
-        for (i = 0; i < name.n; i++) if (!token_char((unsigned char)name.p[i])) return 400;
-        value.p = colon + 1;
+        {
+            int hk = header_kind(name.p, name.n);
+            if (hk == HK_OTHER) {
+                for (i = 0; i < name.n; i++)
+                    if (!token_char((unsigned char)name.p[i])) return 400;
+            }
+            value.p = colon + 1;
         value.n = (size_t)(line_end - value.p - 1);
         while (value.n && (*value.p == ' ' || *value.p == '\t')) { value.p++; value.n--; }
         while (value.n && (value.p[value.n - 1] == ' ' || value.p[value.n - 1] == '\t')) value.n--;
@@ -424,7 +431,7 @@ int http_parse(HttpRequest *r, const char *data, size_t len,
             unsigned char c = (unsigned char)value.p[i];
             if ((c < 0x20 && c != '\t') || c == 0x7f) return 400;
         }
-        switch (header_kind(name.p, name.n)) {
+        switch (hk) {
         case HK_HOST:
             if (have_host++ || !value.n) return 400;
             r->host = value;
@@ -494,6 +501,9 @@ int http_parse(HttpRequest *r, const char *data, size_t len,
         case HK_CONTENT_TYPE:
             r->content_type = value;
             break;
+        case HK_X_REQUEST_ID:
+            if (!r->x_request_id.p) r->x_request_id = value;
+            break;
         case HK_REFERER:
             if (!r->referer.p) r->referer = value;
             break;
@@ -542,6 +552,7 @@ int http_parse(HttpRequest *r, const char *data, size_t len,
         }
         default:
             break;
+        }
         }
         p = line_end + 1;
     }
