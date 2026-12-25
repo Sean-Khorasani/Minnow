@@ -692,15 +692,19 @@ int mf_admin_command(const char *line, int argc, char **argv, Buffer *out) {
     } else if (!strcmp(word, "reload")) {
         const char *path = arg ? arg : mf_config_path();
         char err[256];
+        mf_notify("RELOADING=1\nSTATUS=reloading configuration");
         if (!path) {
+            mf_notify("READY=1\nSTATUS=reload failed: no config path");
             buffer_printf(out, "ERR no config path (pass one)\n");
         } else if (mf_cfg_validate(path, err, sizeof(err)) == 0) {
             /* Publish only; each worker's data thread applies the swap
              * under mf_cfg_lock() so live connections are never mutated
              * from this admin thread. */
             mf_ctl_set_config(path);
+            mf_notify("READY=1\nSTATUS=configuration published");
             buffer_printf(out, "OK config reloaded (path=%s)\n", path);
         } else {
+            mf_notify("READY=1\nSTATUS=configuration reload failed");
             buffer_printf(out, "ERR %s\n", err);
         }
     } else if (!strcmp(word, "help")) {
