@@ -645,13 +645,14 @@ int quic_transport_params_decode(const uint8_t *buf, size_t len,
             if (tp->active_connection_id_limit < 2) return -1;
             break;
         case QUIC_TP_INITIAL_SOURCE_CONNECTION_ID:
-            if (vlen == 0 || vlen > 20) return -1;
+            /* Zero-length connection IDs are valid (e.g. OpenSSL's QUIC client). */
+            if (vlen > 20) return -1;
             memcpy(tp->initial_scid, val, (size_t)vlen);
             tp->initial_scid_len = (size_t)vlen;
             tp->has_initial_scid = 1;
             break;
         case QUIC_TP_RETRY_SOURCE_CONNECTION_ID:
-            if (vlen == 0 || vlen > 20) return -1;
+            if (vlen > 20) return -1;
             memcpy(tp->retry_scid, val, (size_t)vlen);
             tp->retry_scid_len = (size_t)vlen;
             tp->has_retry_scid = 1;
