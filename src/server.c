@@ -7141,6 +7141,40 @@ static int setup_tls(void) {
             }
         }
     }
+    for (i = 0; i < cfg.site_count; i++) {
+        Site *s = &cfg.sites[i];
+        if (!s->tls_listen_count && !s->quic_listen_count) continue;
+        if (!s->tls_ech_key[0] && !s->tls_ech_config[0]) continue;
+        if (!tls_cap || !tls_cap->ech) {
+            int line = s->tls_ech_key[0] ? s->tls_ech_key_line
+                                          : s->tls_ech_config_line;
+            fprintf(stderr,
+                    "tls: site %u (config line %d): ECH (RFC 9849) is not "
+                    "supported by %s %s\n",
+                    i, line,
+                    (tls_cap && tls_cap->name) ? tls_cap->name : "backend",
+                    (tls_cap && tls_cap->version) ? tls_cap->version : "?");
+            goto fail;
+        }
+        if (s->tls_ech_key[0]) {
+            err[0] = 0;
+            if (mf_tls_context_add_ech(tls_ctx, s->tls_ech_key,
+                                       err, sizeof(err))) {
+                fprintf(stderr, "tls: site %u tls_ech_key: %s\n", i, err);
+                goto fail;
+            }
+        }
+        if (s->tls_ech_config[0] &&
+            (!s->tls_ech_key[0] ||
+             strcmp(s->tls_ech_config, s->tls_ech_key) != 0)) {
+            err[0] = 0;
+            if (mf_tls_context_add_ech(tls_ctx, s->tls_ech_config,
+                                       err, sizeof(err))) {
+                fprintf(stderr, "tls: site %u tls_ech_config: %s\n", i, err);
+                goto fail;
+            }
+        }
+    }
     err[0] = 0;
     if (mf_tls_context_finalize(tls_ctx, err, sizeof(err))) {
         fprintf(stderr, "tls: %s\n", err);
@@ -7177,12 +7211,13 @@ int main(int argc, char **argv) {
         MfTlsContext *tctx = NULL;
         const MfTlsCapability *tcap = NULL;
         mf_tls_context_create(&tctx, &tcap);
-        printf("backend=%s cert_compression_zlib=%d mldsa=%d quic_tls=%d early_data=%d\n",
+        printf("backend=%s cert_compression_zlib=%d mldsa=%d quic_tls=%d early_data=%d ech=%d\n",
                (tcap && tcap->name) ? tcap->name : "none",
                (tcap && tcap->cert_compression) ? 1 : 0,
                (tcap && tcap->mldsa) ? 1 : 0,
                (tcap && tcap->quic_tls) ? 1 : 0,
-               (tcap && tcap->early_data) ? 1 : 0);
+               (tcap && tcap->early_data) ? 1 : 0,
+               (tcap && tcap->ech) ? 1 : 0);
         if (tctx) mf_tls_context_destroy(tctx);
         return 0;
     }
