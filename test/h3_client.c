@@ -432,6 +432,25 @@ int main(int argc, char **argv) {
         resp_free(&r);
     }
 
+    /* Static file larger than the old 4 MiB one-shot response cap: must be
+     * streamed from disk in bounded chunks. */
+    {
+        req = request_start(conn, "GET", "/large5m.bin", NULL, 0, NULL, 0);
+        int ok = req && request_finish(conn, req, &r) == 0 &&
+                 r.status == 200 && r.blen == 5u * 1024u * 1024u;
+        if (ok) {
+            for (size_t i = 0; i < r.blen; i++) {
+                if (r.body[i] != (unsigned char)((i * 7 + 3) & 0xff)) {
+                    ok = 0;
+                    break;
+                }
+            }
+        }
+        check(ok, "get-5m-streamed-body");
+        if (req) SSL_free(req);
+        resp_free(&r);
+    }
+
     /* More sequential request streams than the fixed per-connection slot
      * table: finished slots must be recycled. */
     {
