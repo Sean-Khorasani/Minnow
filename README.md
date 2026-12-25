@@ -127,8 +127,8 @@ Rules and conventions:
 - One level of `server { }` blocks is supported (no nesting). A flat file
   without blocks is one implicit site.
 - Relative paths in `root`, `tls_*`, `tls_crl`, `tls_ocsp_staple`,
-  `tls_ech_*`, `tls_client_ca` and `log_file` resolve against the config
-  file’s directory.
+  `tls_ech_*`, `tls_client_ca`, `log_file`, `chroot` and `pid_file` resolve
+  against the config file’s directory.
 - Invalid configs and conflicting directives fail closed at startup with
   `path:line` errors.
 - `max_connections` is per worker. Each worker process has its own static cache
@@ -142,6 +142,9 @@ Rules and conventions:
 | `max_connections <n>` | Per-worker connection limit (default `1024`) |
 | `admin_listen <path>\|none` | Runtime control Unix socket; enabled by default at `/tmp/mfws-admin-<uid>.sock` |
 | `log_file <path>` | Global append-only log destination (default stderr); `SIGHUP` reopens after rotation |
+| `user <name\|uid>`, `group <name\|gid>` | Drop worker privileges after fork (master retains supervision) |
+| `chroot <dir>` | Chroot workers to this directory (requires root; roots/TLS files must be visible inside) |
+| `pid_file <path>` | Write and remove the master PID file (global, relative to config directory) |
 | `listen <addr:port>` | Plaintext HTTP listener (repeatable per site) |
 | `tls_listen <addr:port>` | HTTPS listener; requires `tls_cert` and `tls_key` in the same scope |
 | `quic_listen <addr:port>` | HTTP/3 over UDP listener; requires TLS material and a QUIC-capable backend |
@@ -479,6 +482,23 @@ be changed live.
   service account.
 - Send `SIGTERM` or use `./minnow quit` for graceful shutdown.
 
+### Privilege drop, chroot, pid file and systemd
+
+- `user <name|uid>` and `group <name|gid>` resolve at startup and fail closed
+  with `path:line` errors. After binding listeners and loading TLS material,
+  each worker calls `initgroups`/`setgid`/`setuid`, `PR_SET_NO_NEW_PRIVS` and
+  disables core dumps; the master keeps supervision privileges. Running as
+  non-root only permits matching the current uid/gid.
+- `chroot <dir>` applies to workers before serving (after `initgroups` and
+  before `setuid`). Static roots, backend Unix sockets, client-CA/CRL files
+  needed on reload, and any re-read config path must be reachable inside the
+  jail; TLS certificates/keys are loaded before the chroot.
+- `pid_file <path>` is written by the master once listeners are bound and
+  removed on graceful exit.
+- When `NOTIFY_SOCKET` is set by systemd, Minnow sends `READY=1` after binding
+  and spawning workers, `RELOADING=1`/`READY=1` around admin `reload`, and
+  `STOPPING=1` on graceful shutdown. No libsystemd dependency is required.
+
 ## Benchmarks
 
 Representative results from a WSL2 x86_64 loopback host (Intel Core i9-12900K
@@ -639,6 +659,11 @@ See [`examples/README.md`](examples/README.md) for setup details.
   unsupported.
 - WebSocket support is an opaque frame tunnel: extensions, subprotocol
   negotiation and frame validation belong to the backend application.
+- `chroot` applies to workers only and requires the worker-visible paths
+  (document roots, backend sockets, config/TLS reload paths, rotated log
+  paths) to exist inside the jail; config reloads and log rotation otherwise
+  fail to reopen those paths. The master stays outside the jail to supervise
+  workers and write the PID file.
 
 ## Documentation
 
