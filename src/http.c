@@ -23,18 +23,20 @@ ptrdiff_t mf_header_end_c(const char *data, size_t len) {
     return -1;
 }
 
-static int token_char(unsigned char c) {
-    if ((unsigned)(c - '0') <= 9u ||
-        (unsigned)((c | 32u) - 'a') <= 25u)
-        return 1;
-    switch (c) {
-    case '!': case '#': case '$': case '%': case '&': case '\'': case '*':
-    case '+': case '-': case '.': case '^': case '_': case '`': case '|':
-    case '~':
-        return 1;
-    default:
-        return 0;
-    }
+static const uint64_t token_bits[4] = {
+    0x3ff6cfa00000000ULL, 0x57ffffffc7fffffeULL, 0x0ULL, 0x0ULL
+};
+static const uint64_t hval_bad_lo = 0xfffffdffULL;
+static const uint64_t hval_bad_hi = 0x8000000000000000ULL;
+
+static inline int token_char(unsigned char c) {
+    return (int)((token_bits[c >> 6] >> (c & 63)) & 1u);
+}
+
+static inline int header_value_bad(unsigned char c) {
+    if (c >= 128) return 0;
+    if (c < 64) return (int)((hval_bad_lo >> c) & 1u);
+    return (int)((hval_bad_hi >> (c - 64)) & 1u);
 }
 
 static int slice_eq(Slice a, const char *text) {
@@ -74,10 +76,10 @@ enum {
     HK_AVAILABLE_DICTIONARY
 };
 
-static int header_lit_eq(const char *p, const char *lit) {
+static inline int header_lit_eq(const char *p, const char *lit) {
     while (*lit) {
-        if (ascii_lower((unsigned char)*p++) !=
-            ascii_lower((unsigned char)*lit++))
+        /* all literals are lowercase ASCII; fold only the header byte */
+        if (ascii_lower((unsigned char)*p++) != (unsigned char)*lit++)
             return 0;
     }
     return 1;
@@ -136,6 +138,29 @@ static int header_kind(const char *p, size_t n) {
         break;
     }
     return HK_OTHER;
+}
+
+static void connection_tokens(Slice value, int *do_close, int *keep_alive) {
+    size_t i = 0;
+    while (i < value.n) {
+        size_t start, end;
+        while (i < value.n &&
+               (value.p[i] == ' ' || value.p[i] == '\t' ||
+                value.p[i] == ','))
+            i++;
+        start = i;
+        while (i < value.n && value.p[i] != ',') i++;
+        end = i;
+        while (end > start &&
+               (value.p[end - 1] == ' ' || value.p[end - 1] == '\t'))
+            end--;
+        if (end - start == 5 && slice_ieq((Slice){value.p + start, 5},
+                                          "close"))
+            *do_close = 1;
+        else if (end - start == 10 &&
+                 slice_ieq((Slice){value.p + start, 10}, "keep-alive"))
+            *keep_alive = 1;
+    }
 }
 
 static int contains_token(Slice value, const char *token) {
@@ -428,8 +453,7 @@ int http_parse(HttpRequest *r, const char *data, size_t len,
         while (value.n && (*value.p == ' ' || *value.p == '\t')) { value.p++; value.n--; }
         while (value.n && (value.p[value.n - 1] == ' ' || value.p[value.n - 1] == '\t')) value.n--;
         for (i = 0; i < value.n; i++) {
-            unsigned char c = (unsigned char)value.p[i];
-            if ((c < 0x20 && c != '\t') || c == 0x7f) return 400;
+            if (header_value_bad((unsigned char)value.p[i])) return 400;
         }
         switch (hk) {
         case HK_HOST:
@@ -468,8 +492,7 @@ int http_parse(HttpRequest *r, const char *data, size_t len,
             if (contains_token(value, "no-cache")) pragma_nc = 1;
             break;
         case HK_CONNECTION:
-            if (contains_token(value, "close")) close = 1;
-            if (contains_token(value, "keep-alive")) keep_alive = 1;
+            connection_tokens(value, &close, &keep_alive);
             break;
         case HK_IF_NONE_MATCH:
             r->if_none_match = value;
