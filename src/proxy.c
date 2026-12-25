@@ -1,9 +1,9 @@
 /* HTTP reverse proxy backend (e.g. Node.js app servers).
  *
- * One backend connection per client request (Connection: close upstream),
- * hop-by-hop headers stripped, chunked responses de-chunked. The backend
- * response is fully buffered, then re-framed for the client with an accurate
- * Content-Length and the connection policy the client asked for.
+ * Upstream connections are pooled per worker and reused for keep-alive
+ * requests, hop-by-hop headers are stripped and chunked responses are
+ * de-chunked. Small responses are buffered and re-framed for the client with
+ * an accurate Content-Length; large/SSE responses stream straight through.
  */
 #include "backend.h"
 
@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <arpa/inet.h>
@@ -25,6 +26,98 @@
  * buffered in memory (response transforms/gzip only apply to buffered
  * responses). */
 #define PROXY_STREAM_THRESHOLD (256u * 1024u)
+#define PROXY_POOL_MAX 32
+#define PROXY_POOL_IDLE_MS 30000ull
+
+typedef struct {
+    int fd;
+    Address addr;
+    uint64_t last_ms;
+} ProxyPoolEntry;
+
+static ProxyPoolEntry proxy_pool[PROXY_POOL_MAX];
+static unsigned proxy_pool_count;
+
+static uint64_t proxy_now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)(ts.tv_nsec / 1000000);
+}
+
+static void proxy_pool_drop(unsigned i) {
+    if (i >= proxy_pool_count) return;
+    if (proxy_pool[i].fd >= 0) close(proxy_pool[i].fd);
+    proxy_pool[i] = proxy_pool[--proxy_pool_count];
+}
+
+static void proxy_pool_prune(uint64_t now) {
+    unsigned i = 0;
+    while (i < proxy_pool_count) {
+        if (now - proxy_pool[i].last_ms > PROXY_POOL_IDLE_MS)
+            proxy_pool_drop(i);
+        else
+            i++;
+    }
+}
+
+static int proxy_pool_get(const Address *addr) {
+    uint64_t now = proxy_now_ms();
+    unsigned i = 0;
+    while (i < proxy_pool_count) {
+        if (now - proxy_pool[i].last_ms > PROXY_POOL_IDLE_MS) {
+            proxy_pool_drop(i);
+            continue;
+        }
+        if (address_equal(&proxy_pool[i].addr, addr)) {
+            int fd = proxy_pool[i].fd;
+            proxy_pool[i] = proxy_pool[--proxy_pool_count];
+            return fd;
+        }
+        i++;
+    }
+    return -1;
+}
+
+static void proxy_pool_put(int fd, const Address *addr) {
+    uint64_t now = proxy_now_ms();
+    unsigned i;
+    if (fd < 0) return;
+    proxy_pool_prune(now);
+    if (proxy_pool_count >= PROXY_POOL_MAX) {
+        unsigned oldest = 0;
+        for (i = 1; i < proxy_pool_count; i++)
+            if (proxy_pool[i].last_ms < proxy_pool[oldest].last_ms)
+                oldest = i;
+        proxy_pool_drop(oldest);
+    }
+    proxy_pool[proxy_pool_count].fd = fd;
+    proxy_pool[proxy_pool_count].addr = *addr;
+    proxy_pool[proxy_pool_count].last_ms = now;
+    proxy_pool_count++;
+}
+
+static int proxy_header_has_token(Slice value, const char *token) {
+    size_t i = 0, tl = strlen(token);
+    while (i < value.n) {
+        size_t start, end, k;
+        int eq = 1;
+        while (i < value.n && (value.p[i] == ' ' || value.p[i] == '\t' ||
+                                value.p[i] == ',')) i++;
+        start = i;
+        while (i < value.n && value.p[i] != ',') i++;
+        end = i;
+        while (end > start && (value.p[end - 1] == ' ' ||
+                                value.p[end - 1] == '\t')) end--;
+        if (end - start != tl) continue;
+        for (k = 0; k < tl; k++) {
+            char a = value.p[start + k];
+            if (a >= 'A' && a <= 'Z') a = (char)(a + 32);
+            if (a != token[k]) { eq = 0; break; }
+        }
+        if (eq) return 1;
+    }
+    return 0;
+}
 
 typedef struct Proxy {
     const BackendOps *ops;
@@ -48,15 +141,27 @@ typedef struct Proxy {
     int status;        /* 0 = pending, >0 = HTTP status to report */
     int done;
     int client_keep_alive;
+    Address address;   /* upstream address for pool/retry */
+    Buffer req;        /* immutable request bytes for stale-connection retry */
+    int from_pool;     /* current fd came from the keep-alive pool */
+    int retried;       /* stale pooled connection already retried */
+    int upstream_close;/* upstream asked for Connection: close */
+    int pool_ok;       /* response ended cleanly; fd may be returned to pool */
 } Proxy;
 
 static void proxy_destroy(Proxy *p) {
-    if (p->fd >= 0) close(p->fd);
+    if (p->fd >= 0) {
+        if (p->pool_ok && !p->upstream_close)
+            proxy_pool_put(p->fd, &p->address);
+        else
+            close(p->fd);
+    }
     buffer_free(&p->send);
     buffer_free(&p->recv);
     buffer_free(&p->response);
     buffer_free(&p->body);
     buffer_free(&p->pending);
+    buffer_free(&p->req);
     free(p);
 }
 
@@ -211,9 +316,17 @@ static void parse_headers(Proxy *p) {
         p->content_length = 0;
         p->body_mode = 2; /* default: response ends with the connection */
         p->stream_with_length = 0;
+        p->upstream_close = 0;
+        if (end >= 8 && memcmp(p->recv.data, "HTTP/1.0", 8) == 0)
+            p->upstream_close = 1;
         http_header_iter_init(&probe, p->recv.data, &iter);
         while (http_header_next(&iter, &name, &value)) {
-            if (slice_ieq(name, "content-length")) {
+            if (slice_ieq(name, "connection")) {
+                if (proxy_header_has_token(value, "close"))
+                    p->upstream_close = 1;
+                else if (proxy_header_has_token(value, "keep-alive"))
+                    p->upstream_close = 0;
+            } else if (slice_ieq(name, "content-length")) {
                 uint64_t n = 0;
                 size_t i;
                 for (i = 0; i < value.n; i++) {
@@ -295,6 +408,7 @@ static void pump_body(Proxy *p) {
         uint64_t want = p->content_length - p->body_done;
         size_t avail = p->recv.len - p->parsed;
         size_t take = avail < want ? avail : (size_t)want;
+        int extra = avail > take;
         if (take) {
             if (p->streaming) {
                 if (stream_to_client(p, p->recv.data + p->parsed, take) < 0)
@@ -306,8 +420,13 @@ static void pump_body(Proxy *p) {
         }
         p->parsed = 0;
         p->recv.len = 0;
-        if (p->body_done >= p->content_length) finish(p, 0);
-        else if (p->eof) finish(p, 502);
+        if (p->body_done >= p->content_length) {
+            if (!extra && !p->upstream_close && !p->streaming)
+                p->pool_ok = 1;
+            finish(p, 0);
+        } else if (p->eof) {
+            finish(p, 502);
+        }
     } else if (p->body_mode == 1) {
         int blocked = 0;
         for (;;) {
@@ -315,7 +434,15 @@ static void pump_body(Proxy *p) {
                 int r = parse_chunk_line(p);
                 if (r < 0) { finish(p, 502); return; }
                 if (!r) break;
-                if (!p->chunk_remaining) { finish(p, 0); return; }
+                if (!p->chunk_remaining) {
+                    int clean = (p->recv.len == p->parsed);
+                    p->parsed = 0;
+                    p->recv.len = 0;
+                    if (clean && !p->upstream_close && !p->streaming)
+                        p->pool_ok = 1;
+                    finish(p, 0);
+                    return;
+                }
                 p->chunk_state = 1;
             } else if (p->chunk_state == 1) {
                 uint64_t want = p->chunk_remaining;
@@ -435,6 +562,7 @@ Backend *backend_create_proxy(const Route *route,
     p->client = client;
     p->status = 502;
     p->client_keep_alive = request->keep_alive;
+    p->address = route->address;
 
     /* Request line + filtered headers + body (with chunked framing when
      * trailers must be forwarded to the upstream HTTP/1.1 backend). */
@@ -510,7 +638,7 @@ Backend *backend_create_proxy(const Route *route,
     }
     if (!fwd_trailers && !saw_cl && (request->body_len || request->chunked))
         buffer_printf(&p->send, "Content-Length: %zu\r\n", request->body_len);
-    buffer_puts(&p->send, "Connection: close\r\n\r\n");
+    buffer_puts(&p->send, "Connection: keep-alive\r\n\r\n");
     if (fwd_trailers) {
         if (request->body_len) {
             buffer_printf(&p->send, "%zx\r\n", request->body_len);
@@ -524,12 +652,55 @@ Backend *backend_create_proxy(const Route *route,
         buffer_append(&p->send, request->body, request->body_len);
     }
 
-    p->fd = connect_backend(&route->address);
-    if (p->fd < 0) {
+    if (buffer_append(&p->req, p->send.data ? p->send.data : "", p->send.len)) {
         proxy_destroy(p);
         return NULL;
     }
+    p->fd = proxy_pool_get(&route->address);
+    if (p->fd >= 0) {
+        p->from_pool = 1;
+        p->connected = 1;
+    } else {
+        p->fd = connect_backend(&route->address);
+        if (p->fd < 0) {
+            proxy_destroy(p);
+            return NULL;
+        }
+    }
     return (Backend *)p;
+}
+
+static int proxy_try_retry(Proxy *p) {
+    if (p->retried || !p->from_pool) return -1;
+    p->retried = 1;
+    if (p->fd >= 0) close(p->fd);
+    p->fd = connect_backend(&p->address);
+    if (p->fd < 0) { p->fd = -1; return -1; }
+    p->connected = 0;
+    p->headers_done = 0;
+    p->parsed = 0;
+    p->recv.len = 0;
+    if (p->recv.data) p->recv.data[0] = 0;
+    buffer_free(&p->body);
+    buffer_free(&p->response);
+    buffer_free(&p->pending);
+    p->body_done = 0;
+    p->content_length = 0;
+    p->body_mode = 2;
+    p->chunk_state = 0;
+    p->chunk_remaining = 0;
+    p->eof = 0;
+    p->status = 502;
+    p->done = 0;
+    p->streaming = 0;
+    p->stream_with_length = 0;
+    p->upstream_close = 0;
+    p->pool_ok = 0;
+    p->send.len = 0;
+    if (p->req.data && buffer_append(&p->send, p->req.data, p->req.len))
+        return -1;
+    p->from_pool = 0;
+    return 0;
 }
 
 static int proxy_want(const Backend *b) {
@@ -588,6 +759,7 @@ static int proxy_event(Backend *b, int event) {
             socklen_t len = sizeof(error);
             getsockopt(p->fd, SOL_SOCKET, SO_ERROR, &error, &len);
             if (error) {
+                if (proxy_try_retry(p) == 0) return BEV_RECONNECT;
                 finish(p, 502);
                 return -1;
             }
@@ -603,6 +775,8 @@ static int proxy_event(Backend *b, int event) {
             } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
                 return 0; /* socket full; wait for EPOLLOUT */
             } else {
+                if (!p->headers_done && proxy_try_retry(p) == 0)
+                    return BEV_RECONNECT;
                 finish(p, 502);
                 return -1;
             }
@@ -633,6 +807,7 @@ static int proxy_event(Backend *b, int event) {
         if (n == 0) {
             p->eof = 1;
             if (!p->headers_done) {
+                if (proxy_try_retry(p) == 0) return BEV_RECONNECT;
                 finish(p, 502);
                 return -1;
             }
@@ -644,6 +819,7 @@ static int proxy_event(Backend *b, int event) {
         }
         if (errno == EINTR) continue;
         if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+        if (!p->headers_done && proxy_try_retry(p) == 0) return BEV_RECONNECT;
         finish(p, 502);
         return -1;
     }
