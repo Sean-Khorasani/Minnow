@@ -5,7 +5,7 @@ Runs the server under Valgrind, exercises static serving, gateway auth/rate
 limit/signing/transform paths and header parsing errors, then gracefully stops
 it and checks every Valgrind log for definite/indirect leaks and memory errors.
 
-Usage: python3 test/leak_probe.py [webserver_binary]
+Usage: python3 test/leak_probe.py [minnow_binary]
 """
 import hashlib
 import hmac
@@ -18,7 +18,7 @@ import sys
 import tempfile
 import time
 
-WS = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else './webserver')
+WS = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else './minnow')
 VALGRIND = os.environ.get('VALGRIND') or shutil.which('valgrind') or ''
 if not VALGRIND:
     print('LEAK-SKIP valgrind is not installed')
@@ -71,7 +71,7 @@ def sign(method, target, ts, body, keyid='vg-signer', secret='vg-secret'):
 
 def main():
     if not os.path.isfile(WS):
-        print('missing webserver: ' + WS)
+        print('missing minnow: ' + WS)
         return 2
     tmp = tempfile.mkdtemp(prefix='minnow-leak-')
     root = os.path.join(tmp, 'root')
