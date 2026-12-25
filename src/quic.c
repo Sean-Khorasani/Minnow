@@ -546,6 +546,10 @@ int quic_transport_params_encode(const QuicTransportParams *tp,
         if (tp_put_int(out, cap, &off, QUIC_TP_MAX_DATAGRAM_FRAME_SIZE,
                        tp->max_datagram_frame_size) != 0) return -1;
     }
+    if (tp->reset_stream_at) {
+        if (tp_put_varint(out, cap, &off, QUIC_TP_RESET_STREAM_AT) != 0 ||
+            tp_put_varint(out, cap, &off, 0) != 0) return -1;
+    }
     *out_len = off;
     return 0;
 }
@@ -654,6 +658,10 @@ int quic_transport_params_decode(const uint8_t *buf, size_t len,
             break;
         case QUIC_TP_MAX_DATAGRAM_FRAME_SIZE:
             if (tp_read_int(val, (size_t)vlen, &tp->max_datagram_frame_size) != 0) return -1;
+            break;
+        case QUIC_TP_RESET_STREAM_AT:
+            if (vlen != 0) return -1;
+            tp->reset_stream_at = 1;
             break;
         default:
             /* Unknown parameter: ignore per RFC 9000 §18 */
@@ -838,6 +846,29 @@ int quic_frame_decode(const uint8_t *buf, size_t len, QuicFrame *out,
         *consumed = off;
         return 0;
     }
+    if (type == QUIC_FRAME_DATAGRAM || type == QUIC_FRAME_DATAGRAM_LEN) {
+        uint64_t dlen;
+        if (type == QUIC_FRAME_DATAGRAM_LEN) {
+            if (qf_varint(buf, len, &off, &dlen) != 0) return -1;
+            if (dlen > len - off) return -1;
+        } else {
+            dlen = len - off;
+        }
+        out->data = buf + off;
+        out->data_len = (size_t)dlen;
+        off += (size_t)dlen;
+        *consumed = off;
+        return 0;
+    }
+    if (type == QUIC_FRAME_RESET_STREAM_AT) {
+        if (qf_varint(buf, len, &off, &out->stream_id) != 0 ||
+            qf_varint(buf, len, &off, &out->error_code) != 0 ||
+            qf_varint(buf, len, &off, &out->final_size) != 0 ||
+            qf_varint(buf, len, &off, &out->limit) != 0)
+            return -1;
+        *consumed = off;
+        return 0;
+    }
     return -1; /* unknown frame type: FRAME_ENCODING_ERROR */
 }
 
@@ -935,6 +966,23 @@ int quic_frame_encode_connection_close(uint8_t *out, size_t cap,
     if (reason_len > cap - off) return -1;
     if (reason_len) memcpy(out + off, reason, reason_len);
     off += reason_len;
+    return (int)off;
+}
+
+int quic_frame_encode_datagram(uint8_t *out, size_t cap,
+                               const uint8_t *data, size_t len, int with_len) {
+    size_t off = 0;
+    if (!out || (!data && len)) return -1;
+    if (with_len) {
+        if (qf_put(out, cap, &off, QUIC_FRAME_DATAGRAM_LEN) != 0 ||
+            qf_put(out, cap, &off, (uint64_t)len) != 0)
+            return -1;
+    } else {
+        if (qf_put(out, cap, &off, QUIC_FRAME_DATAGRAM) != 0) return -1;
+    }
+    if (len > cap - off) return -1;
+    if (len) memcpy(out + off, data, len);
+    off += len;
     return (int)off;
 }
 
