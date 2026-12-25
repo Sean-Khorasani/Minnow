@@ -330,13 +330,13 @@ int mf_tls_context_add_cert(MfTlsContext *ctx, const MfTlsCertSource *source,
     unsigned k;
 
     if (!ctx || !source) {
+        if (error && error_len) snprintf(error, error_len, "null context or source");
+        return -1;
+    }
     if (source->cert_compression) {
         if (error && error_len)
             snprintf(error, error_len,
                      "tls_cert_compression (RFC 8879) is not supported on mbedTLS; requires OpenSSL >= 4.0 with zlib");
-        return -1;
-    }
-        if (error && error_len) snprintf(error, error_len, "null context or source");
         return -1;
     }
     if (source->site_index >= MF_MAX_SITES) {
@@ -492,7 +492,6 @@ int mf_tls_context_set_alpn(MfTlsContext *ctx, const char *protocols,
     }
     memcpy(storage, protocols, len + 1);
     tok = 0;
-    pos = 0;
     list[tok++] = storage;
     for (i = 0; i < len; i++) {
         if (storage[i] == ',') {
