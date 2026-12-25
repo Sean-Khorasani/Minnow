@@ -123,6 +123,7 @@ struct Conn {
     HttpRequest req;
     char path[MF_PATH_LEN]; /* decoded, traversal-checked request path */
     char client[48];
+    char local_addr[64];  /* local listener address (ip:port) */
     CacheEntry *entry;    /* pinned static entry, or NULL */
     Backend *backend;
     WsTunnel *ws;          /* state 3: raw WebSocket tunnel */
@@ -302,6 +303,25 @@ static void send_error(Conn *c, int status);
 static void conn_update(Conn *c);
 static void addr_to_str(const struct sockaddr_storage *addr, char *out,
                         size_t cap);
+
+/* Formats the local (server-side) address of an accepted socket as
+ * "ip:port" (or "[ip]:port" for IPv6) for forwarding headers. */
+static void local_addr_str(int fd, char *out, size_t cap) {
+    struct sockaddr_storage sa;
+    socklen_t sl = sizeof(sa);
+    char ip[INET6_ADDRSTRLEN];
+    out[0] = 0;
+    if (getsockname(fd, (struct sockaddr *)&sa, &sl) != 0) return;
+    if (sa.ss_family == AF_INET) {
+        const struct sockaddr_in *a = (const struct sockaddr_in *)&sa;
+        if (!inet_ntop(AF_INET, &a->sin_addr, ip, sizeof(ip))) return;
+        snprintf(out, cap, "%s:%u", ip, (unsigned)ntohs(a->sin_port));
+    } else if (sa.ss_family == AF_INET6) {
+        const struct sockaddr_in6 *a = (const struct sockaddr_in6 *)&sa;
+        if (!inet_ntop(AF_INET6, &a->sin6_addr, ip, sizeof(ip))) return;
+        snprintf(out, cap, "[%s]:%u", ip, (unsigned)ntohs(a->sin6_port));
+    }
+}
 
 /* Reset a response buffer and invalidate any per-connection response template. */
 static void conn_out_reset(Conn *c) {
@@ -2096,8 +2116,8 @@ static void dispatch_request(Conn *c) {
         return;
     }
     c->backend = backend_create(route->type, route, &req2, raw_headers,
-                                c->client, actual_port, c->path,
-                                &c->client_io);
+                                c->client, c->local_addr, actual_port,
+                                c->path, &c->client_io);
     if (!c->backend) {
         send_error(c, 502);
         conn_update(c);
@@ -7072,6 +7092,7 @@ static void accept_connections(int listener_index) {
         }
 #endif
         addr_to_str((struct sockaddr_storage *)&addr, c->client, sizeof(c->client));
+        local_addr_str(fd, c->local_addr, sizeof(c->local_addr));
         /* Site resolution is finalized after the TLS handshake (SNI) and
          * Host header; start on the listener's default site. */
         {
