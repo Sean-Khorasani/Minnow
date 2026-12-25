@@ -76,7 +76,7 @@ MBEDTLS_PATCHES := $(wildcard $(MBEDTLS_DIR)/patches/*.patch)
 $(MBEDTLS_A): $(MBEDTLS_DIR)/Makefile $(MBEDTLS_PATCHES) $(MBEDTLS_DIR)/entropy_alt.c $(wildcard $(MBEDTLS_DIR)/library/*.c $(MBEDTLS_DIR)/library/*.h $(MBEDTLS_DIR)/include/mbedtls/*.h)
 	$(MAKE) -C $(MBEDTLS_DIR)
 
-src/%.o: src/%.c src/common.h src/http.h src/util.h src/backend.h src/cache.h src/ws.h src/sha1.h src/sha256.h src/gateway.h src/tls_api.h src/logging.h src/hpack.h src/http2.h src/deflate.h
+src/%.o: src/%.c $(wildcard src/*.h) $(TLS_STAMP)
 	$(CC) $(CFLAGS) -Isrc -c $< -o $@
 
 src/tls/%.o: src/tls/%.c src/tls_api.h src/common.h $(TLS_STAMP)
