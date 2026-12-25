@@ -38,6 +38,7 @@
 #define QUIC_TP_INITIAL_SOURCE_CONNECTION_ID          0x0f
 #define QUIC_TP_RETRY_SOURCE_CONNECTION_ID            0x10
 #define QUIC_TP_MAX_DATAGRAM_FRAME_SIZE               0x20
+#define QUIC_TP_RESET_STREAM_AT                       0x1d
 
 /* RFC 9001 Initial salt (QUIC v1). */
 #define QUIC_INITIAL_SALT_LEN 20
@@ -165,6 +166,7 @@ typedef struct {
     uint8_t retry_scid[20];
     size_t retry_scid_len;
     uint64_t max_datagram_frame_size;
+    int reset_stream_at;     /* empty transport parameter 0x1d (RESET_STREAM_AT) */
 } QuicTransportParams;
 
 void quic_transport_params_defaults(QuicTransportParams *tp);
@@ -205,6 +207,9 @@ int quic_transport_params_decode(const uint8_t *buf, size_t len,
 #define QUIC_FRAME_CONNECTION_CLOSE    0x1c
 #define QUIC_FRAME_CONNECTION_CLOSE_APP 0x1d
 #define QUIC_FRAME_HANDSHAKE_DONE      0x1e
+#define QUIC_FRAME_DATAGRAM            0x30
+#define QUIC_FRAME_DATAGRAM_LEN        0x31
+#define QUIC_FRAME_RESET_STREAM_AT     0x24
 
 typedef struct {
     uint64_t type;
@@ -246,6 +251,10 @@ int quic_frame_encode_max_stream_data(uint8_t *out, size_t cap,
 int quic_frame_encode_connection_close(uint8_t *out, size_t cap,
                                        uint64_t error_code, uint64_t frame_type,
                                        const uint8_t *reason, size_t reason_len);
+/* RFC 9221 DATAGRAM frames. with_len=1 uses type 0x31 + Length; with_len=0
+ * uses type 0x30 and must be the last frame in the packet. */
+int quic_frame_encode_datagram(uint8_t *out, size_t cap,
+                               const uint8_t *data, size_t len, int with_len);
 
 /* --- Packet headers (RFC 9000 §17) --- */
 
