@@ -3,6 +3,9 @@
 
 #include <stddef.h>
 
+/* Cache-line aligned zeroed allocation; free with free(). */
+void *mf_aligned_calloc(size_t alignment, size_t size);
+
 typedef struct {
     char *data;
     size_t len;
