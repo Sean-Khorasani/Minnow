@@ -112,6 +112,7 @@ def main():
             '    http2 1\n'
             '    http2_prior_knowledge 1\n'
             '    quic_listen 127.0.0.1:%d\n'
+            '    log_level silent\n'
             '}\n' % (TCP_PORT, TLS_PORT, root, CERT, KEY, QUIC_PORT))
     path = os.path.join(TMP, 'bench.conf')
     with open(path, 'w') as f:
