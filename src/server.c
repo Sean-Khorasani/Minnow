@@ -43,6 +43,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/uio.h>
+#include <sys/wait.h>
 #include <time.h>
 #ifdef __linux__
 #include <sys/sendfile.h>
@@ -7293,6 +7294,84 @@ static void handle_backend_events(Conn *c, uint32_t evts) {
     backend_update(c); /* interest levels may have changed */
 }
 
+static void worker_loop(void);
+
+static int run_master(void) {
+    pid_t children[MF_CTL_MAX_WORKERS];
+    unsigned nchildren = 0, i;
+    for (i = 0; i < cfg.workers; i++) {
+        pid_t pid = fork();
+        if (pid == 0) {
+            worker_loop();
+            return 0;
+        }
+        if (pid < 0) break;
+        children[nchildren++] = pid;
+    }
+    if (nchildren == 0) {
+        fprintf(stderr, "failed to start any worker process\n");
+        return 1;
+    }
+    while (!stopping) {
+        int status = 0;
+        pid_t pid = waitpid(-1, &status, 0);
+        if (pid < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        mf_ctl_unregister_worker(mf_ctl, pid);
+        for (i = 0; i < nchildren; i++) {
+            if (children[i] == pid) {
+                children[i] = children[--nchildren];
+                break;
+            }
+        }
+        if (stopping) break;
+        mf_log(MF_LOG_ERROR, "worker %ld exited (status %d); restarting",
+               (long)pid, status);
+        usleep(100000); /* avoid a tight restart loop on persistent failure */
+        {
+            pid_t np = fork();
+            if (np == 0) {
+                worker_loop();
+                return 0;
+            }
+            if (np > 0) {
+                children[nchildren++] = np;
+            } else {
+                mf_log(MF_LOG_ERROR, "failed to restart worker: %s",
+                       strerror(errno));
+            }
+        }
+    }
+    /* Forward the stop signal to all workers and wait for a clean exit. */
+    for (i = 0; i < nchildren; i++) kill(children[i], SIGTERM);
+    {
+        uint64_t deadline = now_ms() + 10000;
+        while (nchildren > 0) {
+            pid_t pid;
+            while ((pid = waitpid(-1, NULL, WNOHANG)) > 0) {
+                mf_ctl_unregister_worker(mf_ctl, pid);
+                for (i = 0; i < nchildren; i++) {
+                    if (children[i] == pid) {
+                        children[i] = children[--nchildren];
+                        break;
+                    }
+                }
+            }
+            if (nchildren == 0 || now_ms() >= deadline) break;
+            usleep(10000);
+        }
+        for (i = 0; i < nchildren; i++) {
+            kill(children[i], SIGKILL);
+            waitpid(children[i], NULL, 0);
+        }
+    }
+    if (admin_fd >= 0) { close(admin_fd); admin_fd = -1; }
+    if (admin_socket_path[0]) unlink(admin_socket_path);
+    return 0;
+}
+
 static void worker_loop(void) {
     struct epoll_event events[128];
     unsigned li;
@@ -7612,10 +7691,8 @@ static void worker_loop(void) {
         tls_cap = NULL;
     }
     if (admin_fd >= 0) { close(admin_fd); admin_fd = -1; }
-    /* Only the original master unlinks the shared listener path on graceful
-     * exit, so children exiting earlier never cut off the remaining workers. */
-    if (server_main_pid && getpid() == server_main_pid && admin_socket_path[0])
-        unlink(admin_socket_path);
+    if (stopping && server_main_pid && getpid() != server_main_pid)
+        kill(server_main_pid, SIGTERM);
     close(ep_fd);
 }
 
@@ -8454,13 +8531,7 @@ int main(int argc, char **argv) {
             snprintf(admin_socket_path, sizeof(admin_socket_path), "%s", ap);
         }
     }
-    for (i = 1; i < cfg.workers; i++) {
-        pid_t pid = fork();
-        if (pid == 0) break;
-        if (pid < 0) break; /* run single-worker */
-    }
-    worker_loop();
-    return 0;
+    return run_master();
 }
 
 
