@@ -45,7 +45,7 @@ make TLS_BACKEND=openssl
 make TLS_BACKEND=openssl OPENSSL_PREFIX=/path/to/openssl
 ```
 
-`./webserver --tls-features` prints the selected backend and capability flags:
+`./minnow --tls-features` prints the selected backend and capability flags:
 
 ```text
 backend=OpenSSL cert_compression_zlib=0 mldsa=1 quic_tls=1 early_data=1 ech=1
@@ -53,11 +53,11 @@ backend=OpenSSL cert_compression_zlib=0 mldsa=1 quic_tls=1 early_data=1 ech=1
 
 ### Run
 
-`./webserver` reads `./webserver.conf` when present, or accepts a config path:
+`./minnow` reads `./minnow.conf` when present, or accepts a config path:
 
 ```sh
-./webserver
-./webserver /etc/minnow/minnow.conf
+./minnow
+./minnow /etc/minnow/minnow.conf
 ```
 
 A minimal configuration:
@@ -80,7 +80,7 @@ admin control socket: /tmp/mfws-admin-1000.sock
 
 | Target | Description |
 |---|---|
-| `make` | Build `./webserver` with the vendored mbedTLS backend |
+| `make` | Build `./minnow` with the vendored mbedTLS backend |
 | `make test` | Full integration test suite |
 | `make test-codecs` | Standalone codec, allocator, SIMD and gateway unit tests |
 | `make test-pq` / `make test-dsa` | ML-KEM / ML-DSA known-answer tests |
@@ -276,7 +276,7 @@ routes return `501` over HTTP/3.
 certificates are enabled by backend capability. ECH uses both
 `tls_ech_config` and `tls_ech_key` (malformed material fails startup);
 non-ECH clients continue normally. Inspect the linked build with
-`./webserver --tls-features`.
+`./minnow --tls-features`.
 
 ### Reverse proxy, FastCGI, SSE and WebSockets
 
@@ -382,19 +382,19 @@ admin_listen none                     # disable runtime control
 The server binary is also the CLI client:
 
 ```sh
-./webserver ping
-./webserver list
-./webserver status example.com
-./webserver stats
-./webserver conns
-./webserver pause example.com     # new requests get 503 + Retry-After
-./webserver resume example.com    # alias: enable
-./webserver drain example.com     # drain state (new requests get 503)
-./webserver undrain example.com
-./webserver log_level debug       # silent|error|warn|info|debug
-./webserver log_format json       # common|json
-./webserver reload [path]
-./webserver quit                  # graceful shutdown
+./minnow ping
+./minnow list
+./minnow status example.com
+./minnow stats
+./minnow conns
+./minnow pause example.com     # new requests get 503 + Retry-After
+./minnow resume example.com    # alias: enable
+./minnow drain example.com     # drain state (new requests get 503)
+./minnow undrain example.com
+./minnow log_level debug       # silent|error|warn|info|debug
+./minnow log_format json       # common|json
+./minnow reload [path]
+./minnow quit                  # graceful shutdown
 ```
 
 Socket selection: `--admin <path>` (or `-a`) overrides `MFWS_ADMIN`, which
@@ -409,8 +409,8 @@ until restart.
 ### Zero-downtime configuration reload
 
 ```sh
-./webserver reload
-./webserver --admin /run/minnow-admin.sock reload /etc/minnow/minnow.conf
+./minnow reload
+./minnow --admin /run/minnow-admin.sock reload /etc/minnow/minnow.conf
 ```
 
 Each worker validates and applies the new config in its event loop without
@@ -432,7 +432,7 @@ HTTP/2 settings, early hints, redirects and logging) can be changed live.
   collector for long-term retention.
 - `admin_listen` should point to a protected runtime directory owned by the
   service account.
-- Send `SIGTERM` or use `./webserver quit` for graceful shutdown.
+- Send `SIGTERM` or use `./minnow quit` for graceful shutdown.
 
 ## Benchmarks
 
@@ -592,7 +592,7 @@ See [`examples/README.md`](examples/README.md) for setup details and the
 - [`SECURITY_AUDIT.md`](SECURITY_AUDIT.md) — security review and verification
   checklist
 - [`examples/README.md`](examples/README.md) — sample applications and demos
-- [`webserver.conf`](webserver.conf) — annotated default configuration
+- [`minnow.conf`](minnow.conf) — annotated default configuration
 
 ## License
 
