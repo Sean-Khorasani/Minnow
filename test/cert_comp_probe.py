@@ -292,11 +292,7 @@ def py_ssl_get(port, sni, tls12=False):
 
 
 def main():
-    cert_alpha = '/mnt/d/src/minimal_fast_minnow/test/tls/alpha.crt'
-    key_alpha = '/mnt/d/src/minimal_fast_minnow/test/tls/alpha.key'
-    cert_beta = '/mnt/d/src/minimal_fast_minnow/test/tls/beta.crt'
-    key_beta = '/mnt/d/src/minimal_fast_minnow/test/tls/beta.key'
-    # Use repo-relative discovery if run from another cwd:
+    # Resolve fixtures relative to the repository root.
     repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     cert_alpha = os.path.join(repo_root, 'test', 'tls', 'alpha.crt')
     key_alpha = os.path.join(repo_root, 'test', 'tls', 'alpha.key')
