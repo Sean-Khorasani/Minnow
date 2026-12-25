@@ -261,6 +261,8 @@ def main():
             out += ((ex.stderr or b'').decode(errors='replace')
                     if isinstance(ex.stderr, bytes) else (ex.stderr or ''))
             rc = -1
+        if os.environ.get('MF_H3_DEBUG'):
+            print(out, file=sys.stderr)
         seen = 0
         for line in out.splitlines():
             if line.startswith('H3C-PASS '):
