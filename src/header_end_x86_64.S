@@ -1,7 +1,7 @@
-/* mf_header_end: locate the end of an HTTP header block (the blank CRLFCRLF
+/* mf_header_end_sse2: locate the end of an HTTP header block (the blank CRLFCRLF
  * line) with an SSE2 scan.
  *
- * ptrdiff_t mf_header_end(const char *data, size_t len)
+ * ptrdiff_t mf_header_end_sse2(const char *data, size_t len)
  *   SysV ABI: rdi = data, rsi = len.  MS x64 ABI: rcx, rdx.
  *   Returns the number of bytes through the first CRLFCRLF, or -1.
  *
@@ -24,9 +24,9 @@
 #endif
 
     .text
-    .globl mf_header_end
-    .type mf_header_end, @function
-mf_header_end:
+    .globl mf_header_end_sse2
+    .type mf_header_end_sse2, @function
+mf_header_end_sse2:
     mov    MF_LEN_REG, %rax
     cmp    $4, %rax
     jb     .Lnot_found
@@ -84,7 +84,7 @@ mf_header_end:
 .Lnot_found:
     mov    $-1, %rax
     ret
-    .size mf_header_end, .-mf_header_end
+    .size mf_header_end_sse2, .-mf_header_end_sse2
 
     .section .rodata
     .align 16
