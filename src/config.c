@@ -788,6 +788,27 @@ static int apply_directive(Parser *ps, char **words, int n) {
         if (copy_string(site->redirect_url, sizeof(site->redirect_url), words[1]))
             return parser_fail_at(ps, ps->line_no, "redirect URL is too long");
         site->redirect_line = ps->line_no;
+    } else if (!strcmp(words[0], "health_path") ||
+               !strcmp(words[0], "metrics_path")) {
+        int is_health = words[0][0] == 'h';
+        size_t k;
+        char *dst = is_health ? site ? site->health_path : cfg->sites[0].health_path
+                              : site ? site->metrics_path : cfg->sites[0].metrics_path;
+        Site *tgt = site ? site : &cfg->sites[0];
+        if (n != 2 || !words[1][0] || words[1][0] != '/' ||
+            strlen(words[1]) >= MF_PATH_LEN)
+            return parser_fail_at(ps, ps->line_no,
+                                  "%s expects an absolute path starting with /",
+                                  words[0]);
+        for (k = 0; words[1][k]; k++) {
+            unsigned char ch = (unsigned char)words[1][k];
+            if (ch < 0x21 || ch > 0x7e || ch == '?' || ch == '#')
+                return parser_fail_at(ps, ps->line_no,
+                                      "invalid character in %s", words[0]);
+        }
+        memcpy(dst, words[1], strlen(words[1]) + 1);
+        if (is_health) tgt->health_path_line = ps->line_no;
+        else tgt->metrics_path_line = ps->line_no;
     } else if (!strcmp(words[0], "log_level")) {
         if (!site) site = &cfg->sites[0];
         if (n != 2)
@@ -1425,6 +1446,14 @@ static int validate(Parser *ps) {
                       "early_hint requires early-hints 1");
             return -1;
         }
+        if (site->health_path[0] && site->metrics_path[0] &&
+            !strcmp(site->health_path, site->metrics_path)) {
+            set_error(ps->error, ps->error_len, ps->path,
+                      site->metrics_path_line ? site->metrics_path_line
+                                              : site->health_path_line,
+                      "health_path and metrics_path must differ");
+            return -1;
+        }
     }
 
     /* Plaintext and TLS must never share one address: two SO_REUSEPORT
@@ -1601,6 +1630,8 @@ int config_load(const char *path, Config *cfg, char *error, size_t error_len) {
                 cfg->sites[cfg->site_count].early_hint_count = 0;
                 cfg->sites[cfg->site_count].dict_rule_count = 0;
                 cfg->sites[cfg->site_count].early_hint_line = 0;
+                cfg->sites[cfg->site_count].health_path_line = 0;
+                cfg->sites[cfg->site_count].metrics_path_line = 0;
                 /* API gateway rules are block-local (flat configs use the
                  * implicit site above); reset inherited lists/toggles. */
                 cfg->sites[cfg->site_count].api_auth = 0;
