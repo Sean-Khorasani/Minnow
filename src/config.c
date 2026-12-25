@@ -798,10 +798,6 @@ static int apply_directive(Parser *ps, char **words, int n) {
             return parser_fail_at(ps, ps->line_no,
                                   "http2_prior_knowledge expects 1 or 0");
         }
-    } else if (!strcmp(words[0], "quic_listen")) {
-        return parser_fail_at(ps, ps->line_no,
-                              "quic_listen is not supported by this build "
-                              "(Phase 6)");
     } else if (!strcmp(words[0], "server_name")) {
         NEED_BLOCK();
         REQUIRE(2);
