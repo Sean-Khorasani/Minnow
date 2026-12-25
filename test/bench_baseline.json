@@ -1,0 +1,11 @@
+{
+  "binary_bytes": "413992",
+  "h1_keepalive_mib_s": "19.0",
+  "h1_keepalive_rps": "18010",
+  "idle_rss_kb": "15488",
+  "quic_handshake_ms_avg": "86.7",
+  "quic_handshakes_ok": "10/10",
+  "server_alive": "1",
+  "tls13_keepalive_mib_s": "17.9",
+  "tls13_keepalive_rps": "16967"
+}
