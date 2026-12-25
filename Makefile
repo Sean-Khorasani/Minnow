@@ -58,7 +58,7 @@ TARGET  := webserver
 CONF    := webserver.conf
 
 .PHONY: all clean test test-pq test-dsa test-codecs fuzz fuzz-libfuzzer \
-        fuzz-afl analyze test-qa bench perf stability compare run install FORCE
+        fuzz-afl analyze test-qa bench perf stability bench-matrix compare run install FORCE
 
 all: $(TARGET)
 
@@ -144,6 +144,10 @@ perf:
 STABILITY_ARGS ?= --seconds 4
 stability:
 	@python3 test/stability_probe.py ./$(TARGET) $(STABILITY_ARGS)
+
+MATRIX_ARGS ?= --quick
+bench-matrix:
+	@python3 test/bench_matrix.py ./$(TARGET) $(MATRIX_ARGS)
 
 compare:
 	@python3 test/compare_probe.py ./$(TARGET)
