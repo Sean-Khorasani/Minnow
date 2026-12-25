@@ -6,6 +6,7 @@
 #include <mbedtls/md.h>
 #include <mbedtls/aes.h>
 #include <mbedtls/chachapoly.h>
+#include <mbedtls/chacha20.h>
 
 #include <string.h>
 
@@ -218,8 +219,16 @@ int quic_tls_hp_mask(int hp, const unsigned char *hp_key, size_t hp_key_len,
         memcpy(mask, block, 5);
         return 0;
     } else if (hp == QUIC_HP_CHACHA20) {
-        /* ChaCha20 header protection not yet implemented for mbedTLS backend */
-        return -1;
+        /* RFC 9001 §5.4.4: counter = sample[0..3] little-endian,
+         * nonce = sample[4..15]; encrypt five zero bytes. */
+        uint32_t counter;
+        uint8_t zeros[5] = {0};
+        if (hp_key_len != 32) return -1;
+        counter = (uint32_t)sample[0] | ((uint32_t)sample[1] << 8) |
+                  ((uint32_t)sample[2] << 16) | ((uint32_t)sample[3] << 24);
+        if (mbedtls_chacha20_crypt(hp_key, sample + 4, counter, 5, zeros, mask) != 0)
+            return -1;
+        return 0;
     }
     return -1;
 }
