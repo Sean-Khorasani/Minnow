@@ -73,62 +73,138 @@ int quic_is_long_header(uint8_t first_byte);
 int quic_long_packet_type(uint8_t first_byte);
 
 /* Header protection (RFC 9001 §5.4).
- * Apply mask to first byte (low 4 bits for long, low 5 for short) and
- * pn_len packet-number bytes. XOR is symmetric (apply == remove). */
+ * XOR is symmetric: apply and remove are the same operation.
+ * Long headers mask the low 4 bits of first byte; short headers low 5. */
 int quic_hp_apply(uint8_t *header, size_t header_len, int pn_offset, int pn_len,
                   const uint8_t *mask, int is_long);
 
-/* Compute IV = base_iv XOR (0...0 || pn) padded to iv_len bytes. */
+/* IV = base_iv XOR (zero-padded packet number) per RFC 9001 §5.3. */
 void quic_compute_iv(const uint8_t *base_iv, size_t iv_len, uint64_t pn,
                      uint8_t *iv_out);
 
-/* Packet number length from first byte low 2 bits (0..3 -> 1..4). */
+/* Packet number length (1..4) from the low 2 bits of a first byte. */
 int quic_pn_len_from_first_byte(uint8_t first_byte);
 
-/* RFC 9001 §5.3 Initial packet protection.
- * Protects an unprotected Initial packet: applies header protection and
- * AEAD seal. Returns 0 on success, sets *out_len. */
+/* RFC 9001 §5.3 Initial packet protection / unprotection.
+ * aad is the unprotected header (including PN) for protect; for unprotect a
+ * work copy of the header is rebuilt internally. */
 int quic_protect_initial_packet(const uint8_t *dcid, size_t dcid_len,
-                               uint64_t pn, int pn_len,
-                               const uint8_t *payload, size_t payload_len,
-                               const uint8_t *aad, size_t aad_len,
-                               uint8_t *packet, size_t *out_len);
-
-/* RFC 9001 §5.3 Initial packet unprotection.
- * Removes header protection and AEAD-opens. Returns 0 on success. */
+                                uint64_t pn, int pn_len,
+                                const uint8_t *payload, size_t payload_len,
+                                const uint8_t *aad, size_t aad_len,
+                                uint8_t *packet, size_t *out_len);
 int quic_unprotect_initial_packet(const uint8_t *dcid, size_t dcid_len,
-                                 const uint8_t *packet, size_t packet_len,
-                                 uint64_t *pn_out, uint8_t *payload_out,
-                                 size_t *payload_len_out);
+                                  const uint8_t *packet, size_t packet_len,
+                                  uint64_t *pn_out, uint8_t *payload_out,
+                                  size_t *payload_len_out);
 
-/* Header protection: apply mask to first byte and packet number bytes.
- * For long headers, first byte XORs with mask[0] & 0x0f.
- * For short headers, first byte XORs with mask[0] & 0x1f.
- * pn_bytes are XORed with mask[1..pn_len]. Returns 0 on success. */
-int quic_hp_apply(uint8_t *header, size_t header_len, int pn_offset, int pn_len,
-                  const uint8_t *mask, int is_long);
+/* --- Transport parameters (RFC 9000 §18) --- */
 
-/* Remove header protection: recover pn_len and pn from protected header.
- * mask must be pre-computed from the sample. Returns 0 on success. */
-int quic_hp_remove(uint8_t *header, size_t header_len, int pn_offset,
-                   const uint8_t *mask, int is_long, int *pn_len_out, uint64_t *pn_out);
+typedef struct {
+    int has_original_dcid;
+    uint8_t original_dcid[20];
+    size_t original_dcid_len;
+    uint64_t max_idle_timeout;
+    int has_stateless_reset_token;
+    uint8_t stateless_reset_token[16];
+    uint64_t max_udp_payload_size;
+    uint64_t initial_max_data;
+    uint64_t initial_max_stream_data_bidi_local;
+    uint64_t initial_max_stream_data_bidi_remote;
+    uint64_t initial_max_stream_data_uni;
+    uint64_t initial_max_streams_bidi;
+    uint64_t initial_max_streams_uni;
+    uint64_t ack_delay_exponent;
+    uint64_t max_ack_delay;
+    int disable_active_migration;
+    uint64_t active_connection_id_limit;
+    int has_initial_scid;
+    uint8_t initial_scid[20];
+    size_t initial_scid_len;
+    int has_retry_scid;
+    uint8_t retry_scid[20];
+    size_t retry_scid_len;
+    uint64_t max_datagram_frame_size;
+} QuicTransportParams;
 
-/* QUIC Initial packet protection (RFC 9001 §5.3).
- * Seal: encrypts payload with AEAD, applies header protection.
- * aead: QUIC_AEAD_AES128GCM (0) for Initial.
- * hp: QUIC_HP_AES (0) for AES-based suites.
- * Returns 0 on success, sets *packet_len. */
-int quic_protect_initial(const uint8_t *dcid, size_t dcid_len,
-                         uint64_t pn, int pn_len,
-                         const uint8_t *payload, size_t payload_len,
-                         const uint8_t *aad, size_t aad_len,
-                         uint8_t *packet, size_t *packet_len);
+void quic_transport_params_defaults(QuicTransportParams *tp);
+int quic_transport_params_encode(const QuicTransportParams *tp,
+                                 uint8_t *out, size_t cap, size_t *out_len);
+/* Returns 0 on success, -1 on malformed input (duplicate param, bad length,
+ * integer out of its permitted range). Unknown parameters are skipped. */
+int quic_transport_params_decode(const uint8_t *buf, size_t len,
+                                 QuicTransportParams *tp);
 
-/* Unprotect a QUIC Initial packet.
- * Derives keys from dcid, unprotects header and payload.
- * Returns 0 on success, sets *pn_out, *payload_out, *payload_len_out. */
-int quic_unprotect_initial(const uint8_t *dcid, size_t dcid_len,
-                           const uint8_t *packet, size_t packet_len,
-                           uint64_t *pn_out, uint8_t *payload_out, size_t *payload_len_out);
+/* --- Frames (RFC 9000 §19) --- */
+
+#define QUIC_FRAME_PADDING             0x00
+#define QUIC_FRAME_PING                0x01
+#define QUIC_FRAME_ACK                 0x02
+#define QUIC_FRAME_ACK_ECN             0x03
+#define QUIC_FRAME_RESET_STREAM        0x04
+#define QUIC_FRAME_STOP_SENDING        0x05
+#define QUIC_FRAME_CRYPTO              0x06
+#define QUIC_FRAME_NEW_TOKEN           0x07
+#define QUIC_FRAME_STREAM              0x08 /* low 3 bits are flags */
+#define QUIC_FRAME_STREAM_FIN          0x01
+#define QUIC_FRAME_STREAM_LEN          0x02
+#define QUIC_FRAME_STREAM_OFF          0x04
+#define QUIC_FRAME_STREAM_MASK         (QUIC_FRAME_STREAM | 0x07)
+#define QUIC_FRAME_MAX_DATA            0x10
+#define QUIC_FRAME_MAX_STREAM_DATA     0x11
+#define QUIC_FRAME_MAX_STREAMS_BIDI    0x12
+#define QUIC_FRAME_MAX_STREAMS_UNI     0x13
+#define QUIC_FRAME_DATA_BLOCKED        0x14
+#define QUIC_FRAME_STREAM_DATA_BLOCKED 0x15
+#define QUIC_FRAME_STREAMS_BLOCKED_BIDI 0x16
+#define QUIC_FRAME_STREAMS_BLOCKED_UNI 0x17
+#define QUIC_FRAME_NEW_CONNECTION_ID   0x18
+#define QUIC_FRAME_RETIRE_CONNECTION_ID 0x19
+#define QUIC_FRAME_PATH_CHALLENGE      0x1a
+#define QUIC_FRAME_PATH_RESPONSE       0x1b
+#define QUIC_FRAME_CONNECTION_CLOSE    0x1c
+#define QUIC_FRAME_CONNECTION_CLOSE_APP 0x1d
+#define QUIC_FRAME_HANDSHAKE_DONE      0x1e
+
+typedef struct {
+    uint64_t type;
+    uint64_t stream_id;
+    uint64_t offset;
+    uint64_t error_code;
+    uint64_t final_size;
+    uint64_t limit;
+    uint64_t ack_delay;
+    uint64_t ack_range_count;
+    uint64_t ack_first_range;
+    uint64_t seq;
+    uint64_t retire_prior_to;
+    const uint8_t *data;   /* STREAM/CRYPTO/NEW_TOKEN/CONNECTION_CLOSE reason/CID */
+    size_t data_len;
+    uint8_t reset_token[16];
+    int has_reset_token;
+    int fin;
+} QuicFrame;
+
+/* Decode one frame. Returns 0 and sets *consumed, or -1 on malformed input. */
+int quic_frame_decode(const uint8_t *buf, size_t len, QuicFrame *out,
+                      size_t *consumed);
+
+/* Frame builders; return bytes written or -1 on insufficient capacity. */
+int quic_frame_encode_ping(uint8_t *out, size_t cap);
+int quic_frame_encode_padding(uint8_t *out, size_t cap, size_t count);
+int quic_frame_encode_ack(uint8_t *out, size_t cap, uint64_t largest,
+                          uint64_t delay, uint64_t range_count,
+                          uint64_t first_range);
+int quic_frame_encode_crypto(uint8_t *out, size_t cap, uint64_t offset,
+                             const uint8_t *data, size_t len);
+int quic_frame_encode_stream(uint8_t *out, size_t cap, uint64_t stream_id,
+                             uint64_t offset, const uint8_t *data, size_t len,
+                             int fin, int with_offset, int with_len);
+int quic_frame_encode_max_data(uint8_t *out, size_t cap, uint64_t max_data);
+int quic_frame_encode_max_stream_data(uint8_t *out, size_t cap,
+                                      uint64_t stream_id, uint64_t max_data);
+int quic_frame_encode_connection_close(uint8_t *out, size_t cap,
+                                       uint64_t error_code, uint64_t frame_type,
+                                       const uint8_t *reason, size_t reason_len);
 
 #endif /* MF_QUIC_H */
