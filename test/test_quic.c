@@ -907,6 +907,39 @@ static void test_ack_frame_ranges(void) {
     check(ok, "quic-ack-frame-ranges");
 }
 
+
+static void test_control_frame_codecs(void) {
+    uint8_t buf[128];
+    QuicFrame f;
+    size_t consumed = 0;
+    int n, ok = 1;
+
+    n = quic_frame_encode_reset_stream(buf, sizeof(buf), 4, 0x010c, 12345);
+    if (n <= 0 || quic_frame_decode(buf, (size_t)n, &f, &consumed) != 0 ||
+        consumed != (size_t)n || f.type != QUIC_FRAME_RESET_STREAM ||
+        f.stream_id != 4 || f.error_code != 0x010c ||
+        f.final_size != 12345) ok = 0;
+
+    n = quic_frame_encode_stop_sending(buf, sizeof(buf), 8, 0x20);
+    if (n <= 0 || quic_frame_decode(buf, (size_t)n, &f, &consumed) != 0 ||
+        consumed != (size_t)n || f.type != QUIC_FRAME_STOP_SENDING ||
+        f.stream_id != 8 || f.error_code != 0x20) ok = 0;
+
+    n = quic_frame_encode_connection_close_app(buf, sizeof(buf), 0x010c,
+                                               (const uint8_t *)"bye", 3);
+    if (n <= 0 || quic_frame_decode(buf, (size_t)n, &f, &consumed) != 0 ||
+        consumed != (size_t)n ||
+        f.type != QUIC_FRAME_CONNECTION_CLOSE_APP ||
+        f.error_code != 0x010c || f.data_len != 3 ||
+        memcmp(f.data, "bye", 3) != 0) ok = 0;
+
+    /* Capacity failure leaves the buffers cleanly rejected. */
+    if (quic_frame_encode_reset_stream(buf, 2, 0, 0, 0) != -1) ok = 0;
+    if (quic_frame_encode_stop_sending(buf, 1, 0, 0) != -1) ok = 0;
+    if (quic_frame_encode_connection_close_app(buf, 2, 0, NULL, 0) != -1) ok = 0;
+    check(ok, "quic-control-frame-codecs");
+}
+
 int main(void) {
     test_varint_rfc_examples();
     test_hp_rfc9001();
@@ -929,6 +962,7 @@ int main(void) {
     test_datagram_frames();
     test_transport_params_datagram_reset();
     test_ack_frame_ranges();
+    test_control_frame_codecs();
     if (failures) {
         fprintf(stderr, "%d QUIC test(s) failed\n", failures);
         return 1;
