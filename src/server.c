@@ -4706,6 +4706,13 @@ static size_t quic_build_vn(uint8_t *out, size_t cap,
 
 /* ---------- QUIC TLS 1.3 handshake state (RFC 9001 §4-5) ---------- */
 
+typedef struct QuicDgramItem QuicDgramItem;
+struct QuicDgramItem {
+    uint8_t *data;
+    size_t len;
+    QuicDgramItem *next;
+};
+
 typedef struct QuicTxItem QuicTxItem;
 struct QuicTxItem {
     uint64_t stream_id;
@@ -4754,6 +4761,9 @@ struct QuicHs {
     size_t tx_bytes;
     struct { uint64_t id, off; } tx_ids[64];
     size_t tx_id_count;
+    QuicTransportParams peer_tp;
+    QuicDgramItem *dg_head, *dg_tail;
+    size_t dg_bytes;
 };
 
 static void quic_hs_free(QuicHs *hs) {
@@ -4769,6 +4779,15 @@ static void quic_hs_free(QuicHs *hs) {
         free(it->base);
         free(it);
         it = next;
+    }
+    {
+        QuicDgramItem *dg = hs->dg_head;
+        while (dg) {
+            QuicDgramItem *next = dg->next;
+            free(dg->data);
+            free(dg);
+            dg = next;
+        }
     }
     free(hs);
 }
@@ -4798,8 +4817,10 @@ static void quic_hs_yield_secret(void *arg, int level, int direction, int aead,
 static void quic_hs_got_tp(void *arg, const unsigned char *params, size_t len) {
     QuicHs *hs = (QuicHs *)arg;
     QuicTransportParams tp;
-    if (hs && quic_transport_params_decode(params, len, &tp) == 0)
+    if (hs && quic_transport_params_decode(params, len, &tp) == 0) {
+        hs->peer_tp = tp;
         hs->peer_tp_ok = 1;
+    }
 }
 
 static void quic_hs_alert(void *arg, int code) {
@@ -4842,6 +4863,8 @@ static int quic_build_local_tp(const QuicUdpConn *c, uint8_t *out, size_t cap,
     tp.initial_max_stream_data_uni = 256u * 1024u;
     tp.initial_max_streams_bidi = 64;
     tp.initial_max_streams_uni = 64;
+    tp.max_datagram_frame_size = 65535;
+    tp.reset_stream_at = 1;
     tp.disable_active_migration = 1;
     return quic_transport_params_encode(&tp, out, cap, out_len);
 }
@@ -4864,6 +4887,51 @@ static uint64_t quic_tx_offset_take(QuicHs *hs, uint64_t stream_id, size_t len) 
     hs->tx_ids[hs->tx_id_count].off = len;
     hs->tx_id_count++;
     return 0;
+}
+
+static int quic_h3_send_datagram_cb(void *arg, const uint8_t *data,
+                                    size_t len) {
+    QuicH3Ctx *ctx = (QuicH3Ctx *)arg;
+    QuicHs *hs = ctx ? ctx->hs : NULL;
+    QuicDgramItem *it;
+    size_t need;
+    if (!hs || hs->failed || hs->h3_error || (!data && len)) return -1;
+    if (!hs->peer_tp_ok || hs->peer_tp.max_datagram_frame_size == 0)
+        return -1;
+    need = 1 + quic_varint_len(len) + len;
+    if (need > hs->peer_tp.max_datagram_frame_size) return -1;
+    if (len > 1000 || len > 65536 - hs->dg_bytes) return -1;
+    it = calloc(1, sizeof(*it));
+    if (!it) return -1;
+    it->data = malloc(len ? len : 1);
+    if (!it->data) { free(it); return -1; }
+    if (len) memcpy(it->data, data, len);
+    it->len = len;
+    if (hs->dg_tail) hs->dg_tail->next = it;
+    else hs->dg_head = it;
+    hs->dg_tail = it;
+    hs->dg_bytes += len;
+    return 0;
+}
+
+static void quic_h3_wt_stream_cb(void *arg, uint64_t session_id,
+                                 uint64_t stream_id, int is_uni,
+                                 const uint8_t *data, size_t len, int fin) {
+    QuicH3Ctx *ctx = (QuicH3Ctx *)arg;
+    QuicHs *hs = ctx ? ctx->hs : NULL;
+    H3Conn *h3 = hs ? hs->h3 : NULL;
+    (void)session_id;
+    if (!h3 || is_uni) return;
+    if (len) h3_conn_send_raw(h3, stream_id, data, len, 0);
+    if (fin) h3_conn_send_raw(h3, stream_id, NULL, 0, 1);
+}
+
+static void quic_h3_wt_datagram_cb(void *arg, uint64_t session_id,
+                                   const uint8_t *data, size_t len) {
+    QuicH3Ctx *ctx = (QuicH3Ctx *)arg;
+    QuicHs *hs = ctx ? ctx->hs : NULL;
+    if (hs && hs->h3)
+        h3_conn_wt_send_datagram(hs->h3, session_id, data, len);
 }
 
 static int quic_h3_send_stream(void *arg, uint64_t stream_id,
@@ -4969,6 +5037,15 @@ static int quic_h3_serve_bridge(void *arg, const H3Request *req,
     int status = 0, r;
 
     memset(resp, 0, sizeof(*resp));
+    if (req->is_connect) {
+        if (req->protocol && req->protocol_len == 15 &&
+            memcmp(req->protocol, "webtransport-h3", 15) == 0) {
+            resp->status = 200;
+            return 0;
+        }
+        resp->status = 501;
+        return 0;
+    }
     memset(&fc, 0, sizeof(fc));
     fc.closing = 1;
     fc.fake = 1;                /* conn_update()/dl_clear() become no-ops */
@@ -5209,11 +5286,20 @@ static QuicHs *quic_hs_create(int li, QuicUdpConn *c, const QuicHeader *h) {
         hcb.arg = &hs->h3ctx;
         hcb.send_stream = quic_h3_send_stream;
         hcb.serve = quic_h3_serve_bridge;
+        hcb.wt_stream = quic_h3_wt_stream_cb;
+        hcb.wt_datagram = quic_h3_wt_datagram_cb;
+        hcb.send_datagram = quic_h3_send_datagram_cb;
         h3_settings_defaults(&ls);
         ls.max_field_section_size = 65536;
         ls.has_max_field_section_size = 1;
         ls.qpack_max_table_capacity = 0;
         ls.qpack_blocked_streams = 0;
+        ls.enable_connect_protocol = 1;
+        ls.h3_datagram = 1;
+        ls.enable_webtransport = 1;
+        ls.wt_initial_max_streams_uni = 16;
+        ls.wt_initial_max_streams_bidi = 16;
+        ls.wt_initial_max_data = 1024u * 1024u;
         hs->h3 = h3_conn_new(&hcb, &ls);
         if (!hs->h3) {
             quic_hs_free(hs);
@@ -5283,6 +5369,13 @@ static int quic_hs_on_packet(QuicHs *hs, const uint8_t *pkt, size_t pkt_len,
             if (hs->h3) {
                 uint64_t he = h3_conn_on_stream(hs->h3, f.stream_id, f.offset,
                                                 f.data, f.data_len, f.fin);
+                if (he) { hs->h3_error = he; break; }
+            }
+        } else if (level == MF_QUIC_ENC_APPDATA &&
+                   (f.type == QUIC_FRAME_DATAGRAM ||
+                    f.type == QUIC_FRAME_DATAGRAM_LEN)) {
+            if (hs->h3) {
+                uint64_t he = h3_conn_on_datagram(hs->h3, f.data, f.data_len);
                 if (he) { hs->h3_error = he; break; }
             }
         } else if (f.type == QUIC_FRAME_CONNECTION_CLOSE ||
@@ -5412,6 +5505,24 @@ static int quic_hs_build_packet(QuicUdpConn *c, QuicHs *hs, int level, int space
         payload[plen++] = QUIC_FRAME_HANDSHAKE_DONE;
         hs->handshake_done_sent = 1;
         hs->send_handshake_done = 0;
+    }
+    if (level == MF_QUIC_ENC_APPDATA && hs->dg_head) {
+        QuicDgramItem *dg = hs->dg_head;
+        size_t need = 1 + quic_varint_len(dg->len) + dg->len;
+        if (need <= payload_cap - plen) {
+            int n = quic_frame_encode_datagram(payload + plen,
+                                               payload_cap - plen,
+                                               dg->data, dg->len, 1);
+            if (n > 0) {
+                plen += (size_t)n;
+                hs->dg_head = dg->next;
+                if (!hs->dg_head) hs->dg_tail = NULL;
+                hs->dg_bytes = hs->dg_bytes > dg->len
+                                   ? hs->dg_bytes - dg->len : 0;
+                free(dg->data);
+                free(dg);
+            }
+        }
     }
     if (level == MF_QUIC_ENC_APPDATA) {
         while (hs->tx_head && plen < payload_cap) {
@@ -5571,7 +5682,7 @@ static void quic_hs_flush(int li, QuicUdpConn *c, QuicHs *hs) {
                          pkt, plen);
             quic_aa_on_sent(&c->aa, plen);
             hs->ack[2].ack_needed = 0;
-            if (!hs->tx_head && !hs->send_handshake_done &&
+            if (!hs->tx_head && !hs->dg_head && !hs->send_handshake_done &&
                 hs->tx[MF_QUIC_ENC_APPDATA].len == 0)
                 break;
         }
