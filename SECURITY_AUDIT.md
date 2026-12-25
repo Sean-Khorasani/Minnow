@@ -65,6 +65,44 @@ TLS/QUIC, config handling or request dispatch.
       installed after TLS early-secret yield; app data is held until the
       server-side handshake has both app read/write secrets.
 
+## 2b. API Gateway (auth, rate limits, signing, transforms)
+
+- [x] API key validation compares presented secret in constant time against
+      every configured key, rejects duplicate/oversized credential headers,
+      supports configured header plus `Authorization: Bearer/ApiKey`, returns
+      `401` JSON with `WWW-Authenticate: ApiKey`, and fails config startup when
+      `api_auth 1` has no keys or duplicate ids/secrets.
+- [x] Rate limiting uses bounded (256-entry) per-worker integer milli-token
+      buckets with overflow-safe refill/clamping and per-site isolation; scopes
+      ip/api_key/client; `429` includes JSON body plus `Retry-After` and
+      `X-RateLimit-*`; duplicate scopes rejected. Per-worker (not distributed)
+      state is documented as a limitation.
+- [x] Request signing (`v1`) validates `X-MF-Key-Id`, decimal
+      `X-MF-Timestamp` skew, `v1=<hex>` signature length/hex, canonical
+      `METHOD\nTARGET\nTIMESTAMP\nSHA256(body)\nKEY_ID` string and
+      HMAC-SHA256 in constant time; duplicate/oversized headers fail closed;
+      unknown/stale/tampered requests return 401 JSON. No replay cache within
+      skew is documented.
+- [x] Request/response transformations validate header names (token subset)
+      and control-character-free values at config load and runtime; runtime
+      variable expansion rejects CR/LF/NUL injection; set/remove conflicts and
+      `response_body_replace` + removing Content-Length are rejected at config
+      load; response parser safely ignores malformed upstream header lines;
+      body replacement only runs on buffered Content-Length non-chunked
+      responses, updates Content-Length and caps growth at 32 MiB.
+- [x] Gateway applies consistently to HTTP/1.1, HTTP/2 synthesized requests and
+      the HTTP/3 static bridge (auth/rate/sign/transforms; static-only H3
+      limitation documented). Gateway errors suppress bodies for HEAD requests.
+- [x] Dedicated unit (`test/test_gateway.c`, 6 groups incl. SHA-256/HMAC RFC
+      vectors), end-to-end (`test/gateway_probe.py`, 46 checks), fuzz-lite and
+      libFuzzer targets cover gateway parsing/decision/transform paths.
+- [x] Hardening fixes from static/dynamic analysis: H2 TE validation no longer
+      accepts extra codings/OOB reads; closed/half-closed stream errors;
+      GOAWAY/PING handling; invalid H2 preface closes without HTTP/1 response;
+      null-slot/null-request/admin-input guards; cache ETag no longer hashes
+      uninitialized padding; DEFLATE n<2 guard; mbedTLS cert_compression check
+      placed after null validation.
+
 ## 3. HTTP/3 & WebTransport
 
 - [x] HTTP/3 requires TLS 1.3, sends SETTINGS first on control stream, rejects
@@ -115,6 +153,27 @@ TLS/QUIC, config handling or request dispatch.
       TLS/HPKE/EVP internals remain the backend's responsibility.
 - [ ] mbedTLS QUIC TLS secret-export/record hooks remain unimplemented.
 
+## 5b. QA / Analysis Tooling
+
+- [x] Clang Static Analyzer gate (`test/static_analysis.sh`, `make analyze`):
+      zero warnings across 32 C files; `cov-build` Coverity capture hook ready
+      when installed (Coverity itself not installed locally).
+- [x] Dynamic analysis: Valgrind live-server leak/error probe
+      (`test/leak_probe.py`: 0 errors, 0 definite+indirect bytes) and
+      ASan/UBSan live-server probe (`test/asan_probe.sh`: 0 reports).
+- [x] Fuzzing: deterministic ASan/UBSan fuzz-lite (`make fuzz`, 8 groups),
+      clang libFuzzer (`make fuzz-libfuzzer`), AFL++ persistent target
+      (`make fuzz-afl`, skipped explicitly if AFL++ absent).
+- [x] Property-based testing with Hypothesis (`test/test_properties.py`).
+- [x] HTTP/2 conformance via h2spec (`test/conformance_probe.py`:
+      145/145 passed, 0 failed).
+- [x] Memory leak / benchmark regression gates: `test/bench_regression.py`
+      against `test/bench_baseline.json`; comparison script against nginx and
+      optional Caddy (`test/compare_probe.py`).
+- [x] Dependency vulnerability scanning against OSV
+      (`test/dependency_scan.py`: mbedTLS 3.6.5, OpenSSL 4.1.1, pinned example
+      Python deps reported 0 known advisories; `--offline` supported).
+
 ## 6. Verification Commands
 
 ```sh
@@ -124,5 +183,7 @@ make clean && make TLS_BACKEND=openssl OPENSSL_PREFIX=$HOME/.local/openssl-4.1.1
     && sh test/run_tests.sh ./webserver ./webserver.conf
 make test-codecs
 make fuzz
+make fuzz-libfuzzer
+make test-qa
 python3 test/bench_probe.py ./webserver
 ```
