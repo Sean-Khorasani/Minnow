@@ -73,8 +73,9 @@ typedef struct {
         volatile uint64_t err_5xx;
         volatile uint64_t bytes_out;
     } sites[MF_MAX_SITES];
-    /* Connection table: slot allocation is a CAS free-list. */
+    /* Connection table: spinlock-protected LIFO free list of slot indices. */
     volatile uint32_t conn_free_head;             /* index, or UINT32_MAX */
+    volatile uint32_t conn_lock;                  /* spinlock for free list/counters */
     volatile uint32_t conn_count;
     struct ConnRow {
         volatile uint32_t in_use;
