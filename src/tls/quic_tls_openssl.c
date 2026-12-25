@@ -225,14 +225,22 @@ int quic_tls_hp_mask(int hp, const unsigned char *hp_key, size_t hp_key_len,
         memcpy(mask, buf, 5);
         return 0;
     } else if (hp == QUIC_HP_CHACHA20) {
-        /* ChaCha20 header protection: use first 5 bytes of ChaCha20 keystream */
-        /* For simplicity, use EVP_CIPHER for ChaCha20 */
-        cipher = EVP_chacha20();
+        /* RFC 9001 §5.4.4: ChaCha20(hp_key, counter=sample[0..3] LE,
+         * nonce=sample[4..15]) over 5 zero bytes. EVP_chacha20 takes a 16-byte
+         * IV = little-endian 32-bit counter || 96-bit nonce, i.e. the sample. */
+        unsigned char zeros[5] = {0}, out5[5];
+        int outl = 0;
+        if (hp_key_len != 32) return -1;
         ctx = EVP_CIPHER_CTX_new();
         if (!ctx) return -1;
-        /* ChaCha20 in OpenSSL doesn't use IV in the same way; skip for now */
+        if (EVP_EncryptInit_ex(ctx, EVP_chacha20(), NULL, hp_key, sample) != 1 ||
+            EVP_EncryptUpdate(ctx, out5, &outl, zeros, 5) != 1 || outl != 5) {
+            EVP_CIPHER_CTX_free(ctx);
+            return -1;
+        }
         EVP_CIPHER_CTX_free(ctx);
-        return -1; /* Not yet implemented */
+        memcpy(mask, out5, 5);
+        return 0;
     }
     return -1;
 }
