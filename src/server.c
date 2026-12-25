@@ -129,6 +129,8 @@ struct Conn {
                             * (0 = none); counted once into the SHM stats */
     uint64_t ctl_bytes;    /* response body bytes of that request */
     int ep_ctl_done;
+    uint32_t ep_events;     /* last registered client epoll event mask */
+    int write_active;       /* inline write pump recursion guard */
     int watch_out;          /* client fd has EPOLLOUT interest (state 1)? */
     int sp_r, sp_w;         /* splice pipe for cleartext large files */
     size_t sp_pending;      /* bytes currently in sp_r waiting for socket */
@@ -331,7 +333,6 @@ static void uring_handle_completions(void) {
             conn_pipe_close(c);
         }
         conn_update(c);
-        if (!c->closing) handle_write(c);
     }
 }
 
@@ -817,6 +818,14 @@ static void conn_update(Conn *c) {
     uint32_t events = EPOLLERR | EPOLLHUP;
     if (c->closing || c->fake) return;
     if (c->is_h2) { h2_conn_update(c); return; }
+    /* Eager write pump: try the nonblocking flush immediately from the event
+     * that produced the response. Only fall back to EPOLLOUT when the socket
+     * would block or a streamed file still needs more writes. This removes
+     * the EPOLLOUT transition + epoll_ctl round trip per keep-alive request. */
+    if (c->state == 2 && !c->write_active) {
+        handle_write(c);
+        if (c->closing) return;
+    }
     if (c->state == 0) {
         if (c->tls) {
             int wr = mf_tls_want_read(c->tls);
@@ -878,12 +887,15 @@ static void conn_update(Conn *c) {
     }
     ev.data.ptr = c;
     ev.events = events;
+    if (c->ep_ctl_done && c->ep_events == events)
+        return; /* interest mask unchanged: no epoll_ctl syscall */
     if (epoll_ctl(ep_fd, c->ep_ctl_done ? EPOLL_CTL_MOD : EPOLL_CTL_ADD,
                   c->fd, &ev)) {
         conn_close(c);
         return;
     }
     c->ep_ctl_done = 1;
+    c->ep_events = events;
 }
 
 /* ---------- static file serving ---------- */
@@ -3825,6 +3837,7 @@ static void h2_conn_update(Conn *c) {
         return;
     }
     c->ep_ctl_done = 1;
+    c->ep_events = events;
 }
 
 static void h2_tls_decrypt_to_in(Conn *c, int *fatal) {
@@ -4501,7 +4514,8 @@ static void prepend_early_to_out(Conn *c) {
     c->early.len = 0;
 }
 
-static void handle_write(Conn *c) {
+static void handle_write_body(Conn *c) {
+    if (c->state != 1 && c->state != 2) return;
     if (c->state == 2) prepend_early_to_out(c);
     for (;;) {
         if (c->state == 2 && c->tls && c->entry && !c->entry->data) {
@@ -4723,6 +4737,13 @@ static void handle_write(Conn *c) {
         finish_request(c);
         return;
     }
+}
+
+static void handle_write(Conn *c) {
+    if (!c || c->write_active) return;
+    c->write_active = 1;
+    handle_write_body(c);
+    c->write_active = 0;
 }
 
 /* ---------- accept ---------- */
@@ -6916,12 +6937,17 @@ static void accept_connections(int listener_index) {
         if (c->ctl_slot != UINT32_MAX) mf_conn_set_client(c->ctl_slot, c->client);
         active_conns++;
         dl_set(c, now_ms() + (uint64_t)c->site->header_timeout * 1000u);
-        if (epoll_ctl(ep_fd, EPOLL_CTL_ADD, fd, &(struct epoll_event){
-                .events = EPOLLIN | EPOLLERR | EPOLLHUP, .data.ptr = c})) {
-            conn_close(c);
-            continue;
+        {
+            struct epoll_event aev;
+            aev.events = EPOLLIN | EPOLLERR | EPOLLHUP;
+            aev.data.ptr = c;
+            if (epoll_ctl(ep_fd, EPOLL_CTL_ADD, fd, &aev)) {
+                conn_close(c);
+                continue;
+            }
+            c->ep_ctl_done = 1;
+            c->ep_events = aev.events;
         }
-        c->ep_ctl_done = 1;
         /* Serve immediately when bytes are already waiting. */
         if (c->tls) handle_tls_progress(c, 1);
         else handle_request_bytes(c);
