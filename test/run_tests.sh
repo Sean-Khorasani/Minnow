@@ -1494,6 +1494,23 @@ else
     for grp in 1 2 3 4 5 6 7 8 9 10 11; do bad "http3 unit group #$grp (build failed)"; done
 fi
 
+# Runtime-dispatched SIMD helpers (plain-run URL scan, header-end dispatch).
+if "${CC:-cc}" -O2 -Wall -Wextra -Isrc \
+    test/test_simd.c src/http.c src/util.c src/simd.c src/header_end_x86_64.S \
+    -o "$TMP/test_simd" >$TMP/test_simd_build.log 2>&1; then
+    ok "simd unit test compiles warning-free"
+    SIMD_OUT=$("$TMP/test_simd" 2>$TMP/test_simd.err || true)
+    for grp in cpu-features-detected scan-plain-boundaries header-end-dispatcher url-decode-simd-path; do
+        case "$SIMD_OUT" in
+            *"UNIT-PASS $grp"*) ok "simd unit group $grp" ;;
+            *) bad "simd unit group $grp ($(cat $TMP/test_simd.err | head -3))" ;;
+        esac
+    done
+else
+    bad "simd unit test compiles warning-free ($(cat $TMP/test_simd_build.log | head -3))"
+    for grp in 1 2 3 4; do bad "simd unit group #$grp (build failed)"; done
+fi
+
 # Memory efficiency primitives (slab, pool, cache-line aligned calloc).
 if "${CC:-cc}" -O2 -Wall -Wextra -Isrc \
     test/test_memory.c src/slab.c src/pool.c src/util.c \
