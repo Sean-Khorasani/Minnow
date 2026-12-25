@@ -31,6 +31,14 @@ TLS/QUIC, config handling or request dispatch.
 - [x] Fuzz-lite harness (`test/fuzz_lite.c`, `make fuzz`) runs random and
       seed-mutated inputs through HTTP/1, HPACK, HTTP/2, QPACK, HTTP/3, QUIC
       codecs and recovery under ASan/UBSan.
+- [x] Performance code carries no new unbounded allocation: slab/pool
+      allocators validate sizes/alignment and overflow, aligned calloc
+      rejects non-power-of-two alignments, io_uring rings are bounded
+      (64 SQEs), async splice completions are reaped by owner pointer with
+      deferred connection free and epoll tag isolation (tag 3), and SIMD
+      header/URL scanners are runtime CPUID+XCR0 gated with scalar/SSE2
+      fallbacks. `test_memory`, `test_uring`, `test_simd` and fuzz-lite cover
+      these paths.
 
 ## 2. TLS / QUIC Transport Security
 
