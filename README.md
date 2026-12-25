@@ -425,10 +425,14 @@ dropping connections. Response templates are invalidated and gateway rate
 tables are reset so new policy takes effect immediately on existing keep-alive
 connections.
 
-Reload keeps the site count, listener set, TLS/cache policy, timing limits and
-global worker/connection limits unchanged; these require a restart. Other
-per-site settings (`root`, `index`, `server_name`, `strict_host`, routes,
-HTTP/2 settings, early hints, redirects and logging) can be changed live.
+Reload keeps the site count, listener set, cache policy, timing limits,
+global worker/connection limits and TLS policy (minimum version, tickets,
+ALPN, certificate compression) unchanged; these require a restart. TLS
+certificate, key, CRL and OCSP files are re-read into a fresh TLS context, so
+certificate rotation takes effect for new connections without a restart
+(existing TLS connections finish with the previous context). Other per-site
+settings (`root`, `index`, `server_name`, `strict_host`, routes, HTTP/2
+settings, early hints, redirects and logging) can be changed live.
 
 ### Production notes
 
