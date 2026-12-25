@@ -24,7 +24,17 @@ ptrdiff_t mf_header_end_c(const char *data, size_t len) {
 }
 
 static int token_char(unsigned char c) {
-    return isalnum(c) || strchr("!#$%&'*+-.^_`|~", c) != NULL;
+    if ((unsigned)(c - '0') <= 9u ||
+        (unsigned)((c | 32u) - 'a') <= 25u)
+        return 1;
+    switch (c) {
+    case '!': case '#': case '$': case '%': case '&': case '\'': case '*':
+    case '+': case '-': case '.': case '^': case '_': case '`': case '|':
+    case '~':
+        return 1;
+    default:
+        return 0;
+    }
 }
 
 static int slice_eq(Slice a, const char *text) {
