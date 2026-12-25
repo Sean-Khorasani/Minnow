@@ -2,6 +2,7 @@
 #define MF_RUNTIME_H
 
 #include "common.h"
+#include "gateway.h"
 #include "http.h"
 #include "util.h"
 
@@ -73,6 +74,10 @@ typedef struct {
         volatile uint64_t err_5xx;
         volatile uint64_t bytes_out;
     } sites[MF_MAX_SITES];
+    /* Shared API-gateway rate-limit state (used when workers > 1). */
+    volatile uint32_t gateway_lock;               /* protects gateway */
+    uint64_t gateway_reset_gen;                  /* last reset config gen */
+    MfGateway gateway;
     /* Connection table: spinlock-protected LIFO free list of slot indices. */
     volatile uint32_t conn_free_head;             /* index, or UINT32_MAX */
     volatile uint32_t conn_lock;                  /* spinlock for free list/counters */
@@ -102,6 +107,11 @@ int mf_ctl_init(void);
 
 /* Sets the admin socket path used by CLI verbs (client mode). */
 void mf_admin_set_path(const char *path);
+
+/* Serializes access to the shared rate-limit table in the SHM control
+ * block. No-ops when runtime control is unavailable. */
+void mf_ctl_gateway_lock(void);
+void mf_ctl_gateway_unlock(void);
 
 /* Publishes a config file path for zero-downtime reloads: stores the
  * path and bumps config_gen in the shared control block. */
