@@ -1449,6 +1449,27 @@ else
     for grp in 1 2 3 4 5 6 7 8; do bad "codec unit group #$grp (build failed)"; done
 fi
 
+# QPACK compression unit groups (RFC 9204, uses hpack N-bit string helpers).
+if "${CC:-cc}" -O2 -Wall -Wextra -Isrc \
+    test/test_qpack.c src/qpack.c src/hpack.c src/util.c \
+    -o "$TMP/test_qpack" >$TMP/test_qpack_build.log 2>&1; then
+    ok "QPACK codec unit test compiles warning-free"
+    QPACK_OUT=$("$TMP/test_qpack" 2>$TMP/test_qpack.err || true)
+    for grp in qpack-static-table qpack-nbits-string-literals \
+               qpack-rfc9204-appendix-b1 qpack-rfc9204-appendix-b2-b5 \
+               qpack-encoder-static-and-roundtrip \
+               qpack-encoder-stream-partial-feed \
+               qpack-decoder-stream-instructions qpack-error-paths; do
+        case "$QPACK_OUT" in
+            *"UNIT-PASS $grp"*) ok "qpack unit group $grp" ;;
+            *) bad "qpack unit group $grp ($(cat $TMP/test_qpack.err | head -3))" ;;
+        esac
+    done
+else
+    bad "QPACK codec unit test compiles warning-free ($(cat $TMP/test_qpack_build.log | head -3))"
+    for grp in 1 2 3 4 5 6 7 8; do bad "qpack unit group #$grp (build failed)"; done
+fi
+
 # Hand-rolled DEFLATE / zlib / gzip unit groups (independent inflate decoder).
 if "${CC:-cc}" -O2 -Wall -Wextra -Isrc \
     test/test_deflate.c src/deflate.c src/util.c \
