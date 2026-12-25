@@ -7753,10 +7753,17 @@ int mf_cfg_reload(const char *path, char *err, size_t err_len) {
          * previously cached response template on a keep-alive connection. */
         c->fast_valid = 0;
     }
-    /* Atomic swap: the struct copy lands in the same cfg.sites storage,
-     * so pointers taken above stay valid and alias the new Site
-     * objects. */
-    cfg = *nc;
+    /* Copy only the populated sites into the same cfg.sites storage so
+     * pointers taken above stay valid and alias the new Site objects.  A
+     * whole-struct assignment would also touch all 32 inline Site slots
+     * (~6.8 MiB), faulting unused pages into RSS on reload. */
+    cfg.workers = nc->workers;
+    cfg.max_connections = nc->max_connections;
+    cfg.admin_listen = nc->admin_listen;
+    memcpy(cfg.admin_path, nc->admin_path, sizeof(cfg.admin_path));
+    for (unsigned i = 0; i < old_count; i++) cfg.sites[i] = nc->sites[i];
+    cfg.site_count = nc->site_count;
+    cfg.site_implicit = nc->site_implicit;
     mf_cfg_unlock();
     cfg_free_alloc(nc);
     return 0;
