@@ -16,8 +16,8 @@ SOCK=/tmp/minnow-h2-demo-admin.sock
 HTTP_PORT=${H2_HTTP_PORT:-8096}
 HTTPS_PORT=${H2_HTTPS_PORT:-8446}
 
-if [ ! -x "$ROOT/webserver" ]; then
-    echo "building webserver..."
+if [ ! -x "$ROOT/minnow" ]; then
+    echo "building minnow..."
     make -C "$ROOT" >/dev/null
 fi
 
@@ -62,7 +62,7 @@ PYEOF
 python3 -c "import sys; p=sys.argv[1]; data=bytes((i % 251) for i in range(262144)); open(p,'wb').write(data)" \
     "$SITE/big.bin" 2>/dev/null || python3 -c "open('$SITE/big.bin','wb').write(b'Z'*262144)"
 
-cat > "$RUN_DIR/webserver.conf" <<EOF
+cat > "$RUN_DIR/minnow.conf" <<EOF
 workers 2
 max_connections 512
 admin_listen $SOCK
@@ -107,7 +107,7 @@ EOF
 fuser -k "$HTTP_PORT"/tcp "$HTTPS_PORT"/tcp >/dev/null 2>&1 || true
 sleep 0.3
 rm -f "$SOCK"
-setsid nohup "$ROOT/webserver" "$RUN_DIR/webserver.conf" >"$LOG" 2>&1 </dev/null &
+setsid nohup "$ROOT/minnow" "$RUN_DIR/minnow.conf" >"$LOG" 2>&1 </dev/null &
 
 i=0
 while [ "$i" -lt 40 ]; do
@@ -123,7 +123,7 @@ while [ "$i" -lt 40 ]; do
         echo "  gzip: curl --http2-prior-knowledge --compressed -D- -o /dev/null http://127.0.0.1:$HTTP_PORT/style.css"
         echo "  sidecar .gz: curl --http2-prior-knowledge -H 'Accept-Encoding: gzip' -D- -o /dev/null http://127.0.0.1:$HTTP_PORT/app.js"
         echo "  logs: tail -f $LOG"
-        echo "  log_level: $ROOT/webserver --admin $SOCK log_level debug"
+        echo "  log_level: $ROOT/minnow --admin $SOCK log_level debug"
         echo "  stop: fuser -k $HTTP_PORT/tcp $HTTPS_PORT/tcp"
         exit 0
     fi
