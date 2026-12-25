@@ -2328,6 +2328,34 @@ if [ "$CERTC_PASSES" -lt 5 ]; then
 fi
 fuser -k 18146/tcp 18147/tcp 18148/tcp 18149/tcp >/dev/null 2>&1 || true
 
+# --- mTLS client certificates & CRL enforcement -----------------------------
+echo
+echo "--- mTLS client certificates & CRL enforcement ---"
+MTLS_RC=0
+MTLS_OUT=$(python3 test/mtls_probe.py "$WS" 2>$TMP/mtlsprobe.err) || MTLS_RC=$?
+MTLS_PASSES=0
+MTLS_FAILS=0
+while IFS= read -r mline; do
+    case "$mline" in
+        MTLS-PASS\ *)
+            ok "mtls: ${mline#MTLS-PASS }"
+            MTLS_PASSES=$((MTLS_PASSES + 1))
+            ;;
+        MTLS-FAIL\ *)
+            bad "mtls: ${mline#MTLS-FAIL }"
+            MTLS_FAILS=$((MTLS_FAILS + 1))
+            ;;
+    esac
+done <<EOF
+$MTLS_OUT
+EOF
+if [ "$MTLS_RC" -ne 0 ] && [ "$MTLS_FAILS" -eq 0 ]; then
+    bad "mtls_probe exited rc=$MTLS_RC ($(head -2 $TMP/mtlsprobe.err))"
+fi
+if [ "$MTLS_PASSES" -lt 15 ]; then
+    bad "mtls_probe emitted too few passing checks ($MTLS_PASSES)"
+fi
+
 # --- QUIC over UDP: quic_listen, Version Negotiation, Retry, Alt-Svc ----
 echo
 echo "--- QUIC over UDP (quic_listen, Retry/VN, Alt-Svc) ---"
