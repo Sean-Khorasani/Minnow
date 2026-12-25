@@ -244,6 +244,8 @@ static const Site *pick_site(const Listener *listener, Slice host,
                              const Site *prefer);
 static int site_rejects_host(const Site *site, Slice host);
 static void handle_tls_progress(Conn *c, int can_read);
+static int setup_tls_for(const Config *conf, MfTlsContext **ctx_out,
+                          const MfTlsCapability **cap_out, int verbose);
 
 /* Deadlines normally increase (every activity extends one), so adds are the
  * O(1) append case; doubly-linked links make removal O(1) even with many
@@ -7991,17 +7993,12 @@ static int site_reload_safe(const Site *a, const Site *b) {
         a->header_timeout != b->header_timeout ||
         a->backend_timeout != b->backend_timeout)
         return 0;
-    /* TLS policy (contexts are built at startup). */
+    /* TLS policy that still requires a restart; certificate/key/CRL/OCSP
+     * files are re-read into a fresh TLS context on reload. */
     if (a->tls_min_minor != b->tls_min_minor ||
         a->tls_tickets != b->tls_tickets ||
         a->tls_cert_compression != b->tls_cert_compression ||
-        strcmp(a->tls_alpn, b->tls_alpn) ||
-        strcmp(a->tls_crl, b->tls_crl) ||
-        strcmp(a->tls_ocsp_staple, b->tls_ocsp_staple) ||
-        strcmp(a->tls_cert, b->tls_cert) ||
-        strcmp(a->tls_key, b->tls_key) ||
-        strcmp(a->tls_cert_pq, b->tls_cert_pq) ||
-        strcmp(a->tls_key_pq, b->tls_key_pq))
+        strcmp(a->tls_alpn, b->tls_alpn))
         return 0;
     return 1;
 }
@@ -8078,6 +8075,9 @@ int mf_cfg_reload(const char *path, char *err, size_t err_len) {
     char e[256];
     Site *old_base;
     unsigned old_count;
+    MfTlsContext *new_tls = NULL;
+    const MfTlsCapability *new_cap = NULL;
+    MfTlsContext *old_tls = NULL;
 
     nc = cfg_load_alloc(path, e, sizeof(e));
     if (!nc) {
@@ -8092,6 +8092,16 @@ int mf_cfg_reload(const char *path, char *err, size_t err_len) {
     }
     old_base = cfg.sites;
     old_count = cfg.site_count;
+    /* Build the replacement TLS context from the new config before touching
+     * live state; a failure leaves the running config intact. Existing
+     * connections keep the old (refcounted) context until they close. */
+    old_tls = tls_ctx;
+    if (old_tls && setup_tls_for(nc, &new_tls, &new_cap, 0)) {
+        mf_cfg_unlock();
+        cfg_free_alloc(nc);
+        snprintf(err, err_len, "TLS configuration reload failed");
+        return -1;
+    }
     /* Re-validate the live Site* pointers: keep each connection's
      * site index (identity preserved) and re-derive the pointers
      * against the current cfg.sites. (Site count is unchanged, so
@@ -8120,17 +8130,13 @@ int mf_cfg_reload(const char *path, char *err, size_t err_len) {
     cfg.site_implicit = nc->site_implicit;
     for (unsigned i = 0; i < old_count; i++) {
         if (caches) caches[i].cache_max_age = cfg.sites[i].cache_max_age;
-        if (tls_ctx) {
-            int is_def = 0;
-            unsigned k;
-            for (k = 0; k < cfg.sites[i].name_count; k++)
-                if (cfg.sites[i].names[k].is_default) { is_def = 1; break; }
-            (void)mf_tls_context_update_site_names(
-                tls_ctx, i, cfg.sites[i].names, cfg.sites[i].name_count,
-                is_def);
-        }
     }
     refresh_listener_defaults();
+    if (old_tls && new_tls) {
+        tls_ctx = new_tls;
+        tls_cap = new_cap;
+        mf_tls_context_retire(old_tls);
+    }
     mf_cfg_unlock();
     cfg_free_alloc(nc);
     return 0;
@@ -8306,16 +8312,19 @@ static void print_version(void) {
 
 /* Builds the shared TLS context before fork: per-site cert/key material,
  * context-wide floors and explicit fail-closed capability checks. */
-static int setup_tls(void) {
+static int setup_tls_for(const Config *conf, MfTlsContext **ctx_out,
+                          const MfTlsCapability **cap_out, int verbose) {
     unsigned i, j;
     int first = -1, all13 = 1, all_tickets = 1;
     int any_early = 0, early_site = -1, early_line = 0;
     char err[256];
     char crl_paths[MF_MAX_SITES][MF_PATH_LEN];
     unsigned crl_count = 0;
+    MfTlsContext *nctx = NULL;
+    const MfTlsCapability *ncap = NULL;
 
-    for (i = 0; i < cfg.site_count; i++) {
-        Site *s = &cfg.sites[i];
+    for (i = 0; i < conf->site_count; i++) {
+        const Site *s = &conf->sites[i];
         if (!s->tls_listen_count && !s->quic_listen_count) continue;
         if (first < 0) first = (int)i;
         if (s->tls_min_minor != 3) all13 = 0;
@@ -8326,13 +8335,17 @@ static int setup_tls(void) {
             early_line = s->tls_early_data_line;
         }
     }
-    if (first < 0) return 0;
+    if (first < 0) {
+        *ctx_out = NULL;
+        *cap_out = NULL;
+        return 0;
+    }
 
-    if (!mf_tls_context_create(&tls_ctx, &tls_cap) || !tls_ctx) {
+    if (!mf_tls_context_create(&nctx, &ncap) || !nctx) {
         fprintf(stderr, "tls: backend initialisation failed\n");
         return -1;
     }
-    if (mf_tls_context_set_min_version(tls_ctx, 1, all13 ? 3 : 2) != 0) {
+    if (mf_tls_context_set_min_version(nctx, 1, all13 ? 3 : 2) != 0) {
         fprintf(stderr, "tls: backend refused tls_min_version\n");
         goto fail;
     }
@@ -8343,8 +8356,8 @@ static int setup_tls(void) {
          * mbedTLS enforces the per-site list after the handshake. */
         char union_alpn[4096];
         size_t ulen = 0;
-        for (i = 0; i < cfg.site_count; i++) {
-            const Site *s = &cfg.sites[i];
+        for (i = 0; i < conf->site_count; i++) {
+            const Site *s = &conf->sites[i];
             const char *p;
             if (!s->tls_listen_count && !s->quic_listen_count) continue;
             p = s->tls_alpn;
@@ -8373,34 +8386,34 @@ static int setup_tls(void) {
             }
         }
         union_alpn[ulen] = 0;
-        if (mf_tls_context_set_alpn(tls_ctx,
+        if (mf_tls_context_set_alpn(nctx,
                                     ulen ? union_alpn : "http/1.1",
                                     err, sizeof(err)) != 0) {
             fprintf(stderr, "tls: tls_alpn: %s\n", err);
             goto fail;
         }
     }
-    if (mf_tls_context_set_tickets(tls_ctx, all_tickets) != 0) {
+    if (mf_tls_context_set_tickets(nctx, all_tickets) != 0) {
         fprintf(stderr, "tls: session tickets requested but unavailable\n");
         goto fail;
     }
     if (any_early) {
-        if (!tls_cap || !tls_cap->early_data ||
-            mf_tls_context_set_early_data(tls_ctx, 1) != 0) {
+        if (!ncap || !ncap->early_data ||
+            mf_tls_context_set_early_data(nctx, 1) != 0) {
             fprintf(stderr,
                     "tls: site %d (config line %d): tls_early_data 1 (QUIC 0-RTT) "
                     "is not supported by %s %s\n",
                     early_site, early_line,
-                    (tls_cap && tls_cap->name) ? tls_cap->name : "backend",
-                    (tls_cap && tls_cap->version) ? tls_cap->version : "?");
+                    (ncap && ncap->name) ? ncap->name : "backend",
+                    (ncap && ncap->version) ? ncap->version : "?");
             goto fail;
         }
     }
-    for (i = 0; i < cfg.site_count; i++) {
-        Site *s = &cfg.sites[i];
+    for (i = 0; i < conf->site_count; i++) {
+        const Site *s = &conf->sites[i];
         if (!s->tls_listen_count && !s->quic_listen_count) continue;
         if ((s->tls_cert_pq[0] || s->tls_key_pq[0]) &&
-            (!tls_cap || !tls_cap->mldsa)) {
+            (!ncap || !ncap->mldsa)) {
             int line = s->tls_cert_pq[0] ? s->tls_cert_pq_line
                                          : s->tls_key_pq_line;
             if (!line) line = s->tls_listen_line[0];
@@ -8408,11 +8421,11 @@ static int setup_tls(void) {
                     "tls: site %u (config line %d): tls_cert_pq/tls_key_pq "
                     "(ML-DSA) are not supported by %s %s\n",
                     i, line,
-                    (tls_cap && tls_cap->name) ? tls_cap->name : "backend",
-                    (tls_cap && tls_cap->version) ? tls_cap->version : "?");
+                    (ncap && ncap->name) ? ncap->name : "backend",
+                    (ncap && ncap->version) ? ncap->version : "?");
             goto fail;
         }
-        if (s->tls_cert_compression && (!tls_cap || !tls_cap->cert_compression)) {
+        if (s->tls_cert_compression && (!ncap || !ncap->cert_compression)) {
             int line = s->tls_cert_compression_line
                            ? s->tls_cert_compression_line
                            : s->tls_listen_line[0];
@@ -8420,8 +8433,8 @@ static int setup_tls(void) {
                     "tls: site %u (config line %d): tls_cert_compression (RFC 8879 zlib) "
                     "is not supported by %s %s (requires OpenSSL >= 4.0 built with zlib)\n",
                     i, line,
-                    (tls_cap && tls_cap->name) ? tls_cap->name : "backend",
-                    (tls_cap && tls_cap->version) ? tls_cap->version : "?");
+                    (ncap && ncap->name) ? ncap->name : "backend",
+                    (ncap && ncap->version) ? ncap->version : "?");
             goto fail;
         }
         {
@@ -8448,7 +8461,7 @@ static int setup_tls(void) {
                                                 : s->tls_listen_line[0]);
             src.alpn = s->tls_alpn;
             err[0] = 0;
-            if (mf_tls_context_add_cert(tls_ctx, &src, err, sizeof(err))) {
+            if (mf_tls_context_add_cert(nctx, &src, err, sizeof(err))) {
                 fprintf(stderr, "tls: site %u: %s\n", i, err);
                 goto fail;
             }
@@ -8463,7 +8476,7 @@ static int setup_tls(void) {
             }
             if (!seen) {
                 err[0] = 0;
-                if (mf_tls_context_add_crl(tls_ctx, s->tls_crl,
+                if (mf_tls_context_add_crl(nctx, s->tls_crl,
                                            err, sizeof(err))) {
                     fprintf(stderr, "tls: site %u: %s\n", i, err);
                     goto fail;
@@ -8477,7 +8490,7 @@ static int setup_tls(void) {
         }
         if (s->tls_ocsp_staple[0]) {
             err[0] = 0;
-            if (mf_tls_context_add_ocsp(tls_ctx, i, s->tls_ocsp_staple,
+            if (mf_tls_context_add_ocsp(nctx, i, s->tls_ocsp_staple,
                                         err, sizeof(err))) {
                 fprintf(stderr, "tls: site %u tls_ocsp_staple: %s\n",
                         i, err);
@@ -8485,24 +8498,24 @@ static int setup_tls(void) {
             }
         }
     }
-    for (i = 0; i < cfg.site_count; i++) {
-        Site *s = &cfg.sites[i];
+    for (i = 0; i < conf->site_count; i++) {
+        const Site *s = &conf->sites[i];
         if (!s->tls_listen_count && !s->quic_listen_count) continue;
         if (!s->tls_ech_key[0] && !s->tls_ech_config[0]) continue;
-        if (!tls_cap || !tls_cap->ech) {
+        if (!ncap || !ncap->ech) {
             int line = s->tls_ech_key[0] ? s->tls_ech_key_line
                                           : s->tls_ech_config_line;
             fprintf(stderr,
                     "tls: site %u (config line %d): ECH (RFC 9849) is not "
                     "supported by %s %s\n",
                     i, line,
-                    (tls_cap && tls_cap->name) ? tls_cap->name : "backend",
-                    (tls_cap && tls_cap->version) ? tls_cap->version : "?");
+                    (ncap && ncap->name) ? ncap->name : "backend",
+                    (ncap && ncap->version) ? ncap->version : "?");
             goto fail;
         }
         if (s->tls_ech_key[0]) {
             err[0] = 0;
-            if (mf_tls_context_add_ech(tls_ctx, s->tls_ech_key,
+            if (mf_tls_context_add_ech(nctx, s->tls_ech_key,
                                        err, sizeof(err))) {
                 fprintf(stderr, "tls: site %u tls_ech_key: %s\n", i, err);
                 goto fail;
@@ -8512,7 +8525,7 @@ static int setup_tls(void) {
             (!s->tls_ech_key[0] ||
              strcmp(s->tls_ech_config, s->tls_ech_key) != 0)) {
             err[0] = 0;
-            if (mf_tls_context_add_ech(tls_ctx, s->tls_ech_config,
+            if (mf_tls_context_add_ech(nctx, s->tls_ech_config,
                                        err, sizeof(err))) {
                 fprintf(stderr, "tls: site %u tls_ech_config: %s\n", i, err);
                 goto fail;
@@ -8520,29 +8533,34 @@ static int setup_tls(void) {
         }
     }
     err[0] = 0;
-    if (mf_tls_context_finalize(tls_ctx, err, sizeof(err))) {
+    if (mf_tls_context_finalize(nctx, err, sizeof(err))) {
         fprintf(stderr, "tls: %s\n", err);
         goto fail;
     }
-    fprintf(stderr, "tls: %s %s (TLS 1.2-1.3, tickets=%d, ocsp=%d, crl=%d, "
-            "pq_kex=%d, pq_auth=%d)\n",
-            (tls_cap && tls_cap->name) ? tls_cap->name : "backend",
-            (tls_cap && tls_cap->version) ? tls_cap->version : "?",
-            tls_cap ? tls_cap->tickets : 0,
-            tls_cap ? tls_cap->ocsp_stapling : 0,
-            tls_cap ? tls_cap->crl : 0,
-            tls_cap ? tls_cap->mlkem : 0,
-            tls_cap ? tls_cap->mldsa : 0);
+    if (verbose)
+        fprintf(stderr, "tls: %s %s (TLS 1.2-1.3, tickets=%d, ocsp=%d, crl=%d, "
+                "pq_kex=%d, pq_auth=%d)\n",
+                (ncap && ncap->name) ? ncap->name : "backend",
+                (ncap && ncap->version) ? ncap->version : "?",
+                ncap ? ncap->tickets : 0,
+                ncap ? ncap->ocsp_stapling : 0,
+                ncap ? ncap->crl : 0,
+                ncap ? ncap->mlkem : 0,
+                ncap ? ncap->mldsa : 0);
+    *ctx_out = nctx;
+    *cap_out = ncap;
     return 0;
 
 fail:
-    if (tls_ctx) {
-        mf_tls_context_destroy(tls_ctx);
-        tls_ctx = NULL;
-        tls_cap = NULL;
+    if (nctx) {
+        mf_tls_context_destroy(nctx);
+        nctx = NULL;
+        ncap = NULL;
     }
     return -1;
 }
+
+
 
 int main(int argc, char **argv) {
     char err[256];
@@ -8716,7 +8734,7 @@ int main(int argc, char **argv) {
     mf_log(MF_LOG_INFO, "minnow/%s starting: workers=%u max_connections=%u",
            MF_VERSION, cfg.workers, cfg.max_connections);
 
-    if (setup_tls()) return 1;
+    if (setup_tls_for(&cfg, &tls_ctx, &tls_cap, 1)) return 1;
     quic_secret_init();
 
     /* The listener table is built here (build_listeners); sockets are
