@@ -11,6 +11,7 @@
 #define BEV_WRITE 2
 #define BEV_TIMEOUT 3
 #define BEV_FLUSH 4 /* client socket became writable; drain pending bytes */
+#define BEV_RECONNECT 5 /* backend replaced its socket fd; reset epoll interest */
 
 /* Every backend struct starts with this vtable pointer; the generic
  * accessors below dispatch through it. backend_dispatch.c implements the
