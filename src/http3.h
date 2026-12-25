@@ -135,6 +135,8 @@ typedef struct {
     const char *protocol;      /* :protocol (extended CONNECT), else NULL */
     size_t protocol_len;
     int is_connect;
+    const HHeader *trailers;  /* request trailer fields, or NULL */
+    size_t trailer_count;
     const uint8_t *body;
     size_t body_len;
     uint64_t stream_id;
@@ -155,6 +157,12 @@ typedef struct {
     uint64_t body_fd_len;
 } H3Response;
 
+/* serve() return codes: H3_SERVE_OK fills *resp; H3_SERVE_DEFERRED leaves
+ * the response pending and the server later calls h3_conn_respond*(); any
+ * other nonzero value produces an internally generated 500 response. */
+#define H3_SERVE_OK        0
+#define H3_SERVE_DEFERRED  1
+
 typedef struct {
     void *arg;
     /* Queue bytes on QUIC stream `stream_id`; must copy them. fin != 0 sets
@@ -162,9 +170,13 @@ typedef struct {
     int (*send_stream)(void *arg, uint64_t stream_id,
                        const uint8_t *data, size_t len, int fin);
     /* Dispatch a fully received, validated request (or a CONNECT request
-     * immediately after its headers). Fills *resp and returns 0 on success;
-     * nonzero produces an internally generated 500 response. */
+     * immediately after its headers). Fills *resp and returns H3_SERVE_OK,
+     * H3_SERVE_DEFERRED, or another nonzero for an internal 500. */
     int (*serve)(void *arg, const H3Request *req, H3Response *resp);
+    /* Non-WebTransport CONNECT stream payloads (e.g. RFC 9220 WebSocket over
+     * HTTP/3). Called for each DATA frame payload (and fin=1 on FIN). */
+    void (*connect_data)(void *arg, uint64_t stream_id,
+                         const uint8_t *data, size_t len, int fin);
     /* WebTransport application callbacks (draft-17). */
     void (*wt_stream)(void *arg, uint64_t session_id, uint64_t stream_id,
                       int is_uni, const uint8_t *data, size_t len, int fin);
@@ -218,6 +230,26 @@ int h3_conn_send_raw(H3Conn *h3, uint64_t stream_id,
  * quarter stream ID and calls send_datagram). Returns 0 or -1. */
 int h3_conn_wt_send_datagram(H3Conn *h3, uint64_t session_id,
                              const uint8_t *data, size_t len);
+
+/* ---- asynchronous / incremental responses ---- */
+/* Complete response (HEADERS + DATA [+ FIN]) for a stream whose serve()
+ * returned H3_SERVE_DEFERRED. fin != 0 closes the response stream.
+ * Returns 0 or an H3_ERR_* code. */
+uint64_t h3_conn_respond(H3Conn *h3, uint64_t stream_id, int status,
+                         const HHeader *headers, size_t header_count,
+                         const uint8_t *body, size_t body_len, int fin);
+/* Send only response HEADERS for a deferred stream, keeping it open for
+ * subsequent h3_conn_send_data/h3_conn_send_trailers calls. */
+uint64_t h3_conn_respond_headers(H3Conn *h3, uint64_t stream_id, int status,
+                                 const HHeader *headers, size_t header_count);
+/* Send DATA frames on an open response/connect stream. fin != 0 ends the
+ * stream (an empty write with fin=1 sends only FIN). */
+uint64_t h3_conn_send_data(H3Conn *h3, uint64_t stream_id,
+                           const uint8_t *data, size_t len, int fin);
+/* Send a response trailer section (HEADERS frame without :status). */
+uint64_t h3_conn_send_trailers(H3Conn *h3, uint64_t stream_id,
+                               const HHeader *headers, size_t header_count,
+                               int fin);
 /* Send a Capsule on the WebTransport CONNECT stream as a DATA frame. */
 int h3_conn_wt_send_capsule(H3Conn *h3, uint64_t session_id,
                             uint64_t capsule_type,
