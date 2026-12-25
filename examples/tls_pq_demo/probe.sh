@@ -3,7 +3,7 @@
 # 127.0.0.1:8444 (HTTPS SNI virtual hosts, certificate algorithms, dual
 # classical/ML-DSA selection, and hybrid/raw ML-KEM key-exchange groups).
 #
-#   sh probe.sh            # classical config (webserver.conf)
+#   sh probe.sh            # classical config (minnow.conf)
 #   sh probe.sh pq         # + ML-DSA-44/65/87 dual-cert vhosts
 #
 # Needs curl plus an OpenSSL CLI; ML-KEM/ML-DSA checks use an OpenSSL >= 3.5
