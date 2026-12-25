@@ -576,9 +576,10 @@ See [`examples/README.md`](examples/README.md) for setup details.
 ## Limitations and Scope
 
 - Linux is the primary platform; request bodies are bounded by `max_body` and
-  buffered before dispatch (no streaming upload relay). One upstream connection
-  is used per proxied request; backend addresses are literal IPs without DNS
-  resolution.
+  buffered before dispatch (no streaming upload relay). Proxy upstream
+  connections are pooled per worker (up to 32 idle connections, 30 s idle
+  timeout, keep-alive reused); FastCGI still opens one connection per request.
+  Backend addresses are literal IPs without DNS resolution.
 - HTTP/3 serves static routes over the static bridge; proxy, FastCGI and
   WebSocket routes return `501`. QPACK encoding is literal-only while the
   decoder supports the full dynamic table. WebTransport follows draft-17;
