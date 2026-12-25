@@ -432,6 +432,44 @@ int main(int argc, char **argv) {
         resp_free(&r);
     }
 
+    /* More sequential request streams than the fixed per-connection slot
+     * table: finished slots must be recycled. */
+    {
+        int many_ok = 1;
+        for (int i = 0; i < 80; i++) {
+            SSL *mq = request_start(conn, "GET", "/index.html", NULL, 0,
+                                     NULL, 0);
+            Resp mr;
+            memset(&mr, 0, sizeof(mr));
+            if (!mq || request_finish(conn, mq, &mr) != 0 ||
+                mr.status != 200 || mr.blen != sizeof(INDEX_BODY) - 1) {
+                many_ok = 0;
+                if (mq) SSL_free(mq);
+                resp_free(&mr);
+                break;
+            }
+            SSL_free(mq);
+            resp_free(&mr);
+        }
+        check(many_ok, "get-80-sequential-streams");
+    }
+
+    /* Request body above the initial per-stream QUIC receive window. */
+    {
+        unsigned char *big = malloc(100000);
+        int ok = big != NULL;
+        if (ok) {
+            for (int i = 0; i < 100000; i++) big[i] = (unsigned char)(i & 0xff);
+            req = request_start(conn, "POST", "/index.html", NULL, 0, big,
+                                 100000);
+            ok = req && request_finish(conn, req, &r) == 0 && r.status == 405;
+        }
+        check(ok, "post-100k-body-flow-control");
+        if (req) SSL_free(req);
+        resp_free(&r);
+        free(big);
+    }
+
     /* Two concurrent request streams on the same QUIC connection. */
     {
         SSL *q1 = request_start(conn, "GET", "/index.html", NULL, 0, NULL, 0);
