@@ -101,9 +101,13 @@ typedef struct {
 extern MfCtl *mf_ctl;
 
 /* Creates/opens the SHM control block (called once in main before fork).
- * On success also publishes it via mf_admin_set_ctl(). Returns 0, or -1
- * (errno) — the server then runs without runtime control. */
+ * The name is namespaced by config path hash so multiple instances on one
+ * host never share or unlink each other's block. Returns 0, or -1 (errno) —
+ * the server then runs without runtime control. */
 int mf_ctl_init(void);
+
+/* Unmaps and unlinks the instance's SHM block (master exit). */
+void mf_ctl_destroy(void);
 
 /* Sets the admin socket path used by CLI verbs (client mode). */
 void mf_admin_set_path(const char *path);
