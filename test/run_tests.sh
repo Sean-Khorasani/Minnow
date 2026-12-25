@@ -2384,6 +2384,34 @@ if [ "$LOGP_PASSES" -lt 8 ]; then
     bad "logging_probe emitted too few passing checks ($LOGP_PASSES)"
 fi
 
+# --- Built-in health and Prometheus metrics endpoints -----------------------
+echo
+echo "--- Built-in health and Prometheus metrics endpoints ---"
+END_RC=0
+END_OUT=$(python3 test/endpoint_probe.py "$WS" 2>$TMP/endpointprobe.err) || END_RC=$?
+END_PASSES=0
+END_FAILS=0
+while IFS= read -r eline; do
+    case "$eline" in
+        EP-PASS\ *)
+            ok "endpoint: ${eline#EP-PASS }"
+            END_PASSES=$((END_PASSES + 1))
+            ;;
+        EP-FAIL\ *)
+            bad "endpoint: ${eline#EP-FAIL }"
+            END_FAILS=$((END_FAILS + 1))
+            ;;
+    esac
+done <<EOF
+$END_OUT
+EOF
+if [ "$END_RC" -ne 0 ] && [ "$END_FAILS" -eq 0 ]; then
+    bad "endpoint_probe exited rc=$END_RC ($(head -2 $TMP/endpointprobe.err))"
+fi
+if [ "$END_PASSES" -lt 10 ]; then
+    bad "endpoint_probe emitted too few passing checks ($END_PASSES)"
+fi
+
 # --- Privilege drop, chroot, pid file and systemd notify --------------------
 echo
 echo "--- Operational hardening: user/group, chroot, pid_file, systemd notify ---"
