@@ -54,7 +54,8 @@ static inline int backend_finished(const Backend *b) { return b->ops->finished(b
  * writable-managed and encrypts TLS connections). */
 Backend *backend_create(RouteType type, const Route *route,
                         const HttpRequest *request, const char *raw_headers,
-                        const char *client_addr, uint16_t server_port,
+                        const char *client_addr, const char *server_addr,
+                        uint16_t server_port,
                         const char *decoded_path,
                         const MfClient *client);
 
