@@ -4082,6 +4082,39 @@ static void handle_tls_progress(Conn *c, int can_read) {
     }
 }
 
+/* h2c prior-knowledge detection (RFC 9113 §3.3): recognize matching partial
+ * prefaces before HTTP/1.1 parsing. Returns 1 when the buffer was consumed
+ * (preface wait/start or invalid-preface close) and 0 to continue HTTP/1.x. */
+static int h2_prior_check(Conn *c) {
+    int pr;
+    if (c->is_h2 || !c->site->http2 || !c->site->http2_prior_knowledge)
+        return 0;
+    pr = http2_preface_partial((const uint8_t *)c->in.data, c->in.len);
+    if (pr == 0) { conn_update(c); return 1; }
+    if (pr == 1) {
+        h2_session_start(c);
+        h2_feed_from_c_in(c);
+        return 1;
+    }
+    /* Non-preface bytes: serve HTTP/1.x when the first line is a valid
+     * HTTP/1 request line, otherwise terminate the connection (RFC 9113
+     * §3.5 invalid connection preface must not get an HTTP/1 response). */
+    if (pr < 0) {
+        const char *nl = memchr(c->in.data, '\n',
+                                c->in.len ? c->in.len : 1);
+        if (nl && c->in.len >= 4) {
+            size_t linelen = (size_t)(nl - (const char *)c->in.data);
+            if (!memmem(c->in.data, linelen, " HTTP/1.", 8) &&
+                !(linelen >= 8 && memmem(c->in.data, linelen,
+                                         "HTTP/1.", 7))) {
+                conn_close(c);
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
 static void handle_request_bytes(Conn *c) {
     if (c->is_h2) {
         h2_on_client_event(c, EPOLLIN);
@@ -4091,57 +4124,38 @@ static void handle_request_bytes(Conn *c) {
         handle_tls_progress(c, 1);
         return;
     }
+    /* Parse already-buffered bytes first (pipelined keep-alive requests and
+     * the common case where accept() already read a complete request) so we
+     * avoid an extra read() + EAGAIN per request. Only fetch more data while
+     * the parser reports a partial request. */
+    if (c->in.len > 0) {
+        if (h2_prior_check(c)) return;
+        if (parse_and_dispatch(c) == 0) return;
+    }
     for (;;) {
+        ssize_t n;
         if (MF_UNLIKELY(buffer_reserve(&c->in, 16384))) {
             conn_close(c);
             return;
         }
-        {
-            ssize_t n = read(c->fd, c->in.data + c->in.len,
-                             c->in.cap - c->in.len - 1);
-            if (MF_LIKELY(n > 0)) {
-                c->in.len += (size_t)n;
-                c->in.data[c->in.len] = 0;
-                continue;
-            }
-            if (MF_UNLIKELY(n == 0)) {
-                conn_close(c); /* client vanished */
-                return;
-            }
-            if (errno == EINTR) continue;
-            if (MF_LIKELY(errno == EAGAIN || errno == EWOULDBLOCK)) break;
-            conn_close(c);
+        n = read(c->fd, c->in.data + c->in.len,
+                 c->in.cap - c->in.len - 1);
+        if (MF_LIKELY(n > 0)) {
+            c->in.len += (size_t)n;
+            c->in.data[c->in.len] = 0;
+            if (h2_prior_check(c)) return;
+            if (parse_and_dispatch(c) == 0) return;
+            continue;
+        }
+        if (MF_UNLIKELY(n == 0)) {
+            conn_close(c); /* client vanished */
             return;
         }
+        if (errno == EINTR) continue;
+        if (MF_LIKELY(errno == EAGAIN || errno == EWOULDBLOCK)) return;
+        conn_close(c);
+        return;
     }
-    /* h2c prior-knowledge detection (RFC 9113 §3.3): recognize matching
-     * partial prefaces before HTTP/1.1 parsing. */
-    if (!c->is_h2 && c->site->http2 && c->site->http2_prior_knowledge) {
-        int pr = http2_preface_partial((const uint8_t *)c->in.data, c->in.len);
-        if (pr == 0) { conn_update(c); return; }
-        if (pr == 1) {
-            h2_session_start(c);
-            h2_feed_from_c_in(c);
-            return;
-        }
-        /* Non-preface bytes: serve HTTP/1.x when the first line is a valid
-         * HTTP/1 request line, otherwise terminate the connection (RFC 9113
-         * §3.5 invalid connection preface must not get an HTTP/1 response). */
-        if (pr < 0) {
-            const char *nl = memchr(c->in.data, '\n',
-                                    c->in.len ? c->in.len : 1);
-            if (nl && c->in.len >= 4) {
-                size_t linelen = (size_t)(nl - (const char *)c->in.data);
-                if (!memmem(c->in.data, linelen, " HTTP/1.", 8) &&
-                    !(linelen >= 8 && memmem(c->in.data, linelen,
-                                             "HTTP/1.", 7))) {
-                    conn_close(c);
-                    return;
-                }
-            }
-        }
-    }
-    (void)parse_and_dispatch(c);
 }
 
 /* ---------- write pump ---------- */
