@@ -58,7 +58,7 @@ TARGET  := webserver
 CONF    := webserver.conf
 
 .PHONY: all clean test test-pq test-dsa test-codecs fuzz fuzz-libfuzzer \
-        fuzz-afl analyze test-qa bench compare run install FORCE
+        fuzz-afl analyze test-qa bench perf compare run install FORCE
 
 all: $(TARGET)
 
@@ -136,6 +136,10 @@ test-qa:
 
 bench:
 	@python3 test/bench_probe.py ./$(TARGET)
+
+PERF_ARGS ?= --requests 5000
+perf:
+	@python3 test/perf_suite.py ./$(TARGET) $(PERF_ARGS)
 
 compare:
 	@python3 test/compare_probe.py ./$(TARGET)
