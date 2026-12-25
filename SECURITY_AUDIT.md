@@ -34,20 +34,41 @@ TLS/QUIC, config handling or request dispatch.
 - [x] Performance fast paths keep safety boundaries: cache hinted lookup
       validates cache non-null, hint within the cache entry array, `!orphan`,
       exact path and revalidation deadline; response templates only hit when
-      entry/data/path-hash/etag match, keep-alive plaintext GET, no transform
-      or early-hints, and patch only the 16-byte request ID; `fake` H3 Conn is
-      excluded from template/mem_body paths; write pump has a reentrancy guard
-      and fast-send offset path; gateway in-place response rewrite recomputes
-      body source after `buffer_reserve` (fuzz-lite caught/fixed a realloc
-      UAF).
+      entry/data/path-hash/etag match, keep-alive plaintext GET, no early
+      hints, and patch only the 16-byte request ID; eligible gateway
+      header-set-only transforms (no remove/body-replace, no rule using
+      `$request_id` or rewriting `X-Request-Id`) are baked into the template
+      keyed by `api_key_id`; `fake` H3 Conn is excluded from template/mem_body
+      paths; write pump has a reentrancy guard and fast-send offset path;
+      gateway in-place response rewrite recomputes body source after
+      `buffer_reserve` (fuzz-lite caught/fixed a realloc UAF).
 - [x] Performance code carries no new unbounded allocation: slab/pool
       allocators validate sizes/alignment and overflow, aligned calloc
-      rejects non-power-of-two alignments, io_uring rings are bounded
-      (64 SQEs), async splice completions are reaped by owner pointer with
-      deferred connection free and epoll tag isolation (tag 3), and SIMD
-      header/URL scanners are runtime CPUID+XCR0 gated with scalar/SSE2
+      rejects non-power-of-two alignments, standalone io_uring wrapper rings
+      are bounded (64 SQEs; unit tested though no longer used in the server
+      data plane), large static files stream through a direct nonblocking
+      `sendfile()` loop with file offsets bounded by cached stat size, and
+      SIMD header/URL scanners are runtime CPUID+XCR0 gated with scalar/SSE2
       fallbacks. `test_memory`, `test_uring`, `test_simd` and fuzz-lite cover
       these paths.
+- [x] Runtime control-plane stability: SHM connection table uses a validated
+      spinlock-protected LIFO free list (fixed pop returning the head slot;
+      initializer covers all 4096 rows) and locked row add/delete/update/
+      snapshot paths so multi-worker churn cannot leak counters or alias live
+      connections; per-site active/request stats use atomics; connection
+      table rows are bounded (4096) and connection cleanup is verified by the
+      stability probe (`conns=0 active=0`).
+- [x] Config reload safety: reload validates the full file and unchanged
+      site/listener/worker/admin policy under a per-worker recursive config
+      lock before publishing; admin command thread reads config under the
+      lock; the config path/generation pair is published under a SHM spinlock
+      and snapshotted atomically by workers; each worker swaps its own config
+      in its data thread, re-points live connections to the same site index,
+      invalidates response templates, resets per-worker gateway rate tables,
+      and copies only the populated `Site` slots. Reload temp Config is an
+      anonymous-mmap buffer freed immediately after the swap (no stack
+      overflow risk and no retained 6.8 MiB page set); invalid/mutating
+      configs fail closed and leave the running config intact.
 
 ## 2. TLS / QUIC Transport Security
 
@@ -179,13 +200,19 @@ TLS/QUIC, config handling or request dispatch.
 - [x] Property-based testing with Hypothesis (`test/test_properties.py`).
 - [x] HTTP/2 conformance via h2spec (`test/conformance_probe.py`:
       145/145 passed, 0 failed).
-- [x] Final QA run after performance changes: 13 passed, 0 failed, 0 skipped
-      (with AFL++ on PATH), including perf-suite, fuzz-lite/libFuzzer/AFL++,
-      Hypothesis, h2spec, Valgrind, ASan/UBSan, zero-warning Clang analyzer
-      and OSV dependency scan.
+- [x] Final QA run after stability/performance changes: 15 passed, 0 failed,
+      0 skipped (OpenSSL 4.1.1, AFL++ on PATH), including perf-suite,
+      stability-probe, bench-matrix, fuzz-lite/libFuzzer/AFL++, Hypothesis,
+      h2spec, Valgrind, ASan/UBSan live+soak, zero-warning Clang analyzer and
+      OSV dependency scan.
 - [x] Memory leak / benchmark regression gates: `test/bench_regression.py`
       against `test/bench_baseline.json`; comparison script against nginx and
-      optional Caddy (`test/compare_probe.py`).
+      optional Caddy (`test/compare_probe.py`); stability probe
+      (`test/stability_probe.py`: 51/0 normal and ASan, RSS/fd/PID/conn-table
+      bounds, reload under load); Valgrind probe includes large sendfile and
+      admin reload (7/0); ASan probe includes the stability soak (5/0); broad
+      matrix and multi-server comparison in `test/bench_matrix.py` /
+      `BENCHMARKS.md`.
 - [x] Dependency vulnerability scanning against OSV
       (`test/dependency_scan.py`: mbedTLS 3.6.5, OpenSSL 4.1.1, pinned example
       Python deps reported 0 known advisories; `--offline` supported).
@@ -200,6 +227,8 @@ make clean && make TLS_BACKEND=openssl OPENSSL_PREFIX=$HOME/.local/openssl-4.1.1
 make test-codecs
 make fuzz
 make fuzz-libfuzzer
+make stability
+make bench-matrix
 make test-qa
 python3 test/bench_probe.py ./webserver
 ```
