@@ -11,6 +11,7 @@
 #include "cache.h"
 #include "common.h"
 #include "deflate.h"
+#include "gateway.h"
 #include "http.h"
 #include "http2.h"
 #include "http3.h"
@@ -137,7 +138,13 @@ struct Conn {
     int fake;               /* stack Conn used by HTTP/3 static bridge */
     char req_id[17];        /* unique request ID, empty until assigned */
     Buffer early;           /* interim 1xx responses to flush before final */
+    char api_key_id[MF_GW_NAME_LEN]; /* matched gateway API key identity */
+    Buffer gw_req_headers;  /* transformed header block for upstream */
+    int gw_req_headers_active;
+    int gw_resp_filtered;   /* response transform applied for this request */
 };
+
+static MfGateway g_gateway;
 
 static MfUring g_uring;
 static int g_uring_state; /* 0 = uninitialised, 1 = ready, -1 = unavailable */
@@ -258,6 +265,8 @@ static void conn_pipe_close(Conn *c);
 static void handle_write(Conn *c);
 static void send_error(Conn *c, int status);
 static void conn_update(Conn *c);
+static void addr_to_str(const struct sockaddr_storage *addr, char *out,
+                        size_t cap);
 
 /* Copy a request Slice into a NUL-terminated stack buffer for
  * logging (Slice values are not NUL-terminated at their end).
@@ -391,6 +400,7 @@ static void conn_close(Conn *c) {
     buffer_free(&c->in);
     buffer_free(&c->out);
     buffer_free(&c->early);
+    buffer_free(&c->gw_req_headers);
     if (active_conns) active_conns--;
     if (c->uring_inflight && g_uring_state == 1) {
         /* io_uring still references the pipe; the completion reaper will
@@ -455,6 +465,7 @@ static void dl_sweep(void) {
 static const char *status_text(int status) {
     switch (status) {
     case 400: return "Bad Request";
+    case 401: return "Unauthorized";
     case 403: return "Forbidden";
     case 404: return "Not Found";
     case 405: return "Method Not Allowed";
@@ -468,7 +479,9 @@ static const char *status_text(int status) {
     case 417: return "Expectation Failed";
     case 421: return "Misdirected Request";
     case 426: return "Upgrade Required";
+    case 429: return "Too Many Requests";
     case 431: return "Request Header Fields Too Large";
+    case 500: return "Internal Server Error";
     case 501: return "Not Implemented";
     case 502: return "Bad Gateway";
     case 503: return "Service Unavailable";
@@ -546,8 +559,146 @@ static void send_upgrade_h2(Conn *c) {
     }
 }
 
+/* ---------- API gateway helpers ---------- */
+
+static void gateway_reset_request(Conn *c) {
+    if (!c) return;
+    c->api_key_id[0] = 0;
+    c->gw_req_headers.len = 0;
+    if (c->gw_req_headers.data) c->gw_req_headers.data[0] = 0;
+    c->gw_req_headers_active = 0;
+    c->gw_resp_filtered = 0;
+}
+
+static void gateway_make_vars(const Conn *c, MfGatewayVars *v) {
+    memset(v, 0, sizeof(*v));
+    v->api_key_id = c->api_key_id;
+    v->client_ip = c->client;
+    v->request_id = c->req_id[0] ? c->req_id : "-";
+    if (c->req.method.p) {
+        v->method = c->req.method.p;
+        v->method_len = c->req.method.n;
+    }
+    if (c->path[0]) {
+        v->path = c->path;
+        v->path_len = strlen(c->path);
+    } else if (c->req.target.p) {
+        v->path = c->req.target.p;
+        v->path_len = c->req.target.n;
+    }
+}
+
+static void gateway_filter_response(Conn *c);
+
+static void send_gateway_error(Conn *c, const MfGatewayResult *res,
+                               const char *www_auth) {
+    Buffer *out = &c->out;
+    char body[384];
+    int blen;
+    const char *reqid = c->req_id[0] ? c->req_id : "-";
+    int status = res && res->status ? res->status : 401;
+    const char *err = res && res->error ? res->error : "unauthorized";
+    const char *reason = res && res->reason ? res->reason : "";
+    if (status == 429) {
+        blen = snprintf(body, sizeof(body),
+                        "{\"error\":\"%s\",\"reason\":\"%s\","
+                        "\"limit\":%u,\"retry_after\":%u}",
+                        err, reason, res ? res->limit : 0,
+                        res ? res->retry_after : 1);
+    } else {
+        blen = snprintf(body, sizeof(body),
+                        "{\"error\":\"%s\",\"reason\":\"%s\"}",
+                        err, reason);
+    }
+    if (blen < 0) blen = 0;
+    if ((size_t)blen >= sizeof(body)) blen = (int)sizeof(body) - 1;
+    buffer_free(out);
+    buffer_printf(out, "HTTP/1.1 %d %s\r\n"
+                       "Content-Type: application/json\r\n"
+                       "Content-Length: %d\r\n",
+                  status, status_text(status), blen);
+    if (www_auth)
+        buffer_printf(out, "WWW-Authenticate: %s\r\n", www_auth);
+    if (status == 429) {
+        unsigned retry = res && res->retry_after ? res->retry_after : 1;
+        buffer_printf(out,
+                      "Retry-After: %u\r\n"
+                      "X-RateLimit-Limit: %u\r\n"
+                      "X-RateLimit-Remaining: 0\r\n",
+                      retry, res ? res->limit : 0);
+    }
+    buffer_printf(out, "X-Request-Id: %s\r\nConnection: %s\r\n\r\n",
+                  reqid, c->req.keep_alive ? "keep-alive" : "close");
+    if (slice_ieq(c->req.method, "HEAD")) {
+        blen = 0; /* HEAD carries Content-Length but no body */
+    } else {
+        buffer_append(out, body, (size_t)blen);
+    }
+    c->state = 2;
+    c->ctl_status = status;
+    c->ctl_bytes = (uint64_t)blen;
+    gateway_filter_response(c);
+    dl_clear(c);
+    conn_update(c);
+}
+
+static void gateway_filter_response(Conn *c) {
+    MfGatewayVars vars;
+    if (!c || !c->site || c->gw_resp_filtered) return;
+    c->gw_resp_filtered = 1;
+    if (!mf_gateway_has_response_transform(c->site)) return;
+    gateway_make_vars(c, &vars);
+    (void)mf_gateway_filter_response(c->site, &c->out, &vars);
+}
+
+static int gateway_apply_request(Conn *c, const char *raw, size_t raw_len) {
+    MfGatewayResult res;
+    if (!c || !c->site) return 0;
+    memset(&res, 0, sizeof(res));
+    if (c->site->api_auth) {
+        if (mf_gateway_authenticate(c->site, raw, raw_len, &res)) {
+            send_gateway_error(c, &res, "ApiKey");
+            return -1;
+        }
+        snprintf(c->api_key_id, sizeof(c->api_key_id), "%s", res.api_key_id);
+    }
+    if (c->site->rate_limit_count) {
+        memset(&res, 0, sizeof(res));
+        if (mf_gateway_rate_limit(&g_gateway, c->site,
+                                  (unsigned)(c->site - cfg.sites),
+                                  c->client, c->api_key_id, now_ms(), &res)) {
+            send_gateway_error(c, &res, NULL);
+            return -1;
+        }
+    }
+    if (c->site->request_signing) {
+        memset(&res, 0, sizeof(res));
+        if (mf_gateway_check_signature(c->site, raw, raw_len,
+                                       c->req.method.p, c->req.method.n,
+                                       c->req.target.p, c->req.target.n,
+                                       c->req.body, c->req.body_len,
+                                       (uint64_t)time(NULL), &res)) {
+            send_gateway_error(c, &res, "Minnow-Signature");
+            return -1;
+        }
+    }
+    if (mf_gateway_has_request_transform(c->site)) {
+        MfGatewayVars vars;
+        gateway_make_vars(c, &vars);
+        if (mf_gateway_build_request_headers(c->site, raw, raw_len, &vars,
+                                             &c->gw_req_headers)) {
+            send_error(c, 500);
+            return -1;
+        }
+        c->gw_req_headers_active = 1;
+    }
+    return 0;
+}
+
 static void send_error(Conn *c, int status) {
     const char *text = status_text(status);
+    int is_head = slice_ieq(c->req.method, "HEAD");
+    const char *body = is_head ? "" : text;
     Buffer *out = &c->out;
     buffer_free(out);
     /* X-Request-Id for tracing: echo client-supplied ID or our generated one. */
@@ -568,7 +719,7 @@ static void send_error(Conn *c, int status) {
                                "Connection: %s\r\n\r\n%s",
                           strlen(text), alt, reqid,
                           c->req.keep_alive ? "keep-alive" : "close",
-                          text);
+                          body);
         } else if (status == 503) {
             /* Paused site (admin `pause <site>`): tell the client to back off.
              * Keep-alive connections and WebSocket tunnels survive a pause. */
@@ -581,7 +732,7 @@ static void send_error(Conn *c, int status) {
                                "Connection: %s\r\n\r\n%s",
                           strlen(text), alt, reqid,
                           c->req.keep_alive ? "keep-alive" : "close",
-                          text);
+                          body);
         } else {
             buffer_printf(out, "HTTP/1.1 %d %s\r\n"
                                "Content-Type: text/plain; charset=utf-8\r\n"
@@ -590,14 +741,15 @@ static void send_error(Conn *c, int status) {
                                "X-Request-Id: %s\r\n"
                                "Connection: %s\r\n\r\n%s",
                           status, text, strlen(text), alt, reqid,
-                          c->req.keep_alive ? "keep-alive" : "close", text);
+                          c->req.keep_alive ? "keep-alive" : "close", body);
         }
     }
     c->state = 2;
     c->closing = 0; /* queued for write; closed once flushed */
     c->ctl_status = status; /* counted once at finish_request */
-    c->ctl_bytes = strlen(text);
+    c->ctl_bytes = is_head ? 0 : strlen(text);
     dl_clear(c);
+    gateway_filter_response(c);
     conn_update(c);
 }
 
@@ -617,6 +769,7 @@ static void send_redirect(Conn *c, const char *url) {
     c->ctl_status = 301;
     c->ctl_bytes = 0;
     dl_clear(c);
+    gateway_filter_response(c);
     conn_update(c);
 }
 
@@ -1650,6 +1803,7 @@ static void ensure_req_id(Conn *c) {
 static void dispatch_request(Conn *c) {
     /* Assign a unique request ID for tracing (honors a client-supplied
      * X-Request-Id). */
+    gateway_reset_request(c);
     ensure_req_id(c);
     Slice query = {NULL, 0};
     Route *route;
@@ -1714,6 +1868,9 @@ static void dispatch_request(Conn *c) {
         send_redirect(c, c->site->redirect_url);
         return;
     }
+    /* API gateway: API key auth, rate limits, request signing and request
+     * header transformations run before routing/upstream dispatch. */
+    if (gateway_apply_request(c, c->in.data, c->req.header_len)) return;
     /* h2c Upgrade (RFC 9113 §3.2): only when h2 is enabled for this site. */
     if (c->site->http2 && !c->is_h2 && check_upgrade_h2(c)) {
         send_upgrade_h2(c);
@@ -1757,14 +1914,21 @@ static void dispatch_request(Conn *c) {
         h2_emit_early_hints(c);
     if (!route) {
         serve_static(c);
+        gateway_filter_response(c);
         return;
     }
+    {
+        const char *raw_headers = c->gw_req_headers_active
+                                      ? c->gw_req_headers.data : c->in.data;
+        HttpRequest req2 = c->req;
+        if (c->gw_req_headers_active)
+            req2.header_len = c->gw_req_headers.len;
     if (route->type == ROUTE_WS) {
         int status = 0;
         if (c->is_h2) { send_error(c, 400); conn_update(c); return; }
         size_t consumed = c->req.wire_len ? c->req.wire_len
                                             : (c->req.header_len + c->req.body_len);
-        c->ws = ws_create(route, &c->req, c->in.data, c->client,
+        c->ws = ws_create(route, &req2, raw_headers, c->client,
                           &c->client_io, &status);
         if (!c->ws) {
             send_error(c, status ? status : 502);
@@ -1785,7 +1949,7 @@ static void dispatch_request(Conn *c) {
         conn_update(c);
         return;
     }
-    c->backend = backend_create(route->type, route, &c->req, c->in.data,
+    c->backend = backend_create(route->type, route, &req2, raw_headers,
                                 c->client, actual_port, c->path,
                                 &c->client_io);
     if (!c->backend) {
@@ -1800,6 +1964,7 @@ static void dispatch_request(Conn *c) {
     dl_set(c, now_ms() + (uint64_t)c->site->backend_timeout * 1000);
     backend_update(c);
     conn_update(c);
+    }
 }
 
 /* ---------- TLS client pumps ---------- */
@@ -1983,6 +2148,7 @@ static int parse_and_dispatch(Conn *c) {
         h2_feed_from_c_in(c);
         return 0;
     }
+    gateway_reset_request(c);
     int r = http_parse(&c->req, c->in.data, c->in.len, c->site->max_header,
                        c->site->max_body);
     if (r == 1) { /* need more data: emit 100 Continue if headers complete */
@@ -2159,8 +2325,10 @@ static void h2_release_stream(Conn *c, H2Stream *st) {
 static void h2_session_destroy(H2Session *s) {
     size_t i;
     if (!s) return;
-    for (i = 0; i < s->slot_cap; i++)
-        if (s->slots[i].used) h2_stream_free_fields(&s->slots[i]);
+    if (s->slots) {
+        for (i = 0; i < s->slot_cap; i++)
+            if (s->slots[i].used) h2_stream_free_fields(&s->slots[i]);
+    }
     free(s->slots);
     if (s->fr) http2_conn_destroy(s->fr);
     buffer_free(&s->in);
@@ -3074,7 +3242,10 @@ static void h2_consume_input(Conn *c) {
                 /* Trailers section (after body headers, or tunnel close). */
                 if ((st->state != H2ST_BODY && st->state != H2ST_TUNNEL) ||
                     st->end_stream || st->refused || s->cont_stream_id != 0) {
-                    h2_stream_error(c, st, H2_ERR_PROTOCOL_ERROR);
+                    uint32_t errc = st->end_stream || st->refused
+                                        ? H2_ERR_STREAM_CLOSED
+                                        : H2_ERR_PROTOCOL_ERROR;
+                    h2_stream_error(c, st, errc);
                     break;
                 }
                 st->trailers = 1;
@@ -3176,15 +3347,19 @@ static void h2_consume_input(Conn *c) {
             s->fr->recv_connection_window -= flow_n;
             st = h2_find_stream(s, f.stream_id);
             if (!st) {
-                if (flow_n > 0) {
-                    http2_pack_window_update(&s->out, 0, flow_n);
-                    s->fr->recv_connection_window += flow_n;
-                }
                 if (f.stream_id > s->last_stream_id) {
+                    if (flow_n > 0) {
+                        http2_pack_window_update(&s->out, 0, flow_n);
+                        s->fr->recv_connection_window += flow_n;
+                    }
                     h2_send_goaway_close(c, H2_ERR_PROTOCOL_ERROR);
                     return;
                 }
-                break; /* closed stream DATA: ignore after window re-credit */
+                /* DATA on a closed stream is STREAM_CLOSED (RFC 9113
+                 * §5.1); emit the error frame before any flow-control
+                 * re-credit so the client sees the required error. */
+                h2_send_rst_raw(s, f.stream_id, H2_ERR_STREAM_CLOSED);
+                break;
             }
             if (st->is_ws) {
                 if (flow_n > (uint64_t)st->recv_window) {
@@ -3214,12 +3389,9 @@ static void h2_consume_input(Conn *c) {
                 break;
             }
             if (!st->headers_done || st->end_stream) {
-                if (flow_n > 0) {
-                    http2_pack_window_update(&s->out, 0, flow_n);
-                    s->fr->recv_connection_window += flow_n;
-                }
-                if (st->end_stream) h2_stream_error(c, st, H2_ERR_STREAM_CLOSED);
-                else h2_stream_error(c, st, H2_ERR_PROTOCOL_ERROR);
+                uint32_t errc = st->end_stream ? H2_ERR_STREAM_CLOSED
+                                               : H2_ERR_PROTOCOL_ERROR;
+                h2_stream_error(c, st, errc);
                 break;
             }
             if (flow_n > (uint64_t)st->recv_window) {
@@ -3366,8 +3538,10 @@ static void h2_start_stream_on_conn(Conn *c, H2Stream *st) {
     buffer_free(&head);
 
     {
-        int pr = http_parse(&c->req, c->in.data, c->in.len,
-                            c->site->max_header, c->site->max_body);
+        int pr;
+        gateway_reset_request(c);
+        pr = http_parse(&c->req, c->in.data, c->in.len,
+                        c->site->max_header, c->site->max_body);
         if (pr != 0) mf_log(MF_LOG_DEBUG, "h2 synth http_parse rc=%d req=[%.*s]", pr,
                             (int)c->in.len > 400 ? 400 : (int)c->in.len, c->in.data);
         c->req_id[0] = 0;
@@ -3592,15 +3766,9 @@ static void h2_run(Conn *c) {
         conn_close(c);
         return;
     }
-    if (s->goaway_peer && !s->active) {
-        if (!s->close_after_flush) {
-            http2_pack_goaway(&s->out, s->last_stream_id, H2_ERR_NO_ERROR, NULL, 0);
-            s->close_after_flush = 1;
-        }
-        if (h2_flush_socket_impl(c)) { conn_close(c); return; }
-        if (!c->closing) conn_close(c);
-        return;
-    }
+    /* After a peer GOAWAY, keep the connection open for in-flight frames
+     * (PING/WINDOW_UPDATE/trailers) and let the peer close; new streams are
+     * refused/ignored via goaway_peer in the stream allocation paths. */
 
     for (i = 0; i < s->slot_cap; i++)
         if (s->slots[i].used && s->slots[i].state == H2ST_READY)
@@ -3924,6 +4092,22 @@ static void handle_request_bytes(Conn *c) {
             h2_session_start(c);
             h2_feed_from_c_in(c);
             return;
+        }
+        /* Non-preface bytes: serve HTTP/1.x when the first line is a valid
+         * HTTP/1 request line, otherwise terminate the connection (RFC 9113
+         * §3.5 invalid connection preface must not get an HTTP/1 response). */
+        if (pr < 0) {
+            const char *nl = memchr(c->in.data, '\n',
+                                    c->in.len ? c->in.len : 1);
+            if (nl && c->in.len >= 4) {
+                size_t linelen = (size_t)(nl - (const char *)c->in.data);
+                if (!memmem(c->in.data, linelen, " HTTP/1.", 8) &&
+                    !(linelen >= 8 && memmem(c->in.data, linelen,
+                                             "HTTP/1.", 7))) {
+                    conn_close(c);
+                    return;
+                }
+            }
         }
     }
     (void)parse_and_dispatch(c);
@@ -4249,6 +4433,7 @@ static void handle_backend_done(Conn *c) {
         c->ctl_status = resp_status;
         c->ctl_bytes = body_bytes;
         maybe_gzip_upstream_response(c);
+        gateway_filter_response(c);
     } else {
         int status = backend_status(c->backend);
         send_error(c, status ? status : 502);
@@ -4471,6 +4656,10 @@ static void handle_write(Conn *c) {
                 }
                 if (!backend_client_blocked(c->backend) || c->tls)
                     conn_update(c); /* re-arm interest as needed */
+                return;
+            }
+            if (!c->backend) {
+                conn_close(c);
                 return;
             }
             int r = backend_event(c->backend, BEV_WRITE);
@@ -5343,6 +5532,8 @@ static int quic_h3_serve_bridge(void *arg, const H3Request *req,
     fc.fake = 1;                /* conn_update()/dl_clear() become no-ops */
     fc.site = site;
     fc.cache = &caches[site - cfg.sites];
+    if (ctx->c) addr_to_str(&ctx->c->peer, fc.client, sizeof(fc.client));
+    else snprintf(fc.client, sizeof(fc.client), "%s", "quic");
     fc.req.method.p = req->method; fc.req.method.n = req->method_len;
     fc.req.target.p = req->path; fc.req.target.n = req->path_len;
     fc.req.host.p = req->authority; fc.req.host.n = req->authority_len;
@@ -5396,11 +5587,33 @@ static int quic_h3_serve_bridge(void *arg, const H3Request *req,
     r = http_decode_path(fc.req.target, fc.path, sizeof(fc.path), &query);
     if (r) {
         send_error(&fc, r);
-    } else if (config_route(site, fc.path)) {
-        /* Proxied/FastCGI/WebSocket routes are not bridged onto HTTP/3 yet. */
-        send_error(&fc, 501);
     } else {
-        serve_static(&fc);
+        Buffer gwh = {0};
+        buffer_printf(&gwh, "%.*s %.*s HTTP/1.1\r\n",
+                      (int)req->method_len, req->method,
+                      (int)req->path_len, req->path);
+        for (i = 0; i < req->header_count; i++) {
+            const HHeader *h = &req->headers[i];
+            if (!h->name || !h->name_len) continue;
+            buffer_append(&gwh, h->name, h->name_len);
+            buffer_puts(&gwh, ": ");
+            if (h->value && h->value_len)
+                buffer_append(&gwh, h->value, h->value_len);
+            buffer_puts(&gwh, "\r\n");
+        }
+        buffer_puts(&gwh, "\r\n");
+        gateway_reset_request(&fc);
+        if (gateway_apply_request(&fc, gwh.data ? gwh.data : "",
+                                  gwh.len)) {
+            /* error response queued in fc.out */
+        } else if (config_route(site, fc.path)) {
+            /* Proxied/FastCGI/WebSocket routes are not bridged onto HTTP/3 yet. */
+            send_error(&fc, 501);
+        } else {
+            serve_static(&fc);
+            gateway_filter_response(&fc);
+        }
+        buffer_free(&gwh);
     }
 
     raw = fc.out.data;
@@ -5501,6 +5714,7 @@ static int quic_h3_serve_bridge(void *arg, const H3Request *req,
         memcpy(body, raw + hdrlen, body_len);
     }
     if (fc.entry) { cache_release(fc.cache, fc.entry); fc.entry = NULL; }
+    buffer_free(&fc.gw_req_headers);
     buffer_free(&fc.out);
     resp->status = status;
     resp->header_count = clen;
@@ -5509,6 +5723,7 @@ static int quic_h3_serve_bridge(void *arg, const H3Request *req,
     return 0;
 fail:
     if (fc.entry) { cache_release(fc.cache, fc.entry); fc.entry = NULL; }
+    buffer_free(&fc.gw_req_headers);
     if (resp->headers) {
         hpack_headers_free(resp->headers, clen);
         free(resp->headers);
@@ -6424,8 +6639,10 @@ static void quic_handle_datagrams(int li) {
     for (;;) {
         struct sockaddr_storage src;
         socklen_t srclen = sizeof(src);
-        ssize_t n = recvfrom(quic_listeners[li].fd, buf, sizeof(buf), 0,
-                             (struct sockaddr *)&src, &srclen);
+        ssize_t n;
+        memset(&src, 0, sizeof(src));
+        n = recvfrom(quic_listeners[li].fd, buf, sizeof(buf), 0,
+                     (struct sockaddr *)&src, &srclen);
         if (n < 0) {
             if (errno == EINTR) continue;
             break;
@@ -6615,8 +6832,10 @@ static void accept_connections(int listener_index) {
     for (;;) {
         struct sockaddr_storage addr;
         socklen_t len = sizeof(addr);
-        int fd = accept4(listen_fd, (struct sockaddr *)&addr, &len,
-                         SOCK_NONBLOCK | SOCK_CLOEXEC);
+        int fd;
+        memset(&addr, 0, sizeof(addr));
+        fd = accept4(listen_fd, (struct sockaddr *)&addr, &len,
+                     SOCK_NONBLOCK | SOCK_CLOEXEC);
         Conn *c;
         int one = 1;
         if (fd < 0) {
@@ -6809,6 +7028,7 @@ static void worker_loop(void) {
     {
         struct sockaddr_storage addr;
         socklen_t len = sizeof(addr);
+        memset(&addr, 0, sizeof(addr));
         if (!getsockname(listeners[0].fd, (struct sockaddr *)&addr, &len) &&
             addr.ss_family == AF_INET) {
             actual_port = ntohs(((struct sockaddr_in *)&addr)->sin_port);
