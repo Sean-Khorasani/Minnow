@@ -54,15 +54,15 @@ Logging is inspectable in every example, both from config and at runtime:
   `common` lines have no `-` placeholder columns; absent headers log as `""`.
 - `microservices_gateway`, `tls_pq_demo` and `zero_downtime_reload` expose an
   admin socket; target it explicitly with
-  `./webserver --admin <socket> log_level ...` / `log_format ...` (or set
+  `./minnow --admin <socket> log_level ...` / `log_format ...` (or set
   `MFWS_ADMIN=<socket>` first — without either, CLI verbs try the default
   `/tmp/mfws-admin-<uid>.sock`, which can be stale or another server's socket).
   Commands override per-site config across all workers until restart.
-  `./webserver --admin <socket> status <site>` prints resolved per-site config.
+  `./minnow --admin <socket> status <site>` prints resolved per-site config.
 - `zero_downtime_reload` switches `log_format common` → `json` via config
-  reload (`webserver-reloaded.conf`).
+  reload (`minnow-reloaded.conf`).
 
-Run `sh examples/tls_pq_demo/start.sh pq` only with a webserver built against
+Run `sh examples/tls_pq_demo/start.sh pq` only with Minnow built against
 OpenSSL ≥ 3.5 (`make clean && make TLS_BACKEND=openssl
 OPENSSL_PREFIX=$HOME/.local/openssl-4.1.1`); the default `start.sh` mode uses
 classical certificates and works on either TLS backend. `tls_pq_demo` and
