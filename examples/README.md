@@ -1,10 +1,10 @@
 # Examples
 
-Fourteen self-contained sample projects that exercise `Minnow`: seven
+Fifteen self-contained sample projects that exercise `Minnow`: seven
 backend-driven web apps, one static multi-page showcase, two HTTPS/SNI demos
-(classical and post-quantum TLS), an HTTP/2 multiplexing demo, a microservices
-API gateway, a zero-downtime reload demo, and one all-in-one config that hosts
-the app front doors from a single process. Each folder has its own README, config and run scripts; nothing
+(classical and post-quantum TLS), an HTTP/2 multiplexing demo, an RFC 9842
+dictionary-delta demo, a microservices API gateway, a zero-downtime reload demo,
+and one all-in-one config that hosts the app front doors from a single process. Each folder has its own README, config and run scripts; nothing
 depends on npm packages being installed (prebuilt frontend assets are
 included).
 
