@@ -8519,6 +8519,8 @@ static void print_usage(FILE *out, const char *prog) {
         "      --tls-features   Print TLS backend capability flags and exit\n"
         "  -c, --config FILE    Use FILE as the server configuration\n"
         "  -a, --admin SOCKET   Send a control command to SOCKET\n"
+        "  -t, --test-config    Test configuration and TLS material, then exit\n"
+        "  -T, --dump-config    Print the effective configuration and exit\n"
         "      --               End option processing\n"
         "\n"
         "Control commands:\n"
@@ -8827,6 +8829,109 @@ fail:
 
 
 
+static void config_dump_addr(const Address *a, char *out, size_t cap) {
+    char ip[INET6_ADDRSTRLEN];
+    if (a->is_unix) {
+        snprintf(out, cap, "unix:%.60s", a->path);
+        return;
+    }
+    if (a->ipv6) {
+        inet_ntop(AF_INET6, a->v6, ip, sizeof(ip));
+        snprintf(out, cap, "[%s]:%u", ip, (unsigned)a->port);
+    } else {
+        inet_ntop(AF_INET, a->v4, ip, sizeof(ip));
+        snprintf(out, cap, "%s:%u", ip, (unsigned)a->port);
+    }
+}
+
+static void dump_config(FILE *out, const Config *c) {
+    unsigned i, k;
+    fprintf(out, "workers %u;\n", c->workers);
+    fprintf(out, "max_connections %u;\n", c->max_connections);
+    if (c->admin_listen)
+        fprintf(out, "admin_listen %s;\n",
+                c->admin_path[0] ? c->admin_path : "(default)");
+    else
+        fprintf(out, "admin_listen none;\n");
+    for (i = 0; i < c->site_count; i++) {
+        const Site *s = &c->sites[i];
+        fprintf(out, "server {\n");
+        for (k = 0; k < s->listen_count; k++) {
+            char a[80];
+            config_dump_addr(&s->listen[k], a, sizeof(a));
+            fprintf(out, "    listen %s;\n", a);
+        }
+        for (k = 0; k < s->tls_listen_count; k++) {
+            char a[80];
+            config_dump_addr(&s->tls_listen[k], a, sizeof(a));
+            fprintf(out, "    tls_listen %s;\n", a);
+        }
+        for (k = 0; k < s->quic_listen_count; k++) {
+            char a[80];
+            config_dump_addr(&s->quic_listen[k], a, sizeof(a));
+            fprintf(out, "    quic_listen %s;\n", a);
+        }
+        for (k = 0; k < s->name_count; k++)
+            if (s->names[k].name[0])
+                fprintf(out, "    server_name %s%s;\n", s->names[k].name,
+                        s->names[k].is_default ? " (default_server)" : "");
+        fprintf(out, "    root %s;\n", s->root);
+        fprintf(out, "    index %s;\n", s->index);
+        fprintf(out, "    header_timeout %u;\n", s->header_timeout);
+        fprintf(out, "    body_timeout %u;\n", s->body_timeout);
+        fprintf(out, "    keepalive_timeout %u;\n", s->keepalive_timeout);
+        fprintf(out, "    send_timeout %u;\n", s->send_timeout);
+        fprintf(out, "    backend_timeout %u;\n", s->backend_timeout);
+        fprintf(out, "    max_header %zu;\n", s->max_header);
+        fprintf(out, "    max_body %zu;\n", s->max_body);
+        fprintf(out, "    max_connections %u;\n", s->max_connections);
+        fprintf(out, "    cache_size %zu;\n", s->cache_bytes);
+        fprintf(out, "    cache_file_max %zu;\n", s->cache_file_max);
+        fprintf(out, "    cache_entries %u;\n", s->cache_entries);
+        fprintf(out, "    cache_revalidate %u;\n", s->cache_revalidate);
+        fprintf(out, "    cache_max_age %u;\n", s->cache_max_age);
+        fprintf(out, "    gzip %d;\n", s->gzip ? 1 : 0);
+        fprintf(out, "    gzip_level %u;\n", s->gzip_level);
+        fprintf(out, "    gzip_min_size %zu;\n", s->gzip_min_size);
+        fprintf(out, "    gzip_max_size %zu;\n", s->gzip_max_size);
+        fprintf(out, "    precompressed %d;\n", s->precompressed ? 1 : 0);
+        fprintf(out, "    prefer_precompressed %d;\n",
+                s->prefer_precompressed ? 1 : 0);
+        fprintf(out, "    http2 %d;\n", s->http2 ? 1 : 0);
+        fprintf(out, "    http2_max_streams %u;\n", s->http2_max_streams);
+        fprintf(out, "    http2_max_header_list %zu;\n",
+                s->http2_max_header_list);
+        fprintf(out, "    http2_prior_knowledge %d;\n",
+                s->http2_prior_knowledge ? 1 : 0);
+        fprintf(out, "    early-hints %u;\n", s->early_hints ? 1 : 0);
+        if (s->redirect_url[0])
+            fprintf(out, "    redirect %s;\n", s->redirect_url);
+        fprintf(out, "    api_auth %d;\n", s->api_auth ? 1 : 0);
+        fprintf(out, "    request_signing %d;\n",
+                s->request_signing ? 1 : 0);
+        fprintf(out, "    log_level %s;\n",
+                mf_log_level_name((MfLogLevel)s->log_level));
+        fprintf(out, "    log_format %s;\n",
+                mf_log_format_name((MfLogFormat)s->log_format));
+        if (s->tls_cert[0]) fprintf(out, "    tls_cert %s;\n", s->tls_cert);
+        if (s->tls_key[0]) fprintf(out, "    tls_key %s;\n", s->tls_key);
+        fprintf(out, "    tls_min_version 1.%u;\n", s->tls_min_minor);
+        fprintf(out, "    tls_alpn %s;\n", s->tls_alpn);
+        for (k = 0; k < s->route_count; k++) {
+            const Route *rt = &s->routes[k];
+            char a[80];
+            config_dump_addr(&rt->address, a, sizeof(a));
+            fprintf(out, "    %s %s %s", rt->type == ROUTE_PROXY ? "proxy" :
+                    (rt->type == ROUTE_FASTCGI ? "fastcgi" : "ws"),
+                    rt->prefix, a);
+            if (rt->type == ROUTE_FASTCGI && rt->script[0])
+                fprintf(out, " %s", rt->script);
+            fprintf(out, ";\n");
+        }
+        fprintf(out, "}\n");
+    }
+}
+
 int main(int argc, char **argv) {
     char err[256];
     char conf_path[MF_PATH_LEN];
@@ -8837,6 +8942,7 @@ int main(int argc, char **argv) {
     const char *admin_sock = NULL;
     const char *admin_cmd = NULL;
     const char *admin_arg = NULL;
+    int test_config = 0, dump_config_out = 0;
 
     config_defaults(&cfg);
     {
@@ -8860,6 +8966,16 @@ int main(int argc, char **argv) {
                 if (!strcmp(a, "--tls-features")) {
                     print_tls_features();
                     return 0;
+                }
+                if (!strcmp(a, "-t") || !strcmp(a, "--test-config")) {
+                    test_config = 1;
+                    i++;
+                    continue;
+                }
+                if (!strcmp(a, "-T") || !strcmp(a, "--dump-config")) {
+                    dump_config_out = 1;
+                    i++;
+                    continue;
                 }
                 if (!strcmp(a, "-a") || !strcmp(a, "--admin")) {
                     if (i + 1 >= argc) {
@@ -8981,10 +9097,29 @@ int main(int argc, char **argv) {
             if (access(conf_path, R_OK) == 0) conf = conf_path;
         }
     }
+    if ((test_config || dump_config_out) && !conf) {
+        fprintf(stderr, "%s: no configuration file found\n", prog);
+        return 1;
+    }
     if (conf) snprintf(g_cfg_path, sizeof(g_cfg_path), "%s", conf);
     if (conf && config_load(conf, &cfg, err, sizeof(err))) {
         fprintf(stderr, "config error: %s\n", err);
         return 1;
+    }
+    if (test_config || dump_config_out) {
+        MfTlsContext *tctx = NULL;
+        const MfTlsCapability *tcap = NULL;
+        if (setup_tls_for(&cfg, &tctx, &tcap, 0)) {
+            fprintf(stderr, "minnow: configuration file %s test failed\n", conf);
+            return 1;
+        }
+        if (tctx) mf_tls_context_destroy(tctx);
+        if (dump_config_out) {
+            dump_config(stdout, &cfg);
+            return 0;
+        }
+        printf("minnow: configuration file %s test is successful\n", conf);
+        return 0;
     }
     if (!cfg.workers) cfg.workers = 1;
     if (!cfg.max_connections) cfg.max_connections = 10000;
