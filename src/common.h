@@ -252,6 +252,9 @@ int address_equal(const Address *a, const Address *b);
  * unchanged; live connections are re-pointed at the new site table
  * (same site index, so Site* identities are preserved). */
 int mf_cfg_reload(const char *path, char *err, size_t err_len);
+int mf_cfg_validate(const char *path, char *err, size_t err_len);
+void mf_cfg_lock(void);
+void mf_cfg_unlock(void);
 const char *mf_config_path(void);
 /* 1 if Content-Type mime (may carry "; charset=...") matches site->gzip_types. */
 int config_gzip_mime(const Site *site, const char *mime);
