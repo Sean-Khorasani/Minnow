@@ -167,6 +167,7 @@ struct Conn {
     CacheEntry *cache_hint; /* last live static entry (not pinned) */
     int sent_100_continue; /* interim 100 Continue already sent for request */
     int awaiting_request; /* idle keep-alive: next byte arms header_timeout */
+    int body_deadline_armed; /* body_timeout armed once headers are complete */
     uint64_t deadline;      /* ms, 0 = none */
     Conn *dl_next;
     Conn *dl_prev;
@@ -382,27 +383,28 @@ static void conn_close(Conn *c) {
         mf_conn_del(c->ctl_slot);
         c->ctl_slot = UINT32_MAX;
     }
-    /* Stats safety net: count any request that ends by close without a
+    /* Stats/log safety net for a request that ends by close without a
      * finish_request() (WebSocket tunnels, streamed backends, timeouts).
-     * finish_request() already counted+reset the ordinary HTTP case, so
-     * ctl_status is 0 there and this does not double-count. */
-    if (c->ctl_status) {
-        mf_stat_request(c->site - cfg.sites, c->ctl_status, c->ctl_bytes);
-        c->ctl_status = 0;
-        c->ctl_bytes = 0;
-    }
-
-    /* Log any request that was in progress but never reached finish_request
-     * (e.g. WebSocket tunnel, aborted connection, timeout). Log at INFO
-     * level; gated inside mf_log_request by the site log_level. */
-    if (c->req_id[0] && !c->ctl_status) {
-        const char *proto = c->req.minor ? "HTTP/1.1" : "HTTP/1.0";
-        mf_log_request(c->req_id, c->client,
-                       c->req.method, c->req.target, proto, 0, 0,
-                       c->req.referer, c->req.user_agent,
-                       c->site ? c->site->log_level : (unsigned)MF_LOG_INFO,
-                       c->site ? c->site->log_format
-                               : (unsigned)MF_LOG_FORMAT_COMMON);
+     * finish_request() already cleared req_id, so this runs only once. */
+    {
+        int log_status = c->ctl_status;
+        uint64_t log_bytes = c->ctl_bytes;
+        if (c->ctl_status) {
+            mf_stat_request(c->site - cfg.sites, c->ctl_status, c->ctl_bytes);
+            c->ctl_status = 0;
+            c->ctl_bytes = 0;
+        }
+        if (c->req_id[0]) {
+            const char *proto = c->req.minor ? "HTTP/1.1" : "HTTP/1.0";
+            mf_log_request(c->req_id, c->client,
+                           c->req.method, c->req.target, proto,
+                           log_status, log_bytes,
+                           c->req.referer, c->req.user_agent,
+                           c->site ? c->site->log_level
+                                   : (unsigned)MF_LOG_INFO,
+                           c->site ? c->site->log_format
+                                   : (unsigned)MF_LOG_FORMAT_COMMON);
+        }
     }
     if (c->entry) { cache_release(c->cache, c->entry); c->entry = NULL; }
     if (c->backend) { backend_destroy(c->backend); c->backend = NULL; }
@@ -2394,6 +2396,12 @@ static int parse_and_dispatch(Conn *c) {
     int r = http_parse(&c->req, c->in.data, c->in.len, c->site->max_header,
                        c->site->max_body);
     if (r == 1) { /* need more data: emit 100 Continue if headers complete */
+        if (c->req.header_len > 0 && !c->body_deadline_armed && !c->is_h2) {
+            c->body_deadline_armed = 1;
+            dl_set(c, now_ms() +
+                       (uint64_t)(c->site ? c->site->body_timeout : 60u) *
+                           1000u);
+        }
         if (c->req.expect_continue && !c->sent_100_continue &&
             !c->is_h2 && c->req.header_len > 0) {
             send_interim_100(c);
@@ -4546,6 +4554,7 @@ static int h2_prior_check(Conn *c) {
 static void arm_request_deadline(Conn *c) {
     if (!c || c->closing || !c->awaiting_request) return;
     c->awaiting_request = 0;
+    c->body_deadline_armed = 0;
     dl_set(c, now_ms() +
                (uint64_t)(c->site ? c->site->header_timeout : 15u) * 1000u);
 }
@@ -4630,6 +4639,7 @@ static void finish_request(Conn *c) {
         c->req_id[0] = 0; /* request is complete; a new one gets a new ID */
     }
     c->sent_100_continue = 0;
+    c->body_deadline_armed = 0;
 
     /* Stats: count the response bytes the client is about to receive.
      * The write pump has already drained c->out by the time this runs,
