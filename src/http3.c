@@ -344,7 +344,7 @@ static uint64_t h3_send(H3Conn *h3, uint64_t id, const uint8_t *data,
 H3Conn *h3_conn_new(const H3Callbacks *cb, const H3Settings *local_settings) {
     H3Conn *h3;
     if (!cb) return NULL;
-    h3 = calloc(1, sizeof(*h3));
+    h3 = mf_aligned_calloc(64, sizeof(*h3));
     if (!h3) return NULL;
     h3->cb = *cb;
     if (local_settings) h3->local = *local_settings;
