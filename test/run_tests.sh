@@ -1491,7 +1491,9 @@ if [ "$QUIC_BUILD_OK" -eq 1 ]; then
                quic-transport-params-roundtrip quic-transport-params-invalid-rejected \
                quic-transport-params-unknown-ignored \
                quic-transport-params-defaults-encode-empty \
-               quic-frames-roundtrip quic-frames-invalid-rejected; do
+               quic-frames-roundtrip quic-frames-invalid-rejected \
+               quic-header-parse-rfc9001-a2 quic-header-build-roundtrip \
+               quic-header-invalid-rejected quic-header-version-negotiation; do
         case "$QUIC_OUT" in
             *"UNIT-PASS $grp"*) ok "quic unit: $grp" ;;
             *) bad "quic unit: $grp ($(cat $TMP/test_quic.err | head -3))" ;;
@@ -1499,7 +1501,7 @@ if [ "$QUIC_BUILD_OK" -eq 1 ]; then
     done
 else
     bad "QUIC codec unit test compiles warning-free ($(cat $TMP/test_quic_build.log | head -3))"
-    for grp in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18; do bad "quic unit #$grp (build failed)"; done
+    for grp in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22; do bad "quic unit #$grp (build failed)"; done
 fi
 
 # QUIC v1 crypto primitives (RFC 9001 initial secrets / HKDF / AEAD / HP).
