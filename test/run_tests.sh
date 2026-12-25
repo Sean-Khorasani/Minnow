@@ -757,7 +757,7 @@ write_tls_conf "$TLS_TMP/bad/conflict.conf" \
 for feature in sct early ech; do
     case "$feature" in
         sct)   d="tls_sct";   v="$TLSDIR/alpha.crt"; pat="tls_sct (certificate transparency) is not supported" ;;
-        early) d="tls_early_data"; v="1"; pat="tls_early_data 1 is not supported" ;;
+        early) d="tls_early_data"; v="1"; pat="tls_early_data 1 requires quic_listen" ;;
         ech)   d="tls_ech_config"; v="$TLSDIR/alpha.crt"; pat="tls_ech_config (ECH) is not supported" ;;
     esac
     write_tls_conf "$TLS_TMP/bad/$feature.conf" \
@@ -1494,6 +1494,26 @@ else
     for grp in 1 2 3 4 5 6 7 8 9 10 11; do bad "http3 unit group #$grp (build failed)"; done
 fi
 
+# QUIC RFC 9002 loss detection / recovery + CUBIC unit groups.
+if "${CC:-cc}" -O2 -Wall -Wextra -Isrc \
+    test/test_quic_recovery.c src/quic_recovery.c \
+    -o "$TMP/test_quic_recovery" >$TMP/test_quic_recovery_build.log 2>&1; then
+    ok "QUIC recovery unit test compiles warning-free"
+    QREC_OUT=$("$TMP/test_quic_recovery" 2>$TMP/test_quic_recovery.err || true)
+    for grp in quic-recovery-initial-window quic-recovery-rtt-update \
+               quic-recovery-ack-and-loss quic-recovery-pto-backoff \
+               quic-recovery-cubic-loss-fast-convergence \
+               quic-recovery-discard-space quic-recovery-persistent-congestion; do
+        case "$QREC_OUT" in
+            *"UNIT-PASS $grp"*) ok "quic recovery unit: $grp" ;;
+            *) bad "quic recovery unit: $grp ($(cat $TMP/test_quic_recovery.err | head -3))" ;;
+        esac
+    done
+else
+    bad "QUIC recovery unit test compiles warning-free ($(cat $TMP/test_quic_recovery_build.log | head -3))"
+    for grp in 1 2 3 4 5 6 7; do bad "quic recovery unit #$grp (build failed)"; done
+fi
+
 # Hand-rolled DEFLATE / zlib / gzip unit groups (independent inflate decoder).
 if "${CC:-cc}" -O2 -Wall -Wextra -Isrc \
     test/test_deflate.c src/deflate.c src/util.c \
@@ -1543,7 +1563,7 @@ if [ "$QUIC_BUILD_OK" -eq 1 ]; then
                quic-crypto-reassembly quic-crypto-full-window \
                quic-stream-flow-control quic-anti-amplification \
                quic-conn-state-init quic-datagram-frame-codec \
-               quic-transport-params-datagram-reset; do
+               quic-transport-params-datagram-reset quic-ack-frame-ranges; do
         case "$QUIC_OUT" in
             *"UNIT-PASS $grp"*) ok "quic unit: $grp" ;;
             *) bad "quic unit: $grp ($(cat $TMP/test_quic.err | head -3))" ;;
@@ -1551,7 +1571,7 @@ if [ "$QUIC_BUILD_OK" -eq 1 ]; then
     done
 else
     bad "QUIC codec unit test compiles warning-free ($(cat $TMP/test_quic_build.log | head -3))"
-    for grp in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29; do bad "quic unit #$grp (build failed)"; done
+    for grp in $(seq 1 32); do bad "quic unit #$grp (build failed)"; done
 fi
 
 # QUIC v1 crypto primitives (RFC 9001 initial secrets / HKDF / AEAD / HP).
