@@ -101,6 +101,10 @@ typedef struct {
     int loaded;
     int cert_compression;
     unsigned cert_comp_line;
+    unsigned char *alpn_wire;     /* per-site ALPN preference list */
+    size_t alpn_wire_len;
+    unsigned char *ocsp_der;      /* per-site DER OCSP staple */
+    size_t ocsp_len;
 } SiteTlsMaterial;
 
 struct MfTlsContext {
@@ -119,10 +123,8 @@ struct MfTlsContext {
 #if OPENSSL_VERSION_MAJOR >= 4 && !defined(OPENSSL_NO_ECH)
     OSSL_ECHSTORE *ech_store;
 #endif
-    unsigned char *alpn_wire;   /* length-prefixed ALPN list (owned) */
+    unsigned char *alpn_wire;   /* default length-prefixed ALPN list (owned) */
     size_t alpn_wire_len;
-    unsigned char *ocsp_der;    /* DER OCSP response (owned) */
-    size_t ocsp_len;
     unsigned min_major;
     unsigned min_minor;
 };
@@ -296,13 +298,19 @@ static int sni_callback(SSL *s, int *al, void *arg) {
  * fresh copy is made per connection. */
 static int ocsp_status_callback(SSL *s, void *arg) {
     MfTlsContext *ctx = (MfTlsContext *)arg;
+    MfTlsConn *conn = (MfTlsConn *)SSL_get_app_data(s);
+    const unsigned char *der = NULL;
+    size_t len = 0;
     unsigned char *copy;
-    if (!ctx || !ctx->ocsp_der || !ctx->ocsp_len) return SSL_TLSEXT_ERR_NOACK;
-    copy = OPENSSL_malloc(ctx->ocsp_len);
+    if (!ctx || !conn || conn->site < 0 || conn->site >= MF_MAX_SITES)
+        return SSL_TLSEXT_ERR_NOACK;
+    der = ctx->site_mat[conn->site].ocsp_der;
+    len = ctx->site_mat[conn->site].ocsp_len;
+    if (!der || !len) return SSL_TLSEXT_ERR_NOACK;
+    copy = OPENSSL_malloc(len);
     if (!copy) return SSL_TLSEXT_ERR_NOACK;
-    memcpy(copy, ctx->ocsp_der, ctx->ocsp_len);
-    if (SSL_set_tlsext_status_ocsp_resp(s, (char *)copy,
-                                         (long)ctx->ocsp_len) != 1) {
+    memcpy(copy, der, len);
+    if (SSL_set_tlsext_status_ocsp_resp(s, (char *)copy, (long)len) != 1) {
         OPENSSL_free(copy);
         return SSL_TLSEXT_ERR_NOACK;
     }
@@ -505,6 +513,33 @@ fail:
     return NULL;
 }
 
+static int copy_alpn_wire(const char *protocols, unsigned char **out,
+                           size_t *out_len) {
+    size_t len, w = 0;
+    const char *p, *end;
+    unsigned char *wire;
+    *out = NULL;
+    *out_len = 0;
+    if (!protocols || !protocols[0]) return 0;
+    len = strlen(protocols);
+    wire = malloc(len + 1);
+    if (!wire) return -1;
+    p = protocols;
+    end = protocols + len;
+    while (p < end) {
+        const char *comma = memchr(p, ',', (size_t)(end - p));
+        size_t tl = comma ? (size_t)(comma - p) : (size_t)(end - p);
+        if (tl == 0 || tl > 255) { free(wire); return -1; }
+        wire[w++] = (unsigned char)tl;
+        memcpy(wire + w, p, tl);
+        w += tl;
+        p = comma ? comma + 1 : end;
+    }
+    *out = wire;
+    *out_len = w;
+    return 0;
+}
+
 int mf_tls_context_add_cert(MfTlsContext *ctx, const MfTlsCertSource *source,
                             char *error, size_t error_len) {
     SiteTlsMaterial *mat;
@@ -656,6 +691,14 @@ int mf_tls_context_add_cert(MfTlsContext *ctx, const MfTlsCertSource *source,
     mat->min_minor = (source->min_minor == 3) ? 3 : 2;
     mat->cert_compression = source->cert_compression ? 1 : 0;
     mat->cert_comp_line = source->cert_comp_line;
+    free(mat->alpn_wire);
+    if (copy_alpn_wire(source->alpn, &mat->alpn_wire,
+                        &mat->alpn_wire_len) != 0) {
+        if (error && error_len)
+            snprintf(error, error_len, "invalid ALPN list for site %u",
+                     source->site_index);
+        return -1;
+    }
     mat->loaded = 1;
     ctx->any_cert = 1;
     return 0;
@@ -683,17 +726,19 @@ int mf_tls_context_add_crl(MfTlsContext *ctx, const char *path,
             snprintf(error, error_len, "failed to stage CRL %s", path);
         return -1;
     }
+    if (ctx->crl && ctx->crl != crl) X509_CRL_free(ctx->crl);
     ctx->crl = crl;
     ctx->crl_loaded = 1;
     return 0;
 }
 
-int mf_tls_context_add_ocsp(MfTlsContext *ctx, const char *path,
+int mf_tls_context_add_ocsp(MfTlsContext *ctx, unsigned site_index,
+                            const char *path,
                             char *error, size_t error_len) {
     FILE *f;
     unsigned char *buf;
     long n;
-    if (!ctx || !path || !path[0]) {
+    if (!ctx || !path || !path[0] || site_index >= MF_MAX_SITES) {
         if (error && error_len) snprintf(error, error_len, "null context or OCSP path");
         return -1;
     }
@@ -721,9 +766,24 @@ int mf_tls_context_add_ocsp(MfTlsContext *ctx, const char *path,
         return -1;
     }
     fclose(f);
-    free(ctx->ocsp_der);
-    ctx->ocsp_der = buf;
-    ctx->ocsp_len = (size_t)n;
+    free(ctx->site_mat[site_index].ocsp_der);
+    ctx->site_mat[site_index].ocsp_der = buf;
+    ctx->site_mat[site_index].ocsp_len = (size_t)n;
+    return 0;
+}
+
+int mf_tls_context_update_site_names(MfTlsContext *ctx, unsigned site_index,
+                                     const SiteName *names,
+                                     unsigned name_count, int is_default) {
+    SiteTlsMaterial *mat;
+    unsigned k;
+    if (!ctx || site_index >= MF_MAX_SITES || !ctx->site_mat) return -1;
+    mat = &ctx->site_mat[site_index];
+    if (!mat->loaded || (!names && name_count)) return -1;
+    mat->name_count = 0;
+    for (k = 0; k < name_count && k < MF_MAX_NAMES; k++)
+        mat->names[mat->name_count++] = names[k];
+    mat->is_default = is_default ? 1 : 0;
     return 0;
 }
 
@@ -752,6 +812,11 @@ static int alpn_select_cb(SSL *s, const unsigned char **out,
     /* QUIC connections require ALPN "h3" (RFC 9001 §8.1 / HTTP/3). */
     {
         const MfTlsConn *conn = (const MfTlsConn *)SSL_get_app_data(s);
+        if (conn && conn->site >= 0 && conn->site < MF_MAX_SITES &&
+            ctx->site_mat[conn->site].alpn_wire) {
+            wire = ctx->site_mat[conn->site].alpn_wire;
+            wlen = ctx->site_mat[conn->site].alpn_wire_len;
+        }
         if (conn && conn->is_quic) {
             size_t j = 0;
             while (j < inlen) {
@@ -1189,6 +1254,8 @@ void mf_tls_context_destroy(MfTlsContext *ctx) {
                 EVP_PKEY_free(ctx->site_mat[i].pkey);
                 X509_free(ctx->site_mat[i].pq_x509);
                 EVP_PKEY_free(ctx->site_mat[i].pq_pkey);
+                free(ctx->site_mat[i].alpn_wire);
+                free(ctx->site_mat[i].ocsp_der);
             }
         }
     }
@@ -1200,7 +1267,6 @@ void mf_tls_context_destroy(MfTlsContext *ctx) {
         }
     }
     free(ctx->alpn_wire);
-    free(ctx->ocsp_der);
     if (ctx->crl) X509_CRL_free(ctx->crl);
 #if OPENSSL_VERSION_MAJOR >= 4 && !defined(OPENSSL_NO_ECH)
     if (ctx->ech_store) OSSL_ECHSTORE_free(ctx->ech_store);
