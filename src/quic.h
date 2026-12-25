@@ -252,4 +252,134 @@ int quic_header_build_long(uint8_t *out, size_t cap, int type, uint32_t version,
 int quic_header_build_short(uint8_t *out, size_t cap, const uint8_t *dcid,
                             size_t dcid_len, int pn_len);
 
+/* --- Connection / stream state machine scaffolding (RFC 9000) --- */
+
+/* Packet number spaces (RFC 9000 §12.3). */
+#define QUIC_PN_SPACE_INITIAL   0
+#define QUIC_PN_SPACE_HANDSHAKE 1
+#define QUIC_PN_SPACE_APPDATA   2
+#define QUIC_PN_SPACE_COUNT     3
+
+/* RFC 9000 §4.1: offsets are limited to 2^62 - 1. */
+#define QUIC_MAX_STREAM_OFFSET  ((1ULL << 62) - 1)
+
+/* --- CRYPTO stream reassembly (RFC 9000 §19.6) --- */
+
+#define QUIC_CRYPTO_WINDOW 4096
+
+typedef struct {
+    uint64_t offset;                        /* next expected byte offset */
+    uint8_t data[QUIC_CRYPTO_WINDOW];        /* window starting at offset */
+    uint8_t present[QUIC_CRYPTO_WINDOW];     /* 1 = byte present */
+} QuicCryptoStream;
+
+void quic_crypto_init(QuicCryptoStream *cs);
+/* Insert a CRYPTO frame payload at absolute offset. Overlaps/duplicates are
+ * merged; data already consumed is ignored. Returns 0 on success, -1 if the
+ * range exceeds the reassembly window. */
+int quic_crypto_receive(QuicCryptoStream *cs, uint64_t offset,
+                        const uint8_t *data, size_t len);
+/* Number of contiguous bytes available from cs->offset. */
+size_t quic_crypto_available(const QuicCryptoStream *cs);
+/* Copy and consume contiguous bytes; advances cs->offset. Returns copied count. */
+size_t quic_crypto_consume(QuicCryptoStream *cs, uint8_t *out, size_t cap);
+
+/* --- ACK tracking and frame generation (RFC 9000 §13.2, §19.3) --- */
+
+#define QUIC_ACK_MAX_RANGES 8
+
+typedef struct {
+    uint64_t largest;
+    int has_largest;
+    uint64_t lo[QUIC_ACK_MAX_RANGES];  /* descending, disjoint ranges */
+    uint64_t hi[QUIC_ACK_MAX_RANGES];
+    unsigned nranges;
+    int ack_needed;
+} QuicAckState;
+
+void quic_ack_init(QuicAckState *ack);
+/* Record a received packet number. Returns 1 if newly recorded, 0 if a
+ * duplicate, -1 on invalid argument. Sets ack_needed when newly recorded. */
+int quic_ack_record(QuicAckState *ack, uint64_t pn);
+/* Encode an ACK frame (type 0x02, ack_delay 0, no ECN) from recorded ranges.
+ * Returns bytes written or -1 if nothing to acknowledge / capacity. */
+int quic_ack_build_frame(const QuicAckState *ack, uint8_t *out, size_t cap);
+
+/* --- Streams and flow control (RFC 9000 §2.1, §4) --- */
+
+#define QUIC_MAX_STREAMS 32
+
+typedef struct {
+    uint64_t id;
+    int in_use;
+    int is_uni;          /* unidirectional stream */
+    int is_client;       /* client-initiated */
+    int fin_sent, fin_recv;
+    int has_rx_final;
+    uint64_t tx_offset;  /* next offset to send (send side) */
+    uint64_t tx_max;     /* peer-advertised stream credit */
+    uint64_t rx_offset;  /* largest received offset (receive side) */
+    uint64_t rx_max;     /* locally advertised stream credit */
+    uint64_t rx_final;   /* final size once FIN/RESET received */
+} QuicStream;
+
+typedef struct {
+    int is_server;
+    QuicStream streams[QUIC_MAX_STREAMS];
+    uint64_t tx_data;      /* total stream bytes sent */
+    uint64_t tx_max_data;  /* peer-advertised connection credit */
+    uint64_t rx_data;      /* total stream bytes received */
+    uint64_t rx_max_data;  /* locally advertised connection credit */
+    uint64_t tx_max_stream;/* default per-stream send credit */
+    uint64_t rx_max_stream;/* default per-stream receive credit */
+} QuicStreamSet;
+
+void quic_streams_init(QuicStreamSet *ss, int is_server,
+                       uint64_t tx_max_data, uint64_t rx_max_data,
+                       uint64_t tx_max_stream, uint64_t rx_max_stream);
+int quic_streams_is_client(uint64_t id);
+int quic_streams_is_uni(uint64_t id);
+QuicStream *quic_streams_find(QuicStreamSet *ss, uint64_t id);
+
+/* Process an incoming STREAM frame. Validates direction, final-size
+ * consistency and stream/connection flow control. On success *new_bytes
+ * receives the newly counted flow-controlled bytes. Returns 0 or -1. */
+int quic_streams_on_stream(QuicStreamSet *ss, uint64_t id, uint64_t offset,
+                           size_t len, int fin, uint64_t *new_bytes);
+/* MAX_DATA / MAX_STREAM_DATA (only increases; >2^60 rejected). */
+int quic_streams_on_max_data(QuicStreamSet *ss, uint64_t max_data);
+int quic_streams_on_max_stream_data(QuicStreamSet *ss, uint64_t id,
+                                    uint64_t max_data);
+/* RESET_STREAM: final size must be consistent and flow-control bounded. */
+int quic_streams_on_reset(QuicStreamSet *ss, uint64_t id, uint64_t final_size);
+
+/* --- Anti-amplification limit (RFC 9000 §8.1) --- */
+
+typedef struct {
+    uint64_t bytes_received;
+    uint64_t bytes_sent;
+    int address_validated;
+} QuicAntiAmplification;
+
+void quic_aa_init(QuicAntiAmplification *aa);
+/* 1 if sending len bytes keeps total sent <= 3 * received (or validated). */
+int quic_aa_can_send(const QuicAntiAmplification *aa, uint64_t len);
+void quic_aa_on_received(QuicAntiAmplification *aa, uint64_t len);
+void quic_aa_on_sent(QuicAntiAmplification *aa, uint64_t len);
+
+/* --- Aggregate connection state (scaffolding for server integration) --- */
+
+typedef struct {
+    int is_server;
+    QuicAckState ack[QUIC_PN_SPACE_COUNT];
+    QuicCryptoStream crypto[QUIC_PN_SPACE_COUNT];
+    QuicStreamSet streams;
+    QuicAntiAmplification aa;
+    uint64_t next_pn[QUIC_PN_SPACE_COUNT];
+} QuicConnState;
+
+void quic_conn_state_init(QuicConnState *cs, int is_server,
+                          uint64_t tx_max_data, uint64_t rx_max_data,
+                          uint64_t tx_max_stream, uint64_t rx_max_stream);
+
 #endif /* MF_QUIC_H */
