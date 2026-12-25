@@ -46,6 +46,7 @@
 #include <sys/wait.h>
 #include <time.h>
 #ifdef __linux__
+#include <sys/prctl.h>
 #include <sys/sendfile.h>
 #include <sys/random.h>
 #endif
@@ -5479,6 +5480,7 @@ struct QuicHs {
     uint64_t h3_error;
     QuicTxItem *tx_head, *tx_tail;
     size_t tx_bytes;
+    Buffer ctrl;            /* queued 1-RTT control frames (MAX_DATA, ...) */
     struct { uint64_t id, off; } tx_ids[64];
     size_t tx_id_count;
     QuicTransportParams peer_tp;
@@ -5489,6 +5491,7 @@ struct QuicHs {
     int spaces_discarded;
     int pending_ping[3];
     int have_app_read;
+    uint64_t max_streams_bidi; /* peer-open bidi stream limit granted so far */
 };
 
 static MfPool g_quic_sent_pool, g_quic_tx_pool, g_quic_dg_pool;
@@ -5552,6 +5555,7 @@ static void quic_hs_free(QuicHs *hs) {
     if (hs->qtls) mf_quic_tls_destroy(hs->qtls);
     if (hs->h3) h3_conn_destroy(hs->h3);
     for (i = 0; i < 4; i++) buffer_free(&hs->tx[i]);
+    buffer_free(&hs->ctrl);
     it = hs->tx_head;
     while (it) {
         QuicTxItem *next = it->next;
@@ -5670,16 +5674,22 @@ static int quic_build_local_tp(const QuicUdpConn *c, uint8_t *out, size_t cap,
 
 /* ---------- HTTP/3 server callbacks ---------- */
 
-static uint64_t quic_tx_offset_take(QuicHs *hs, uint64_t stream_id, size_t len) {
+static uint64_t quic_tx_offset_take(QuicHs *hs, uint64_t stream_id,
+                                    size_t len, int fin) {
     size_t i;
     for (i = 0; i < hs->tx_id_count; i++) {
         if (hs->tx_ids[i].id == stream_id) {
             uint64_t off = hs->tx_ids[i].off;
             if (off > UINT64_MAX - len) return UINT64_MAX;
             hs->tx_ids[i].off += len;
+            if (fin) {
+                hs->tx_ids[i] = hs->tx_ids[hs->tx_id_count - 1];
+                hs->tx_id_count--;
+            }
             return off;
         }
     }
+    if (fin) return 0; /* one-shot stream: no offset state to keep */
     if (hs->tx_id_count >= sizeof(hs->tx_ids) / sizeof(hs->tx_ids[0]))
         return UINT64_MAX;
     hs->tx_ids[hs->tx_id_count].id = stream_id;
@@ -5745,7 +5755,7 @@ static int quic_h3_send_stream(void *arg, uint64_t stream_id,
         return -1;
     it = quic_tx_item_alloc();
     if (!it) return -1;
-    off = quic_tx_offset_take(hs, stream_id, len);
+    off = quic_tx_offset_take(hs, stream_id, len, fin);
     if (off == UINT64_MAX) { quic_tx_item_free(it); return -1; }
     if (len) {
         it->base = malloc(len);
@@ -6155,10 +6165,12 @@ static QuicHs *quic_hs_create(int li, QuicUdpConn *c, const QuicHeader *h) {
     for (i = 0; i < 4; i++) quic_crypto_init(&hs->rx[i]);
     for (i = 0; i < 3; i++) quic_ack_init(&hs->ack[i]);
     quic_streams_init(&hs->streams, 1, 4u * 1024u * 1024u,
-                      1024u * 1024u, 256u * 1024u, 256u * 1024u);
+                      64u * 1024u * 1024u, 1024u * 1024u,
+                      4u * 1024u * 1024u);
     hs->h3ctx.hs = hs;
     hs->h3ctx.c = c;
     hs->h3ctx.li = li;
+    hs->max_streams_bidi = 64;
     {
         QuicRecoveryCallbacks rcb;
         rcb.arg = hs;
@@ -6222,6 +6234,36 @@ static QuicHs *quic_hs_create(int li, QuicUdpConn *c, const QuicHeader *h) {
 static int quic_space_for_level(int level) {
     return level == MF_QUIC_ENC_INITIAL ? 0
          : (level == MF_QUIC_ENC_HANDSHAKE ? 1 : 2);
+}
+
+/* Replenish QUIC receive flow-control credit after H3 consumed `n` bytes.
+ * Frames are queued for the next 1-RTT packet; the small ctrl buffer is
+ * bounded so a burst cannot delay real stream output. */
+static void quic_grant_stream_credit(QuicHs *hs, uint64_t stream_id,
+                                     uint64_t n) {
+    QuicStream *st;
+    uint8_t buf[32];
+    int len;
+    if (!hs || !n) return;
+    if (hs->ctrl.len > 1024) return;
+    st = quic_streams_find(&hs->streams, stream_id);
+    if (hs->ctrl.len > 900) return;
+    if (st) {
+        if (st->rx_max > UINT64_MAX - n) return;
+        st->rx_max += n;
+        len = quic_frame_encode_max_stream_data(buf, sizeof(buf), stream_id,
+                                               st->rx_max);
+        if (len > 0 && buffer_append(&hs->ctrl, buf, (size_t)len) != 0) {
+            hs->failed = 1;
+            return;
+        }
+    }
+    if (hs->streams.rx_max_data > UINT64_MAX - n) return;
+    hs->streams.rx_max_data += n;
+    len = quic_frame_encode_max_data(buf, sizeof(buf),
+                                     hs->streams.rx_max_data);
+    if (len > 0 && buffer_append(&hs->ctrl, buf, (size_t)len) != 0)
+        hs->failed = 1;
 }
 
 /* Decrypt one protected packet at `level` and feed any CRYPTO frames into the
@@ -6291,6 +6333,11 @@ static int quic_hs_on_packet(QuicHs *hs, const uint8_t *pkt, size_t pkt_len,
                     level == MF_QUIC_ENC_EARLY) &&
                    (f.type & 0xf8u) == QUIC_FRAME_STREAM) {
             uint64_t nb = 0;
+            int was_fin = 0;
+            {
+                QuicStream *pre = quic_streams_find(&hs->streams, f.stream_id);
+                if (pre) was_fin = pre->fin_recv;
+            }
             if (quic_streams_on_stream(&hs->streams, f.stream_id, f.offset,
                                        f.data_len, f.fin, &nb) != 0) {
                 hs->failed = 1;
@@ -6300,6 +6347,25 @@ static int quic_hs_on_packet(QuicHs *hs, const uint8_t *pkt, size_t pkt_len,
                 uint64_t he = h3_conn_on_stream(hs->h3, f.stream_id, f.offset,
                                                 f.data, f.data_len, f.fin);
                 if (he) { hs->h3_error = he; break; }
+            }
+            if (nb) quic_grant_stream_credit(hs, f.stream_id, nb);
+            if (f.fin && !was_fin && (f.stream_id & 3u) == 0 &&
+                hs->ctrl.len <= 900) {
+                /* Grant one more client-initiated bidirectional stream as
+                 * streams complete (the QUIC stream table recycles slots). */
+                uint8_t fbuf[16];
+                size_t o = 0;
+                int n1, n2;
+                hs->max_streams_bidi++;
+                n1 = quic_varint_encode(fbuf, sizeof(fbuf),
+                                        QUIC_FRAME_MAX_STREAMS_BIDI);
+                n2 = n1 > 0 ? quic_varint_encode(fbuf + n1,
+                                                 sizeof(fbuf) - (size_t)n1,
+                                                 hs->max_streams_bidi) : -1;
+                if (n1 > 0 && n2 > 0 &&
+                    buffer_append(&hs->ctrl, fbuf, (size_t)(n1 + n2)) != 0)
+                    hs->failed = 1;
+                (void)o;
             }
         } else if ((level == MF_QUIC_ENC_APPDATA ||
                     level == MF_QUIC_ENC_EARLY) &&
@@ -6513,6 +6579,12 @@ static int quic_hs_build_packet(QuicUdpConn *c, QuicHs *hs, int level, int space
             }
         }
     }
+    if (level == MF_QUIC_ENC_APPDATA && hs->ctrl.len &&
+        plen + hs->ctrl.len <= payload_cap) {
+        memcpy(payload + plen, hs->ctrl.data, hs->ctrl.len);
+        plen += hs->ctrl.len;
+        hs->ctrl.len = 0;
+    }
     if (level == MF_QUIC_ENC_APPDATA) {
         while (hs->tx_head && plen < payload_cap) {
             QuicTxItem *it = hs->tx_head;
@@ -6699,7 +6771,7 @@ static void quic_hs_flush(int li, QuicUdpConn *c, QuicHs *hs) {
             quic_aa_on_sent(&c->aa, plen);
             hs->ack[2].ack_needed = 0;
             if (!hs->tx_head && !hs->dg_head && !hs->send_handshake_done &&
-                hs->tx[MF_QUIC_ENC_APPDATA].len == 0)
+                hs->tx[MF_QUIC_ENC_APPDATA].len == 0 && hs->ctrl.len == 0)
                 break;
         }
     }
@@ -7296,15 +7368,36 @@ static void handle_backend_events(Conn *c, uint32_t evts) {
 
 static void worker_loop(void);
 
+static pid_t spawn_worker(void) {
+    pid_t master = getpid();
+    pid_t pid = fork();
+    if (pid == 0) {
+#ifdef __linux__
+        /* If the master disappears, do not linger as an orphaned listener. */
+        prctl(PR_SET_PDEATHSIG, SIGTERM);
+#endif
+        if (getppid() != master) _exit(0);
+        worker_loop();
+        _exit(0);
+    }
+    return pid;
+}
+
 static int run_master(void) {
     pid_t children[MF_CTL_MAX_WORKERS];
     unsigned nchildren = 0, i;
+    /* Bind listening sockets once in the master and share them with every
+     * worker (inherited descriptors). Workers register the same fds with
+     * EPOLLEXCLUSIVE, and tools that stop a listener by port also find the
+     * master. */
+    for (i = 0; i < listener_count; i++) {
+        listeners[i].fd = make_listener(&listeners[i].address);
+        listeners[i].max_conns = cfg.max_connections;
+    }
+    for (i = 0; i < quic_listener_count; i++)
+        quic_listeners[i].fd = make_quic_listener(&quic_listeners[i].address);
     for (i = 0; i < cfg.workers; i++) {
-        pid_t pid = fork();
-        if (pid == 0) {
-            worker_loop();
-            return 0;
-        }
+        pid_t pid = spawn_worker();
         if (pid < 0) break;
         children[nchildren++] = pid;
     }
@@ -7331,11 +7424,7 @@ static int run_master(void) {
                (long)pid, status);
         usleep(100000); /* avoid a tight restart loop on persistent failure */
         {
-            pid_t np = fork();
-            if (np == 0) {
-                worker_loop();
-                return 0;
-            }
+            pid_t np = spawn_worker();
             if (np > 0) {
                 children[nchildren++] = np;
             } else {
@@ -7367,6 +7456,12 @@ static int run_master(void) {
             waitpid(children[i], NULL, 0);
         }
     }
+    for (i = 0; i < listener_count; i++) {
+        if (listeners[i].fd >= 0) close(listeners[i].fd);
+    }
+    for (i = 0; i < quic_listener_count; i++) {
+        if (quic_listeners[i].fd >= 0) close(quic_listeners[i].fd);
+    }
     if (admin_fd >= 0) { close(admin_fd); admin_fd = -1; }
     if (admin_socket_path[0]) unlink(admin_socket_path);
     return 0;
@@ -7394,36 +7489,38 @@ static void worker_loop(void) {
      * before fork; each worker runs its own epoll thread on it, so the
      * worker's data-plane tag scheme stays untouched. */
     if (admin_fd >= 0) mf_admin_thread_start();
-    build_listeners();
+    /* Listening sockets were bound once by the master and inherited. */
     for (li = 0; li < listener_count; li++) {
-        listeners[li].fd = make_listener(&listeners[li].address);
-        listeners[li].max_conns = cfg.max_connections;
-        {
-            struct epoll_event ev;
-            memset(&ev, 0, sizeof(ev));
-            ev.events = EPOLLIN;
-            ev.data.ptr = (void *)((uintptr_t)((listeners[li].fd << 8) | 2));
+        struct epoll_event ev;
+        if (listeners[li].fd < 0) {
+            fprintf(stderr, "listener %u was not initialized\n", li);
+            exit(1);
+        }
+        memset(&ev, 0, sizeof(ev));
+        ev.events = EPOLLIN;
+        ev.data.ptr = (void *)((uintptr_t)((listeners[li].fd << 8) | 2));
 #ifdef EPOLLEXCLUSIVE
-            ev.events |= EPOLLEXCLUSIVE;
+        ev.events |= EPOLLEXCLUSIVE;
 #endif
-            if (epoll_ctl(ep_fd, EPOLL_CTL_ADD, listeners[li].fd, &ev)) {
+        if (epoll_ctl(ep_fd, EPOLL_CTL_ADD, listeners[li].fd, &ev)) {
 #ifdef EPOLLEXCLUSIVE
-                ev.events &= ~(unsigned)EPOLLEXCLUSIVE;
-                if (epoll_ctl(ep_fd, EPOLL_CTL_ADD, listeners[li].fd, &ev)) {
-                    perror("epoll_ctl listen");
-                    exit(1);
-                }
-#else
+            ev.events &= ~(unsigned)EPOLLEXCLUSIVE;
+            if (epoll_ctl(ep_fd, EPOLL_CTL_ADD, listeners[li].fd, &ev)) {
                 perror("epoll_ctl listen");
                 exit(1);
-#endif
             }
+#else
+            perror("epoll_ctl listen");
+            exit(1);
+#endif
         }
     }
-    build_quic_listeners();
     for (li = 0; li < quic_listener_count; li++) {
         struct epoll_event qev;
-        quic_listeners[li].fd = make_quic_listener(&quic_listeners[li].address);
+        if (quic_listeners[li].fd < 0) {
+            fprintf(stderr, "QUIC listener %u was not initialized\n", li);
+            exit(1);
+        }
         memset(&qev, 0, sizeof(qev));
         qev.events = EPOLLIN;
         qev.data.ptr = (void *)((uintptr_t)((quic_listeners[li].fd << 8) | 6));
