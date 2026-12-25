@@ -174,6 +174,7 @@ def main():
     ap.add_argument('--compare', default='')
     ap.add_argument('--no-syscalls', action='store_true')
     ap.add_argument('--no-probe', action='store_true')
+    ap.add_argument('--workers', type=int, default=1)
     args = ap.parse_args()
     ws = os.path.abspath(args.binary)
     if not os.path.isfile(ws):
@@ -187,11 +188,13 @@ def main():
     os.makedirs(root)
     with open(os.path.join(root, 'index.html'), 'wb') as f:
         f.write(b'x' * 1024)
+    with open(os.path.join(root, 'medium.bin'), 'wb') as f:
+        f.write(os.urandom(64 * 1024))
     with open(os.path.join(root, 'large.bin'), 'wb') as f:
         f.write(os.urandom(1024 * 1024))
     conf = os.path.join(tmp, 'perf.conf')
     with open(conf, 'w') as f:
-        f.write('''workers 1
+        f.write('''workers %d
 admin_listen none
 server {
     listen 127.0.0.1:%d
@@ -207,8 +210,8 @@ server {
     rate_limit 10000000 60 api_key
     response_header_set X-Perf-Key $api_key_id
 }
-''' % (PORT, root, GW_PORT, root))
-    results = {'git': subprocess.run(
+''' % (args.workers, PORT, root, GW_PORT, root))
+    results = {'workers': args.workers, 'git': subprocess.run(
         ['git', '-C', ROOT, 'rev-parse', '--short', 'HEAD'],
         stdout=subprocess.PIPE, text=True).stdout.strip() or 'unknown'}
     logpath = os.path.join(tmp, 'server.log')
@@ -278,6 +281,18 @@ server {
         results['churn_mean_ms'] = med3(msc)
         ok('churn c20 rps=%.0f mean_ms=%.3f' %
            (results['churn_rps'], results['churn_mean_ms']))
+
+        # medium 64 KiB cached file (writev zero-copy path)
+        rpsm, msm = [], []
+        for _ in range(2):
+            r, m = run_ab(PORT, '/medium.bin', n=min(2000, n_small), c=20)
+            rpsm.append(r)
+            msm.append(m)
+        results['medium_rps'] = med3(rpsm)
+        results['medium_mib_s'] = results['medium_rps'] * 64.0 / 1024.0
+        results['medium_mean_ms'] = med3(msm)
+        ok('medium-64KiB c20 rps=%.0f MiB/s=%.1f' %
+           (results['medium_rps'], results['medium_mib_s']))
 
         # large file (1 MiB) streaming path
         rpsl, msl = [], []
