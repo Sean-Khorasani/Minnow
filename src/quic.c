@@ -1374,22 +1374,37 @@ QuicStream *quic_streams_find(QuicStreamSet *ss, uint64_t id) {
 
 static QuicStream *stream_get(QuicStreamSet *ss, uint64_t id) {
     QuicStream *s = quic_streams_find(ss, id);
-    unsigned i;
+    unsigned i, victim = UINT32_MAX;
     if (s) return s;
     for (i = 0; i < QUIC_MAX_STREAMS; i++) {
         if (!ss->streams[i].in_use) {
-            s = &ss->streams[i];
-            memset(s, 0, sizeof(*s));
-            s->id = id;
-            s->in_use = 1;
-            s->is_uni = quic_streams_is_uni(id);
-            s->is_client = quic_streams_is_client(id);
-            s->tx_max = ss->tx_max_stream;
-            s->rx_max = ss->rx_max_stream;
-            return s;
+            victim = i;
+            break;
+        }
+        if (victim == UINT32_MAX && ss->streams[i].has_rx_final &&
+            ss->streams[i].fin_recv)
+            victim = i;
+    }
+    if (victim == UINT32_MAX) {
+        /* Reclaim the oldest finalized stream so long-lived HTTP/3
+         * connections are not capped at 64 total request streams. */
+        for (i = 0; i < QUIC_MAX_STREAMS; i++) {
+            if (ss->streams[i].has_rx_final && ss->streams[i].fin_recv) {
+                victim = i;
+                break;
+            }
         }
     }
-    return NULL; /* stream table full */
+    if (victim == UINT32_MAX) return NULL; /* stream table full */
+    s = &ss->streams[victim];
+    memset(s, 0, sizeof(*s));
+    s->id = id;
+    s->in_use = 1;
+    s->is_uni = quic_streams_is_uni(id);
+    s->is_client = quic_streams_is_client(id);
+    s->tx_max = ss->tx_max_stream;
+    s->rx_max = ss->rx_max_stream;
+    return s;
 }
 
 int quic_streams_on_stream(QuicStreamSet *ss, uint64_t id, uint64_t offset,
