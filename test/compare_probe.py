@@ -6,7 +6,7 @@ HTTP/1.1 keep-alive throughput with `ab` (`-k -n requests -c concurrency`).
 Prints COMPARE-PASS/COMPARE-SKIP/COMPARE-RESULT lines; exits nonzero if a
 selected server fails to start or benchmark.
 
-Usage: python3 test/compare_probe.py ./webserver [--requests N] [--concurrency C]
+Usage: python3 test/compare_probe.py ./minnow [--requests N] [--concurrency C]
 """
 import argparse
 import os
@@ -204,7 +204,7 @@ def bench_caddy(root, port, n, c, tmp):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument('binary', nargs='?', default='./webserver')
+    ap.add_argument('binary', nargs='?', default='./minnow')
     ap.add_argument('--requests', type=int, default=2000)
     ap.add_argument('--concurrency', type=int, default=20)
     ap.add_argument('--minnow-port', type=int, default=18210)
