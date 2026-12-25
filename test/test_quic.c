@@ -395,6 +395,176 @@ static void test_frames(void) {
     }
 }
 
+
+static void test_header_parse_rfc9001_a2(void) {
+    /* RFC 9001 A.2 unprotected header:
+     * c3 00000001 08 8394c8f03e515708 00 00 449e 00000002
+     * length field 0x449e = 1182; full packet is 18 + 1182 = 1200 bytes. */
+    static const uint8_t hdr[] = {
+        0xc3, 0x00,0x00,0x00,0x01, 0x08,
+        0x83,0x94,0xc8,0xf0,0x3e,0x51,0x57,0x08,
+        0x00, 0x00, 0x44, 0x9e
+    };
+    static const uint8_t dcid[8] = {0x83,0x94,0xc8,0xf0,0x3e,0x51,0x57,0x08};
+    uint8_t packet[1200];
+    QuicHeader h;
+    int ok = 1;
+    memset(packet, 0, sizeof(packet));
+    memcpy(packet, hdr, sizeof(hdr));
+    if (quic_header_parse(packet, sizeof(packet), 0, &h) != 0) { check(0, "quic-header-parse-rfc9001-a2"); return; }
+    if (!h.is_long || h.packet_type != QUIC_PKT_INITIAL || h.version != 1) ok = 0;
+    if (h.dcid_len != 8 || memcmp(h.dcid, dcid, 8) != 0) ok = 0;
+    if (h.scid_len != 0) ok = 0;
+    if (h.token_len != 0 || h.token != NULL) ok = 0;
+    if (h.length != 1182) ok = 0;
+    if (h.header_len != 18 || h.pn_offset != 18) ok = 0;
+    if (quic_pn_len_from_first_byte(h.first_byte) != 4) ok = 0;
+    check(ok, "quic-header-parse-rfc9001-a2");
+}
+
+static void test_header_build_roundtrip(void) {
+    static const uint8_t dcid[8] = {1,2,3,4,5,6,7,8};
+    static const uint8_t scid[2] = {9,10};
+    static const uint8_t tok[3] = {0xaa, 0xbb, 0xcc};
+    uint8_t buf[256], packet[128];
+    QuicHeader h;
+    int n, ok = 1;
+
+    /* Initial with token, pn_len 4, length 40.
+     * parse() checks length <= len - header_len, so append payload bytes. */
+    n = quic_header_build_long(buf, sizeof(buf), QUIC_PKT_INITIAL, 1,
+                               dcid, 8, scid, 2, tok, 3, 40, 4);
+    if (n <= 0 || buf[0] != 0xc3) ok = 0;
+    memcpy(packet, buf, (size_t)n);
+    memset(packet + n, 0, 40);
+    if (quic_header_parse(packet, (size_t)n + 40, 0, &h) != 0) ok = 0;
+    else {
+        if (!h.is_long || h.packet_type != QUIC_PKT_INITIAL || h.version != 1) ok = 0;
+        if (h.dcid_len != 8 || memcmp(h.dcid, dcid, 8) != 0) ok = 0;
+        if (h.scid_len != 2 || memcmp(h.scid, scid, 2) != 0) ok = 0;
+        if (h.token_len != 3 || memcmp(h.token, tok, 3) != 0) ok = 0;
+        if (h.length != 40) ok = 0;
+        if (h.header_len != (size_t)n) ok = 0;
+        if (quic_pn_len_from_first_byte(h.first_byte) != 4) ok = 0;
+    }
+
+    /* Handshake, no token, pn_len 2 -> first byte 0xc0|0x20|0x01 = 0xe1 */
+    n = quic_header_build_long(buf, sizeof(buf), QUIC_PKT_HANDSHAKE, 1,
+                               dcid, 8, scid, 2, NULL, 0, 20, 2);
+    if (n <= 0 || buf[0] != 0xe1) ok = 0;
+    memcpy(packet, buf, (size_t)n);
+    memset(packet + n, 0, 20);
+    if (quic_header_parse(packet, (size_t)n + 20, 0, &h) != 0) ok = 0;
+    else {
+        if (h.packet_type != QUIC_PKT_HANDSHAKE || h.token_len != 0) ok = 0;
+        if (h.length != 20 || quic_pn_len_from_first_byte(h.first_byte) != 2) ok = 0;
+    }
+
+    /* 0-RTT, pn_len 1 -> first byte 0xc0|0x10|0x00 = 0xd0 */
+    n = quic_header_build_long(buf, sizeof(buf), QUIC_PKT_0RTT, 1,
+                               dcid, 8, scid, 2, NULL, 0, 16, 1);
+    if (n <= 0 || buf[0] != 0xd0) ok = 0;
+    memcpy(packet, buf, (size_t)n);
+    memset(packet + n, 0, 16);
+    if (quic_header_parse(packet, (size_t)n + 16, 0, &h) != 0) ok = 0;
+    else if (h.packet_type != QUIC_PKT_0RTT || h.length != 16) ok = 0;
+
+    /* Retry: first byte 0xf0; token + 16-byte integrity tag at end */
+    n = quic_header_build_long(buf, sizeof(buf), QUIC_PKT_RETRY, 1,
+                               dcid, 8, scid, 2, tok, 3, 0, 1);
+    if (n <= 0 || buf[0] != 0xf0) ok = 0;
+    memcpy(packet, buf, (size_t)n);
+    memset(packet + n, 0x5a, 16);
+    if (quic_header_parse(packet, (size_t)n + 16, 0, &h) != 0) ok = 0;
+    else {
+        if (h.packet_type != QUIC_PKT_RETRY) ok = 0;
+        if (h.token_len != 3 || memcmp(h.token, tok, 3) != 0) ok = 0;
+        if (h.header_len != (size_t)n + 16) ok = 0;
+    }
+
+    /* Short header: pn_len 4 -> first byte 0x43, dcid 8 bytes */
+    n = quic_header_build_short(buf, sizeof(buf), dcid, 8, 4);
+    if (n != 9 || buf[0] != 0x43) ok = 0;
+    if (quic_header_parse(buf, (size_t)n + 20, 8, &h) != 0) ok = 0;
+    else {
+        if (h.is_long || h.version != 0 || h.packet_type != -1) ok = 0;
+        if (h.dcid_len != 8 || memcmp(h.dcid, dcid, 8) != 0) ok = 0;
+        if (h.header_len != 9 || h.pn_offset != 9) ok = 0;
+        if (quic_pn_len_from_first_byte(h.first_byte) != 4) ok = 0;
+    }
+    check(ok, "quic-header-build-roundtrip");
+}
+
+static void test_header_invalid_and_vn(void) {
+    uint8_t buf[256];
+    QuicHeader h;
+    int ok = 1;
+    static const uint8_t dcid[8] = {1,2,3,4,5,6,7,8};
+
+    /* DCID length 21 -> invalid */
+    {
+        uint8_t b[40];
+        size_t n = 0;
+        b[n++] = 0xc0; b[n++] = 0; b[n++] = 0; b[n++] = 0; b[n++] = 1;
+        b[n++] = 21;
+        memset(b + n, 0, 21); n += 21;
+        b[n++] = 0; /* scid len */
+        if (quic_header_parse(b, n, 0, &h) == 0) ok = 0;
+    }
+    /* Long header fixed bit cleared */
+    {
+        uint8_t b[] = {0x80, 0,0,0,1, 0x00, 0x00, 0x00, 0x00};
+        if (quic_header_parse(b, sizeof(b), 0, &h) == 0) ok = 0;
+    }
+    /* Short header fixed bit cleared */
+    {
+        uint8_t b[] = {0x03, 1,2,3,4,5,6,7,8};
+        if (quic_header_parse(b, sizeof(b), 8, &h) == 0) ok = 0;
+    }
+    /* Truncated: Length claims 100 but only 20 bytes follow */
+    {
+        int n = quic_header_build_long(buf, sizeof(buf), QUIC_PKT_INITIAL, 1,
+                                       dcid, 8, NULL, 0, NULL, 0, 100, 1);
+        if (n <= 0) ok = 0;
+        memset(buf + n, 0, 19);
+        if (quic_header_parse(buf, (size_t)n + 19, 0, &h) == 0) ok = 0;
+    }
+    /* Retry missing 16-byte tag */
+    {
+        uint8_t b[] = {0xf0, 0,0,0,1, 0x00, 0x00, 0xaa, 0xbb};
+        if (quic_header_parse(b, sizeof(b), 0, &h) == 0) ok = 0;
+    }
+    /* Short header: DCID length exceeds buffer */
+    {
+        uint8_t b[] = {0x43, 1,2,3};
+        if (quic_header_parse(b, sizeof(b), 8, &h) == 0) ok = 0;
+    }
+    check(ok, "quic-header-invalid-rejected");
+
+    /* Version Negotiation: 0x80, version 0, DCID/SCID, version list */
+    {
+        uint8_t vn[32];
+        size_t n = 0;
+        int vok = 1;
+        vn[n++] = 0x80;
+        vn[n++] = 0; vn[n++] = 0; vn[n++] = 0; vn[n++] = 0; /* version 0 */
+        vn[n++] = 4; vn[n++] = 0xde; vn[n++] = 0xad; vn[n++] = 0xbe; vn[n++] = 0xef;
+        vn[n++] = 4; vn[n++] = 0xca; vn[n++] = 0xfe; vn[n++] = 0xba; vn[n++] = 0xbe;
+        vn[n++] = 0; vn[n++] = 0; vn[n++] = 0; vn[n++] = 1; /* version list entry */
+        if (quic_header_parse(vn, n, 0, &h) != 0) vok = 0;
+        else {
+            if (!h.is_long || h.version != 0 || h.packet_type != -1) vok = 0;
+            if (h.dcid_len != 4 || h.dcid[0] != 0xde) vok = 0;
+            if (h.scid_len != 4 || h.scid[0] != 0xca) vok = 0;
+            if (h.header_len != 15) vok = 0;
+        }
+        /* Nonzero unused bits in first byte rejected */
+        vn[0] = 0x81;
+        if (quic_header_parse(vn, n, 0, &h) == 0) vok = 0;
+        check(vok, "quic-header-version-negotiation");
+    }
+}
+
 int main(void) {
     test_varint_rfc_examples();
     test_hp_rfc9001();
@@ -406,6 +576,9 @@ int main(void) {
     test_long_header_helpers();
     test_transport_params();
     test_frames();
+    test_header_parse_rfc9001_a2();
+    test_header_build_roundtrip();
+    test_header_invalid_and_vn();
     if (failures) {
         fprintf(stderr, "%d QUIC test(s) failed\n", failures);
         return 1;
