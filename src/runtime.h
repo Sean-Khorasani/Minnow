@@ -25,7 +25,7 @@
  *   ping | list | status <site> | stats | conns | pause <site> |
  *   resume <site> | enable <site> | drain <site> | undrain <site> | quit
  * where <site> is a site index or a server_name. The same operations are
- * available from the CLI (`webserver list`, `webserver pause 2`, ...):
+ * available from the CLI (`minnow list`, `minnow pause 2`, ...):
  * state-changing verbs go through the socket, read-only verbs read the
  * SHM block directly. */
 
