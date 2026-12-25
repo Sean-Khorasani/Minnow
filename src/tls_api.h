@@ -53,6 +53,7 @@ typedef struct {
     int resumption;               /* resumption supported (tickets or cache) */
     int cert_compression;         /* RFC 8879 TLS 1.3 zlib cert compression */
     int quic_tls;                 /* RFC 9001 QUIC TLS callbacks supported */
+    int early_data;               /* QUIC 0-RTT / TLS early data supported */
 } MfTlsCapability;
 
 /* One parsed certificate chain + private key, per server block. Filled by
@@ -121,6 +122,8 @@ int mf_tls_context_set_alpn(MfTlsContext *ctx, const char *protocols,
  * called before fork. Returns 0 on success, -1 when tickets are requested
  * but unavailable in this build. */
 int mf_tls_context_set_tickets(MfTlsContext *ctx, int enabled);
+/* Enable/disable TLS 1.3 early data (QUIC 0-RTT); returns -1 if unsupported. */
+int mf_tls_context_set_early_data(MfTlsContext *ctx, int enabled);
 
 /* Picks the default (no-SNI) certificate and prepares the context for
  * handshakes. Must be called after all certs are added and before fork.
