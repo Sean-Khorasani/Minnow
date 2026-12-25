@@ -7,12 +7,14 @@ FastCGI, Node/apps via HTTP reverse proxy or WebSocket tunnel, SSE streaming
 passthrough). Linux-first (epoll + sendfile), with `_WIN32` guards kept for a
 future Windows build.
 
-**Current Status**: Phase 4 (HTTP/2) core and Extended CONNECT working.
-HTTP/1.1 and HTTP/2 (static, byte ranges, conditional requests, proxy,
-FastCGI, SSE, large-file streaming, flow control, HPACK, RFC 8441 WebSocket
-tunnels) are functional with TLS 1.2/1.3, post-quantum cryptography and
-backend offloading. Next phases: remaining HTTP/1.1 upload/cache semantics,
-compression (Phase 5), QUIC/HTTP/3 (Phase 6) and hardening/ECH (Phase 7).
+**Current Status**: Phases 1–7 complete. HTTP/1.1, HTTP/2 (static, byte ranges,
+conditional requests, proxy, FastCGI, SSE, large-file streaming, flow control,
+HPACK, RFC 8441 WebSocket tunnels), compression/dictionaries (Phase 5), QUIC v1
++ HTTP/3 + QPACK + QUIC DATAGRAM + WebTransport draft-17 (Phase 6) and
+ECH/HPKE, fuzz-lite hardening, security audit and performance optimizations
+(Phase 7) are implemented with TLS 1.2/1.3, post-quantum cryptography and
+backend offloading. Capability-gated features require an OpenSSL backend with
+the corresponding native support (see `--tls-features` and the sections below).
 
 ## Build
 
@@ -23,19 +25,22 @@ compression (Phase 5), QUIC/HTTP/3 (Phase 6) and hardening/ECH (Phase 7).
     make test                   # full suite (needs node + python3 + openssl CLI)
     make test-pq                # ML-KEM known-answer tests (NIST ACVP subset)
     make test-dsa               # ML-DSA known-answer tests (NIST ACVP subset)
-    make test-codecs            # HPACK, HTTP/2 frame + DEFLATE/gzip unit tests
+    make test-codecs            # codec/allocator/io_uring/SIMD unit tests
+    make fuzz                   # deterministic ASan/UBSan fuzz-lite harness
     make run                    # build and run with ./webserver.conf
     make clean
 
 The default build vendors mbedTLS with a minimal server-only profile (TLS 1.2
 + 1.3, AEAD suites, classical + patched ML-KEM groups) and links it statically
-(binary ~779 KiB unstripped / ~674 KiB stripped, no shared TLS libraries).
-`TLS_BACKEND=openssl` drops the vendored archive and links OpenSSL dynamically
-(measured with OpenSSL 4.1.1 after Phase 5: ~258 KiB unstripped / ~234 KiB
-stripped (263,928 B / 239,776 B; single-worker idle RSS ~10.1 MiB) plus
-`libssl`/`libcrypto`; verified against system OpenSSL 3.0.13 and OpenSSL 4.1.1
-via `OPENSSL_PREFIX`). Both builds implement the same `src/tls_api.h` contract
-and pass the same test suite.
+(945,112 B unstripped / 825,520 B stripped after Phase 7, no shared TLS
+libraries). `TLS_BACKEND=openssl` drops the vendored archive and links OpenSSL
+dynamically (measured with OpenSSL 4.1.1 after Phase 7: 383,672 B unstripped /
+346,272 B stripped; single-worker idle RSS ~14.8 MiB) plus `libssl`/`libcrypto`;
+verified against system OpenSSL 3.0.13 and OpenSSL 4.1.1 via `OPENSSL_PREFIX`.
+Both builds implement the same `src/tls_api.h` contract and pass the same test
+suite (capability-gated QUIC/ECH/0-RTT features fail closed on older backends).
+`--tls-features` prints the backend capability string, for example
+`backend=OpenSSL cert_compression_zlib=0 mldsa=1 quic_tls=1 early_data=1 ech=1`.
 Switching `TLS_BACKEND` (or `OPENSSL_PREFIX`) always rebuilds/relinks
 (`make TLS_BACKEND=...`).
 
@@ -48,7 +53,9 @@ classical TLS fully working and capability-gate PQ features fail-closed. See
 [Post-quantum TLS](#post-quantum-tls) below.
 
 Sources are plain C11 + one GAS assembly file (`src/header_end_x86_64.S`,
-an SSE2 CRLFCRLF header scanner, fuzz-verified against the C fallback).
+an SSE2 CRLFCRLF header scanner) plus runtime-dispatched AVX2/AVX-512 C
+intrinsics in `src/simd.c`; all SIMD paths are verified against scalar
+reference implementations in `test/test_simd.c` and the fuzz harness.
 
 ## Configuration
 
@@ -455,6 +462,11 @@ file's directory, and are validated fail-closed with line-numbered errors:
     tls_key_pq certs/pq.key     # required with tls_cert_pq; pair must match
     tls_cert_compression 1      # RFC 8879 TLS 1.3 zlib cert compression (default 0;
                                 # OpenSSL >= 4.0 built with zlib only)
+    quic_listen 127.0.0.1:8443  # HTTP/3 over UDP (requires tls_cert/key, TLS 1.3)
+    quic_idle_timeout 30        # QUIC idle timeout 1..600 s (default 30)
+    tls_early_data 1            # QUIC 0-RTT early data (requires quic_listen)
+    tls_ech_config ech.pem      # ECHConfigList PEM (OpenSSL >= 4.0)
+    tls_ech_key ech.key         # ECH server private key PEM (required with config)
 
 `tls_listen` requires both `tls_cert` and `tls_key` in the same scope; cert
 and key are loaded before fork and checked to match. `tls_cert_pq` and
@@ -464,8 +476,13 @@ pair (dual-certificate mode); missing/malformed/encrypted/wrong-type
 startup. Config errors name the file and line, and relative paths resolve
 against the config file's directory. Encrypted private keys, missing files,
 malformed CRLs, and TLS directives without `tls_listen` abort startup.
-Directives for features not implemented yet fail closed too (`tls_sct`,
-`tls_early_data 1`, `tls_ech_config`, `tls_ech_key`).
+`quic_listen` requires TLS 1.3 material and a backend with QUIC TLS support
+(OpenSSL >= 3.5, tested with 4.1.1); `tls_early_data 1` requires `quic_listen`
+and an early-data-capable backend; `tls_ech_config`/`tls_ech_key` require both
+files and an ECH-capable backend (OpenSSL >= 4.0). Unsupported
+`tls_cert_compression`/`tls_early_data`/ECH/quic combinations fail closed with
+a line-numbered error. `tls_sct` (certificate transparency) is still rejected
+as not implemented.
 
 Protocol profile (fixed, explicit preference order, never library defaults):
 
@@ -625,6 +642,91 @@ HTTP→HTTPS redirect + classical/ML-DSA SNI showcase on `:8094`/`:8444`
 (with `probe.sh`, per-site logging and runtime logging control), and
 `test/tls_probe.py` for the automated matrix.
 
+### QUIC / HTTP/3 / WebTransport (Phase 6)
+
+Add an HTTP/3 listener with `quic_listen <address:port>` in a `server { }`
+block that also has `tls_cert`/`tls_key` and a TLS 1.3-capable backend:
+
+- **QUIC v1 over UDP** (`src/quic.c`, `src/quic_recovery.c`, `src/server.c`):
+  RFC 9000/9001 Initial/Handshake/1-RTT packet protection, version
+  negotiation, variable-length connection IDs, Retry with stateless tokens and
+  RFC 9001 Retry integrity tag, 3x anti-amplification limit, 0-RTT/1-RTT
+  key phases, ACK range decoding, RFC 9002 loss detection (RTT/PTO/loss),
+  persistent congestion and CUBIC congestion control. Lost CRYPTO/STREAM/
+  HANDSHAKE_DONE data is retransmitted from the sent-packet table; timers are
+  driven by the worker's epoll timeout.
+- **TLS 1.3 over QUIC** (`src/tls_api.h`, `src/tls/tls_openssl.c`): OpenSSL's
+  native QUIC TLS callbacks (`SSL_set_quic_tls_cbs`, OpenSSL >= 3.5, tested
+  with 4.1.1) pin TLS 1.3 and negotiate ALPN `h3`. mbedTLS 3.6.5 and OpenSSL
+  3.0.13 have no QUIC TLS hooks and fail closed (`quic_tls=0`).
+- **HTTP/3** (`src/http3.c`, `src/qpack.c`): RFC 9114 control/QPACK/request
+  streams, SETTINGS, unidirectional stream type validation, HEADERS/DATA
+  framing, request reassembly, malformed-frame connection errors and the
+  static file bridge (GET/HEAD/Range/conditional/error responses reuse the
+  HTTP/1 serving code via a fake connection). QPACK implements the full
+  decoder, dynamic table and encoder-stream instructions; the server encoder
+  is literal-only and advertises `QPACK_MAX_TABLE_CAPACITY=0` with zero
+  blocked streams. Proxy/FastCGI/WebSocket routes return `501` on HTTP/3.
+- **HTTP Datagrams & WebTransport** (`draft-ietf-webtrans-http3-17`):
+  extended CONNECT with `:protocol webtransport-h3`, QUIC DATAGRAM frames
+  (0x30/0x31) gated by `max_datagram_frame_size`, HTTP/3 Datagrams (0x00
+  quarter-stream-id prefix), WT settings (`WT_ENABLED`, initial
+  max uni/bidi/data streams), session registry, bidi/uni streams, capsules
+  (`WT_CLOSE_SESSION`, `WT_DRAIN_SESSION`, flow-control capsules) and echoed
+  client bidi streams/datagrams. See `test/http3_probe.py` and
+  `test/h3_client.c` for the real OpenSSL 4.1.1 HTTP/3/WebTransport checks.
+- **Alt-Svc**: TCP/TLS sites sharing a config with an active `quic_listen`
+  advertise the QUIC alternative (`h3=":port"`); sites without QUIC do not.
+- **0-RTT**: `tls_early_data 1` (with `quic_listen`) enables OpenSSL early-data
+  contexts; early packets use the early read keys and feed HTTP/3 early
+  STREAM/DATAGRAM frames. No anti-replay cache is implemented yet — enable only
+  for idempotent/static traffic.
+
+### Encrypted Client Hello (ECH) / HPKE (Phase 7)
+
+`tls_ech_config` and `tls_ech_key` configure server-side ECH using OpenSSL >= 4
+native `OSSL_ECHSTORE`/HPKE APIs (`src/tls/tls_openssl.c`, `src/tls_api.h`).
+Both directives must be present; the PEM ECHConfigList and private key are
+validated before fork and malformed/unsupported material fails startup.
+Clients that do not offer ECH continue to work normally, while ECH clients get
+the inner `server_name` selected via the ECH config and SNI remains hidden
+(`public.example` outer / inner vhost in `test/ech_probe.py`). `test/test_hpke.c`
+exercises the OSSL_HPKE X25519/P-256 and AES-GCM/ChaCha20-Poly1305 suites
+directly. ECH/HPKE is capability-gated (`ech=1` only on OpenSSL >= 4); mbedTLS
+and OpenSSL 3.0.13 fail closed.
+
+### Security hardening, fuzzing & performance (Phase 7)
+
+- `SECURITY_AUDIT.md` tracks the threat-oriented review of parser bounds, TLS/
+  QUIC boundaries, TLS 1.2/1.3/ECH, HTTP/3/WebTransport limits, request
+  dispatch/backends and documented fail-closed limitations.
+- `test/fuzz_lite.c` (`make fuzz`) is a deterministic seed-mutating harness
+  covering the HTTP/1 parser, HPACK, HTTP/2 frames, QPACK, HTTP/3, QUIC codecs
+  and QUIC recovery under ASan/UBSan. It is parser stress, not a
+  coverage-guided fuzzer.
+- `test/bench_probe.py` measures binary size, idle RSS, HTTP/1.1/TLS 1.3
+  keep-alive throughput and (on QUIC-capable builds) OpenSSL QUIC handshakes.
+- Performance optimizations implemented:
+  - **splice()** zero-copy streaming for large cleartext static files
+    (`file -> pipe -> socket`), with `sendfile()` fallback on errors.
+  - **io_uring** raw wrapper (`src/uring.c`, no liburing dependency) with
+    async `IORING_OP_SPLICE` file-to-pipe transfers integrated into the worker
+    epoll loop when the kernel permits io_uring, and `test_uring.c` coverage
+    (graceful skip if unavailable).
+  - **`TCP_NOTSENT_LOWAT`** (16 KiB) on accepted TCP sockets to limit kernel
+    send-queue bloat and improve responsiveness/congestion behavior.
+  - **Slab allocator & pools** (`src/slab.c`, `src/pool.c`, `src/util.c`):
+    64-byte-aligned slabs for `Conn` structures and zero-on-alloc pools for
+    QUIC sent-packet records, TX frame items and datagram items; cache-line
+    aligned `H3Conn`/`MfQuicTls` allocations.
+  - **SIMD & CPU features** (`src/simd.c`, `src/header_end_x86_64.S`):
+    SSE2 header-end scan, runtime-dispatched AVX2/AVX-512 gated scans for
+    CRLFCRLF and URL plain-run parsing, plus `MF_LIKELY`/`MF_UNLIKELY` branch
+    hints on parser hot paths. AVX2/AVX-512 code is compiled with GCC target
+    attributes and only called when CPUID and OS XCR0 both allow it; the test
+    host falls back to AVX2/SSE2 (AVX-512 execution is pending AVX-512
+    hardware).
+
 ### Offloading routes (longest prefix match wins)
 
     proxy   <prefix> <address>            # HTTP reverse proxy
@@ -745,10 +847,12 @@ errors into unrelated `server { }` blocks.
 **Remaining Phase 4 follow-ups (non-core):**
 
 - 🔄 **External conformance & fuzzing**: run `h2spec`/`nghttp` interop and
-  Phase 7 fuzz-lite corpora over HPACK/CONTINUATION/WS tunnel framing. Server
-  push (`PUSH_PROMISE`) is intentionally not implemented (disabled per RFC
-  9113). Priority incremental weighting beyond dispatch-order urgency and
-  upstream FastCGI trailer parameters are minor future polish.
+  extend the Phase 7 fuzz-lite harness to target CONTINUATION and WS tunnel
+  framing specifically (HPACK/HTTP-2 frame codecs and HTTP/3/QUIC parsers are
+  already covered). Server push (`PUSH_PROMISE`) is intentionally not
+  implemented (disabled per RFC 9113). Priority incremental weighting beyond
+  dispatch-order urgency and upstream FastCGI trailer parameters are minor
+  future polish.
 
 Runnable demo: `examples/http2_demo/` (`sh examples/http2_demo/start.sh`),
 with browser protocol badge and parallel-vs-sequential fetch timings.
@@ -835,22 +939,31 @@ against a server on `127.0.0.1:18091`.
   multiplexer with flow control mapping onto static/proxy/FastCGI/SSE
   dispatch; RFC 8441 Extended CONNECT WebSocket tunnels and RFC 9218
   urgency ordering included.
+- QUIC/HTTP/3 (`src/quic.c`, `src/quic_recovery.c`, `src/qpack.c`,
+  `src/http3.c` + `src/server.c`): UDP listeners in the same epoll workers,
+  QUIC v1 packet protection/Retry/anti-amplification, RFC 9002 loss recovery
+  and CUBIC, QPACK, HTTP/3 static bridge, QUIC/HTTP Datagrams and WebTransport
+  draft-17 sessions/capsules. TLS backend specifics stay in `src/tls/`.
+- Large cleartext file responses stream through `splice()` (`file -> pipe ->
+  socket`), using io_uring async splice when available and falling back to
+  `sendfile()`; connections use a 64-byte-aligned slab and QUIC transient
+  records use zero-on-alloc pools.
 - DEFLATE/zlib/gzip (`src/deflate.c`): dependency-free stored, fixed-Huffman
   and dynamic-Huffman compressor shared by cached static gzip and buffered
   upstream gzip.
 - Closed connections are reaped after the whole epoll batch: one batch can
   carry events for both the client and backend fd of the same connection.
-- The header-block end search uses an SSE2 SIMD scan on x86-64 with a
-  portable C fallback elsewhere.
+- The header-block end search and URL plain-run scan use runtime-dispatched
+  SIMD (`src/simd.c`: AVX-512 when CPUID+XCR0 allow, then AVX2, SSE2, scalar)
+  with portable C fallbacks elsewhere.
 
 ## Testing
 
-`make test` runs `test/run_tests.sh` (337 checks with the default mbedTLS
-backend, 326 with `TLS_BACKEND=openssl` on OpenSSL 3.0.13, 350 on default
-non-zlib OpenSSL 4.1.1 with a PQ-capable OpenSSL 3.5+ CLI, and **360** when
-linked against an OpenSSL ≥ 4.0 built with `zlib`/`zlib-dynamic` that enables
-live RFC 8879 wire compression checks instead of startup-rejection checks;
-check counts are backend-aware): it starts a Node proxy backend, a
+`make test` runs `test/run_tests.sh` (439 checks with the default mbedTLS
+backend, 428 with `TLS_BACKEND=openssl` on OpenSSL 3.0.13, 495 on OpenSSL
+4.1.1 built without zlib, and 505 when linked against an OpenSSL ≥ 4.0 built
+with `zlib`/`zlib-dynamic` that enables live RFC 8879 wire compression checks
+instead of startup-rejection checks; check counts are backend-aware): it starts a Node proxy backend, a
 Python FastCGI responder, the Node WebSocket chat backend and a Python SSE
 backend from `test/`, runs the server on `127.0.0.1:18080` with
 proxy/fastcgi/ws routes, and checks static serving, 304/HEAD, traversal
@@ -974,9 +1087,18 @@ TLS 1.2 rejection of PQ-only groups, dual-cert ML-DSA vs classical selection
 with and without SNI plus SNI isolation, relative PQ path resolution, and fail-closed wrong-type/
 mismatched/encrypted/malformed PQ material.
 
-**HTTP/2 testing** (Phase 4): Frame parser and HPACK compression have
-unit-level validation. Full protocol integration tests will be added as
-stream mapping completes.
+**Phase 6/7 testing**: `make test-codecs` runs standalone unit suites for
+HPACK/HTTP/2, QPACK (8 groups), HTTP/3 (11 groups), DEFLATE, SIMD
+dispatch/URL/header-end equivalence, slab/pool/aligned allocation, io_uring
+(async read/write/splice), QUIC codecs/DATAGRAM/RESET_STREAM_AT, QUIC
+recovery/CUBIC and RFC 9001 packet protection. Integration coverage is in
+`test/quic_udp_probe.py` (UDP listener/version/Retry/amplification probes),
+`test/quic_tls_probe.py` (real OpenSSL 4.1.1 `s_client -quic -alpn h3`
+handshake), `test/http3_probe.py` (30 HTTP/3 GET/HEAD/Range/404/POST/concurrent/
+malformed/WebTransport/datagram checks via `test/h3_client.c`) and
+`test/ech_probe.py` (14 ECH/HPKE checks). `make fuzz` runs the ASan/UBSan
+fuzz-lite harness. The suites are capability-aware, so non-QUIC/ECH backends
+still verify fail-closed behavior instead of skipping silently.
 
 `make test-pq` and
 `make test-dsa` run the reduced NIST ACVP KAT subsets (42 ML-KEM and 79
@@ -1064,6 +1186,21 @@ FastCGI and proxy paths add no measurable overhead over a raw echo server
 at these rates. Idle keep-alive connections are reaped after
 `header_timeout` seconds (verified: closed at ~15 s).
 
+Optimization probe (`python3 test/bench_probe.py ./webserver 1200`, OpenSSL
+4.1.1, 1 worker, 4 client threads, 1 KiB static file, WSL2 x86_64 loopback;
+client is Python and therefore the throughput figures are client-bound):
+
+| metric | value |
+|---|---|
+| binary size (unstripped / stripped) | 383,672 B / 346,272 B |
+| single-worker idle RSS | ~14.8 MiB (14,848 KiB) |
+| HTTP/1.1 keep-alive | ~19,500 req/s (~20.5 MiB/s) |
+| TLS 1.3 keep-alive | ~16,000 req/s (~16.8 MiB/s) |
+| QUIC handshake via `openssl s_client -quic` | 85.6 ms avg over 10/10 successful handshakes (includes spawning the CLI) |
+
+The probe prints `BENCH name=value` lines for repeatable before/after
+comparisons across optimization changes.
+
 ## Limits
 
 - Request bodies are bounded by `max_body` and fully buffered before dispatch
@@ -1077,7 +1214,18 @@ at these rates. Idle keep-alive connections are reaped after
   through static/proxy/FastCGI/SSE dispatch, supports RFC 8441 Extended
   CONNECT WebSocket tunnels and RFC 9218 urgency ordering; server push is
   intentionally not implemented and `Upgrade: h2c` is retained for
-  compatibility. HTTP/3 (QUIC) is not implemented yet.
+  compatibility. HTTP/3 (QUIC) requires an OpenSSL >= 3.5 backend (tested
+  4.1.1); mbedTLS 3.6.5 and OpenSSL 3.0.13 fail closed. HTTP/3 serves static
+  routes (GET/HEAD/Range/conditional/errors); proxy/FastCGI/WebSocket routes
+  return 501. The QPACK encoder is literal-only (server advertises dynamic
+  table capacity 0) while the decoder supports the full dynamic table and
+  encoder-stream instructions. WebTransport follows draft-17: client bidi
+  streams and datagrams are echoed, server-initiated streams are not exposed,
+  and flow-control capsules are parsed/validated but session-level limits are
+  not fully enforced; native QUIC DATAGRAM wire interop remains unit/codec-
+  tested because OpenSSL's client API lacks datagram send/receive. 0-RTT has
+  no external anti-replay cache/ticket-age policy; enable `tls_early_data 1`
+  only for idempotent routes.
 - Dynamic compression supports `gzip` only (Brotli/Zstandard content codings
   are served from precompressed `.br`/`.zst` sidecars, and RFC 9842 `dcb`/`dcz`
   deltas from precomputed `.dcb`/`.dcz` sidecars; on-the-fly Shared Brotli or
@@ -1093,6 +1241,14 @@ at these rates. Idle keep-alive connections are reaped after
   OpenSSL ≥ 3.5 backend; mbedTLS and older OpenSSL fail closed at startup.
   Raw ML-KEM groups follow a working-group draft (values isolated in
   `src/crypto/kem_ml.h`). SLH-DSA is deferred.
+- ECH requires OpenSSL >= 4.0 with both `tls_ech_config` and `tls_ech_key`;
+  mbedTLS and older OpenSSL fail closed. The ECH context is shared across
+  sites (including SNI selection); HPKE/EVP internals are the TLS backend's
+  responsibility.
+- AVX-512 SIMD paths are compiled via target attributes and only dispatched
+  when CPUID and OS XCR0 permit; the current WSL2 test host lacks AVX-512 so
+  runtime tests exercise the AVX2/SSE2 fallbacks and the dispatcher invariants
+  (AVX-512 hardware execution is pending AVX-512 hardware).
 - Client-certificate (mTLS) enforcement is not wired yet: `tls_crl` is parsed
   into the verify store and malformed CRLs fail startup, but no client
   certificate is required yet. `tls_ocsp_staple` is a static DER file
