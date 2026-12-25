@@ -313,7 +313,9 @@ int cache_lookup_ex(Cache *cache, const char *path, uint64_t now,
     }
     if (entry && !entry->orphan) {
         if (force_revalidate ||
-            (cache->revalidate && now - entry->checked_at >= cache->revalidate)) {
+            (cache->revalidate && now >= entry->checked_at &&
+             now - entry->checked_at >=
+                 (uint64_t)cache->revalidate * 1000u)) {
             if (!entry_refresh(cache, entry)) {
                 entry_retire(cache, entry);
                 entry = NULL;
