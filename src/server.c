@@ -14,6 +14,7 @@
 #include "http.h"
 #include "http2.h"
 #include "logging.h"
+#include "quic.h"
 #include "runtime.h"
 #include "tls_api.h"
 #include "util.h"
@@ -37,6 +38,7 @@
 #include <time.h>
 #ifdef __linux__
 #include <sys/sendfile.h>
+#include <sys/random.h>
 #endif
 
 /* One TCP listener per distinct listen address. Multiple sites may share
@@ -425,37 +427,46 @@ static void send_error(Conn *c, int status) {
     buffer_free(out);
     /* X-Request-Id for tracing: echo client-supplied ID or our generated one. */
     const char *reqid = c->req_id[0] ? c->req_id : "-";
-    if (status == 426) {
-        buffer_printf(out, "HTTP/1.1 426 Upgrade Required\r\n"
-                           "Upgrade: websocket\r\n"
-                           "Sec-WebSocket-Version: 13\r\n"
-                           "Content-Type: text/plain; charset=utf-8\r\n"
-                           "Content-Length: %zu\r\n"
-                           "X-Request-Id: %s\r\n"
-                           "Connection: %s\r\n\r\n%s",
-                      strlen(text), reqid,
-                      c->req.keep_alive ? "keep-alive" : "close",
-                      text);
-    } else if (status == 503) {
-        /* Paused site (admin `pause <site>`): tell the client to back off.
-         * Keep-alive connections and WebSocket tunnels survive a pause. */
-        buffer_printf(out, "HTTP/1.1 503 Service Unavailable\r\n"
-                           "Retry-After: 5\r\n"
-                           "Content-Type: text/plain; charset=utf-8\r\n"
-                           "Content-Length: %zu\r\n"
-                           "X-Request-Id: %s\r\n"
-                           "Connection: %s\r\n\r\n%s",
-                      strlen(text), reqid,
-                      c->req.keep_alive ? "keep-alive" : "close",
-                      text);
-    } else {
-        buffer_printf(out, "HTTP/1.1 %d %s\r\n"
-                           "Content-Type: text/plain; charset=utf-8\r\n"
-                           "Content-Length: %zu\r\n"
-                           "X-Request-Id: %s\r\n"
-                           "Connection: %s\r\n\r\n%s",
-                      status, text, strlen(text), reqid,
-                      c->req.keep_alive ? "keep-alive" : "close", text);
+    {
+        char alt[64] = "";
+        if (c->site && c->site->quic_listen_count)
+            snprintf(alt, sizeof(alt), "Alt-Svc: h3=\":%u\"; ma=86400\r\n",
+                     (unsigned)c->site->quic_listen[0].port);
+        if (status == 426) {
+            buffer_printf(out, "HTTP/1.1 426 Upgrade Required\r\n"
+                               "Upgrade: websocket\r\n"
+                               "Sec-WebSocket-Version: 13\r\n"
+                               "Content-Type: text/plain; charset=utf-8\r\n"
+                               "Content-Length: %zu\r\n"
+                               "%s"
+                               "X-Request-Id: %s\r\n"
+                               "Connection: %s\r\n\r\n%s",
+                          strlen(text), alt, reqid,
+                          c->req.keep_alive ? "keep-alive" : "close",
+                          text);
+        } else if (status == 503) {
+            /* Paused site (admin `pause <site>`): tell the client to back off.
+             * Keep-alive connections and WebSocket tunnels survive a pause. */
+            buffer_printf(out, "HTTP/1.1 503 Service Unavailable\r\n"
+                               "Retry-After: 5\r\n"
+                               "Content-Type: text/plain; charset=utf-8\r\n"
+                               "Content-Length: %zu\r\n"
+                               "%s"
+                               "X-Request-Id: %s\r\n"
+                               "Connection: %s\r\n\r\n%s",
+                          strlen(text), alt, reqid,
+                          c->req.keep_alive ? "keep-alive" : "close",
+                          text);
+        } else {
+            buffer_printf(out, "HTTP/1.1 %d %s\r\n"
+                               "Content-Type: text/plain; charset=utf-8\r\n"
+                               "Content-Length: %zu\r\n"
+                               "%s"
+                               "X-Request-Id: %s\r\n"
+                               "Connection: %s\r\n\r\n%s",
+                          status, text, strlen(text), alt, reqid,
+                          c->req.keep_alive ? "keep-alive" : "close", text);
+        }
     }
     c->state = 2;
     c->closing = 0; /* queued for write; closed once flushed */
@@ -734,6 +745,15 @@ static int sidecar_dict_hash_matches(CacheEntry *se, int is_dcb,
     }
 }
 
+/* RFC 7838 Alt-Svc: advertise the site's QUIC (HTTP/3 over UDP) endpoint on
+ * TCP responses (HTTP/1.1, TLS, HTTP/2 share c->out header text). */
+static void append_alt_svc(Conn *c) {
+    const Site *site = c ? c->site : NULL;
+    if (!site || !site->quic_listen_count) return;
+    buffer_printf(&c->out, "Alt-Svc: h3=\":%u\"; ma=86400\r\n",
+                  (unsigned)site->quic_listen[0].port);
+}
+
 static void make_variant_etag(char out[64], const char *base, const char *suffix) {
     size_t bl = strlen(base), sl = strlen(suffix);
     if (bl >= 2 && base[bl - 1] == '"' && bl + sl + 1 < 64) {
@@ -764,6 +784,7 @@ static void serve_304_variant(Conn *c, const char *etag, uint64_t mtime,
         buffer_printf(out, "Cache-Control: public, max-age=%u\r\n",
                       c->cache->cache_max_age);
     append_dict_link_and_uad(c);
+    append_alt_svc(c);
     buffer_printf(out, "X-Request-Id: %s\r\n"
                        "Connection: %s\r\n\r\n",
                   reqid, c->req.keep_alive ? "keep-alive" : "close");
@@ -970,6 +991,7 @@ static void queue_static_status(Conn *c, CacheEntry *entry, int status,
     if (c->cache && c->cache->cache_max_age)
         buffer_printf(out, "Cache-Control: public, max-age=%u\r\n",
                       c->cache->cache_max_age);
+    append_alt_svc(c);
     buffer_printf(out, "X-Request-Id: %s\r\nConnection: %s\r\n\r\n",
                   c->req_id[0] ? c->req_id : "-",
                   c->req.keep_alive ? "keep-alive" : "close");
@@ -1275,6 +1297,7 @@ static int serve_static(Conn *c) {
                 if (c->cache && c->cache->cache_max_age)
                     buffer_printf(&c->out, "Cache-Control: public, max-age=%u\r\n",
                                   c->cache->cache_max_age);
+                append_alt_svc(c);
                 buffer_printf(&c->out, "X-Request-Id: %s\r\nConnection: %s\r\n\r\n",
                               c->req_id[0] ? c->req_id : "-",
                               c->req.keep_alive ? "keep-alive" : "close");
@@ -1346,6 +1369,7 @@ static int serve_static(Conn *c) {
                     buffer_free(&c->out);
                     if (hn > 0) buffer_append(&c->out, hdr, (size_t)hn);
                     append_static_vary(c);
+                    append_alt_svc(c);
                     buffer_printf(&c->out, "X-Request-Id: %s\r\nConnection: %s\r\n\r\n",
                                   c->req_id[0] ? c->req_id : "-",
                                   c->req.keep_alive ? "keep-alive" : "close");
@@ -1376,6 +1400,7 @@ static int serve_static(Conn *c) {
         buffer_puts(&c->out, "Accept-Ranges: bytes\r\n");
         append_static_vary(c);
         append_dict_link_and_uad(c);
+        append_alt_svc(c);
         buffer_printf(&c->out, "X-Request-Id: %s\r\n",
                       c->req_id[0] ? c->req_id : "-");
         buffer_puts(&c->out, c->req.keep_alive ? "Connection: keep-alive\r\n\r\n"
@@ -1414,6 +1439,7 @@ static int serve_static(Conn *c) {
             buffer_printf(&c->out, "Cache-Control: public, max-age=%u\r\n",
                           c->cache->cache_max_age);
         append_dict_link_and_uad(c);
+        append_alt_svc(c);
         buffer_printf(&c->out, "X-Request-Id: %s\r\nConnection: %s\r\n\r\n",
                       c->req_id[0] ? c->req_id : "-",
                       c->req.keep_alive ? "keep-alive" : "close");
@@ -4391,6 +4417,414 @@ static void build_listeners(void) {
     }
 }
 
+/* ---------- QUIC over UDP (RFC 9000/9001 ingress: VN, Retry, anti-amplification) ----------
+ *
+ * Minimal QUIC v1 UDP listener layer: binds each distinct quic_listen address
+ * as a nonblocking UDP socket (SO_REUSEPORT across workers), parses incoming
+ * long headers, answers unsupported versions with Version Negotiation, and
+ * answers valid v1 Initial packets from unvalidated addresses with a Retry
+ * packet carrying a stateless token (HMAC-style keyed digest over our CID,
+ * client address and timestamp). A retried Initial with a valid token marks
+ * the connection address-validated; TLS CRYPTO handling is wired on top of
+ * this layer in a later step. Bounded per-worker CID table + idle expiry. */
+
+#define MF_QUIC_UDP_MAX_CONNS 64
+#define MF_QUIC_SCID_LEN 8
+#define MF_QUIC_TOKEN_LEN 24
+#define MF_QUIC_RETRY_MAX_AGE_MS 60000ull
+
+typedef struct {
+    int fd;
+    Address address;
+    unsigned first_site;
+    uint64_t site_mask;
+} QuicListener;
+
+typedef struct {
+    int in_use;
+    uint8_t scid[20];       /* server-chosen CID (client's next DCID) */
+    size_t scid_len;
+    uint8_t odcid[20];      /* original DCID from client's first Initial */
+    size_t odcid_len;
+    struct sockaddr_storage peer;
+    socklen_t peer_len;
+    uint64_t last_ms;
+    uint64_t idle_ms;
+    QuicAntiAmplification aa;
+    int address_validated;
+} QuicUdpConn;
+
+static QuicListener quic_listeners[16];
+static unsigned quic_listener_count;
+static QuicUdpConn quic_udp_conns[MF_QUIC_UDP_MAX_CONNS];
+static uint8_t quic_secret[32];
+static int quic_secret_ok;
+
+static int mf_random_bytes(void *out, size_t len) {
+    uint8_t *p = (uint8_t *)out;
+    size_t off = 0, i;
+#ifdef __linux__
+    while (off < len) {
+        ssize_t n = getrandom(p + off, len - off, 0);
+        if (n > 0) { off += (size_t)n; continue; }
+        if (n < 0 && errno == EINTR) continue;
+        break;
+    }
+    if (off == len) return 0;
+#endif
+    {
+        int fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+        if (fd < 0) {
+            for (i = 0; i < len; i++) p[i] = (uint8_t)(now_ms() >> (i % 8 * 8) ^ (i * 131));
+            return 0;
+        }
+        while (off < len) {
+            ssize_t n = read(fd, p + off, len - off);
+            if (n > 0) { off += (size_t)n; continue; }
+            if (n < 0 && errno == EINTR) continue;
+            break;
+        }
+        close(fd);
+        return off == len ? 0 : -1;
+    }
+}
+
+static void quic_secret_init(void) {
+    if (mf_random_bytes(quic_secret, sizeof(quic_secret)) == 0)
+        quic_secret_ok = 1;
+}
+
+static int make_quic_listener(const Address *address) {
+    struct sockaddr_storage storage;
+    socklen_t addrlen;
+    int fd, one = 1;
+    memset(&storage, 0, sizeof(storage));
+    if (address->ipv6) {
+        struct sockaddr_in6 *a6 = (struct sockaddr_in6 *)&storage;
+        a6->sin6_family = AF_INET6;
+        memcpy(a6->sin6_addr.s6_addr, address->v6, 16);
+        a6->sin6_port = htons(address->port);
+        addrlen = sizeof(*a6);
+    } else {
+        struct sockaddr_in *a4 = (struct sockaddr_in *)&storage;
+        a4->sin_family = AF_INET;
+        memcpy(&a4->sin_addr.s_addr, address->v4, 4);
+        a4->sin_port = htons(address->port);
+        addrlen = sizeof(*a4);
+    }
+    fd = socket(storage.ss_family, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (fd < 0) {
+        perror("socket(udp)");
+        exit(1);
+    }
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+#ifdef SO_REUSEPORT
+    setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &one, sizeof(one));
+#endif
+    if (bind(fd, (struct sockaddr *)&storage, addrlen)) {
+        perror("bind(udp)");
+        exit(1);
+    }
+    return fd;
+}
+
+static void add_quic_listener_address(const Address *address, unsigned site) {
+    unsigned k;
+    for (k = 0; k < quic_listener_count; k++) {
+        if (address_equal(&quic_listeners[k].address, address)) {
+            quic_listeners[k].site_mask |= (uint64_t)1 << site;
+            return;
+        }
+    }
+    if (quic_listener_count == (sizeof(quic_listeners) / sizeof(quic_listeners[0]))) {
+        fprintf(stderr, "too many quic_listen addresses\n");
+        exit(1);
+    }
+    quic_listeners[quic_listener_count].address = *address;
+    quic_listeners[quic_listener_count].first_site = site;
+    quic_listeners[quic_listener_count].site_mask = (uint64_t)1 << site;
+    quic_listeners[quic_listener_count].fd = -1;
+    quic_listener_count++;
+}
+
+static void build_quic_listeners(void) {
+    unsigned i, j;
+    quic_listener_count = 0;
+    for (i = 0; i < cfg.site_count; i++)
+        for (j = 0; j < cfg.sites[i].quic_listen_count; j++)
+            add_quic_listener_address(&cfg.sites[i].quic_listen[j], i);
+}
+
+static int quic_peer_equal(const struct sockaddr_storage *a,
+                           const struct sockaddr_storage *b) {
+    if (a->ss_family != b->ss_family) return 0;
+    if (a->ss_family == AF_INET) {
+        const struct sockaddr_in *x = (const struct sockaddr_in *)a;
+        const struct sockaddr_in *y = (const struct sockaddr_in *)b;
+        return x->sin_port == y->sin_port &&
+               x->sin_addr.s_addr == y->sin_addr.s_addr;
+    }
+    if (a->ss_family == AF_INET6) {
+        const struct sockaddr_in6 *x = (const struct sockaddr_in6 *)a;
+        const struct sockaddr_in6 *y = (const struct sockaddr_in6 *)b;
+        return x->sin6_port == y->sin6_port &&
+               memcmp(x->sin6_addr.s6_addr, y->sin6_addr.s6_addr, 16) == 0;
+    }
+    return 0;
+}
+
+/* Token = 8-byte big-endian timestamp || 16-byte keyed digest over
+ * (scid, client IP, client port, timestamp). Keyed with the pre-fork
+ * per-process secret via backend HKDF-Extract (SHA-256), so every worker
+ * validates every other worker's Retry token. */
+static void quic_make_token(uint8_t out[MF_QUIC_TOKEN_LEN],
+                            const uint8_t *scid, size_t scid_len,
+                            const struct sockaddr_storage *peer,
+                            uint64_t ts_ms) {
+    uint8_t ikm[128];
+    uint8_t prk[32];
+    size_t prk_len = sizeof(prk);
+    size_t n = 0;
+    int i;
+    for (i = 0; i < 8; i++) out[i] = (uint8_t)(ts_ms >> ((7 - i) * 8));
+    if (scid_len > 20) scid_len = 20;
+    memcpy(ikm + n, scid, scid_len); n += scid_len;
+    if (peer->ss_family == AF_INET6) {
+        const struct sockaddr_in6 *a6 = (const struct sockaddr_in6 *)peer;
+        memcpy(ikm + n, &a6->sin6_addr, 16); n += 16;
+        ikm[n++] = (uint8_t)(ntohs(a6->sin6_port) >> 8);
+        ikm[n++] = (uint8_t)(ntohs(a6->sin6_port) & 0xff);
+    } else {
+        const struct sockaddr_in *a4 = (const struct sockaddr_in *)peer;
+        memcpy(ikm + n, &a4->sin_addr, 4); n += 4;
+        ikm[n++] = (uint8_t)(ntohs(a4->sin_port) >> 8);
+        ikm[n++] = (uint8_t)(ntohs(a4->sin_port) & 0xff);
+    }
+    for (i = 0; i < 8; i++) ikm[n++] = out[i];
+    memset(prk, 0, sizeof(prk));
+    if (quic_secret_ok) {
+        (void)quic_tls_hkdf_extract(QUIC_HASH_SHA256, ikm, n,
+                                    quic_secret, sizeof(quic_secret),
+                                    prk, &prk_len);
+    }
+    memcpy(out + 8, prk, MF_QUIC_TOKEN_LEN - 8);
+}
+
+static int quic_check_token(const uint8_t *tok, size_t tok_len,
+                            const uint8_t *scid, size_t scid_len,
+                            const struct sockaddr_storage *peer,
+                            uint64_t now, uint64_t max_age_ms) {
+    uint64_t ts = 0;
+    uint8_t expect[MF_QUIC_TOKEN_LEN];
+    unsigned diff = 0;
+    int i;
+    if (tok_len != MF_QUIC_TOKEN_LEN || !quic_secret_ok) return 0;
+    for (i = 0; i < 8; i++) ts = (ts << 8) | tok[i];
+    if (ts > now || now - ts > max_age_ms) return 0;
+    quic_make_token(expect, scid, scid_len, peer, ts);
+    for (i = 0; i < MF_QUIC_TOKEN_LEN; i++)
+        diff |= (unsigned)(expect[i] ^ tok[i]);
+    return diff == 0;
+}
+
+/* RFC 9001 §5.8 Retry integrity key/nonce (QUIC v1). */
+static const uint8_t quic_retry_key[16] = {
+    0xbe, 0x0c, 0x69, 0x0b, 0x9f, 0x66, 0x57, 0x5a,
+    0x1d, 0x76, 0x6b, 0x54, 0xe3, 0x68, 0xc8, 0x4e
+};
+static const uint8_t quic_retry_nonce[12] = {
+    0x46, 0x15, 0x99, 0xd3, 0x5d, 0x63, 0x2b,
+    0xf2, 0x23, 0x98, 0x25, 0xbb
+};
+
+static QuicUdpConn *quic_udp_alloc(uint64_t now, uint64_t idle_ms) {
+    unsigned i;
+    QuicUdpConn *oldest = NULL;
+    for (i = 0; i < MF_QUIC_UDP_MAX_CONNS; i++) {
+        if (!quic_udp_conns[i].in_use) {
+            memset(&quic_udp_conns[i], 0, sizeof(quic_udp_conns[i]));
+            quic_udp_conns[i].last_ms = now;
+            quic_udp_conns[i].idle_ms = idle_ms;
+            return &quic_udp_conns[i];
+        }
+        if (!oldest || quic_udp_conns[i].last_ms < oldest->last_ms)
+            oldest = &quic_udp_conns[i];
+    }
+    if (!oldest) return NULL;
+    memset(oldest, 0, sizeof(*oldest));
+    oldest->last_ms = now;
+    oldest->idle_ms = idle_ms;
+    return oldest;
+}
+
+static void quic_udp_sweep(uint64_t now) {
+    unsigned i;
+    for (i = 0; i < MF_QUIC_UDP_MAX_CONNS; i++) {
+        if (quic_udp_conns[i].in_use &&
+            now - quic_udp_conns[i].last_ms > quic_udp_conns[i].idle_ms)
+            quic_udp_conns[i].in_use = 0;
+    }
+}
+
+static void quic_send_to(int fd, const struct sockaddr_storage *to,
+                         socklen_t tolen, const uint8_t *buf, size_t len) {
+    ssize_t n;
+    do {
+        n = sendto(fd, buf, len, 0, (const struct sockaddr *)to, tolen);
+    } while (n < 0 && errno == EINTR);
+}
+
+static size_t quic_build_vn(uint8_t *out, size_t cap,
+                            const uint8_t *dcid, size_t dcid_len,
+                            const uint8_t *scid, size_t scid_len) {
+    size_t off = 0;
+    if (dcid_len > 20 || scid_len > 20) return 0;
+    if (cap < 1 + 4 + 1 + dcid_len + 1 + scid_len + 4) return 0;
+    out[off++] = 0x80;
+    out[off++] = 0; out[off++] = 0; out[off++] = 0; out[off++] = 0;
+    out[off++] = (uint8_t)dcid_len;
+    if (dcid_len) memcpy(out + off, dcid, dcid_len);
+    off += dcid_len;
+    out[off++] = (uint8_t)scid_len;
+    if (scid_len) memcpy(out + off, scid, scid_len);
+    off += scid_len;
+    out[off++] = 0; out[off++] = 0; out[off++] = 0; out[off++] = QUIC_VERSION_V1;
+    return off;
+}
+
+static void quic_handle_datagram(int li, const uint8_t *buf, size_t len,
+                                 const struct sockaddr_storage *src,
+                                 socklen_t srclen) {
+    QuicHeader h;
+    uint64_t now = now_ms();
+    uint64_t idle_ms = (uint64_t)(cfg.sites[quic_listeners[li].first_site].quic_idle_timeout
+                                      ? cfg.sites[quic_listeners[li].first_site].quic_idle_timeout
+                                      : 30u) * 1000ull;
+    int lfd = quic_listeners[li].fd;
+    QuicUdpConn *c = NULL;
+    unsigned i;
+
+    if (len == 0) return;
+    if (quic_header_parse(buf, len, 0, &h) != 0) return;
+    if (!h.is_long || h.version == 0) return;
+
+    if (h.version != QUIC_VERSION_V1) {
+        /* Unsupported version: Version Negotiation listing v1. */
+        uint8_t out[128], sscid[8];
+        size_t vn;
+        if (mf_random_bytes(sscid, sizeof(sscid)) != 0) memset(sscid, 0x51, sizeof(sscid));
+        vn = quic_build_vn(out, sizeof(out), h.scid, h.scid_len, sscid, sizeof(sscid));
+        if (vn == 0 || vn > len * 3) return;
+        quic_send_to(lfd, src, srclen, out, vn);
+        return;
+    }
+    if (h.packet_type != QUIC_PKT_INITIAL) return;
+    /* RFC 9000 §14.1: servers MUST discard Initial packets in UDP datagrams
+     * smaller than the minimum 1200-byte maximum datagram size. */
+    if (len < 1200) return;
+
+    /* Existing connection by server-chosen SCID (client's post-Retry DCID)
+     * or by the original client-chosen DCID (retransmitted Initial). */
+    for (i = 0; i < MF_QUIC_UDP_MAX_CONNS; i++) {
+        QuicUdpConn *k = &quic_udp_conns[i];
+        if (!k->in_use) continue;
+        if (k->scid_len == h.dcid_len &&
+            (h.dcid_len == 0 || memcmp(k->scid, h.dcid, h.dcid_len) == 0)) {
+            c = k;
+            break;
+        }
+        if (k->odcid_len == h.dcid_len && h.dcid_len > 0 &&
+            memcmp(k->odcid, h.dcid, h.dcid_len) == 0) {
+            c = k;
+            break;
+        }
+    }
+    if (c && !quic_peer_equal(&c->peer, src)) {
+        /* Off-path packet reusing a CID from a different address. */
+        if (!c->address_validated) return;
+        c->peer = *src;
+        c->peer_len = srclen;
+    }
+    if (c) {
+        c->last_ms = now;
+        quic_aa_on_received(&c->aa, len);
+        if (!c->address_validated && h.token_len == MF_QUIC_TOKEN_LEN &&
+            quic_check_token(h.token, h.token_len, h.dcid, h.dcid_len,
+                             src, now, MF_QUIC_RETRY_MAX_AGE_MS)) {
+            c->address_validated = 1;
+            c->aa.address_validated = 1;
+            /* TLS 1.3 Initial handling (ServerHello flight over CRYPTO
+             * stream using connection Initial keys) is wired above this
+             * ingress layer; nothing else to send at the transport gate. */
+            return;
+        }
+    } else {
+        c = quic_udp_alloc(now, idle_ms);
+        if (!c) return;
+        if (mf_random_bytes(c->scid, MF_QUIC_SCID_LEN) != 0)
+            memset(c->scid, 0x53, MF_QUIC_SCID_LEN);
+        c->scid_len = MF_QUIC_SCID_LEN;
+        if (h.dcid_len > 0 && h.dcid_len <= sizeof(c->odcid)) {
+            memcpy(c->odcid, h.dcid, h.dcid_len);
+            c->odcid_len = h.dcid_len;
+        }
+        c->peer = *src;
+        c->peer_len = srclen;
+        c->in_use = 1;
+        c->address_validated = 0;
+        quic_aa_init(&c->aa);
+        quic_aa_on_received(&c->aa, len);
+    }
+
+    /* Unvalidated (or wrong/absent token): send Retry if the 3x
+     * anti-amplification budget allows it. */
+    {
+        uint8_t out[256], tok[MF_QUIC_TOKEN_LEN], tag[32];
+        uint8_t pseudo[1 + 20 + 256];
+        size_t off = 0, tag_len = 0, plen = 0;
+        if (h.scid_len > 20) return;
+        quic_make_token(tok, c->scid, c->scid_len, &c->peer, now);
+        out[off++] = 0xf0;              /* long, Retry, unused */
+        out[off++] = 0; out[off++] = 0; out[off++] = 0; out[off++] = QUIC_VERSION_V1;
+        out[off++] = (uint8_t)h.scid_len;
+        memcpy(out + off, h.scid, h.scid_len); off += h.scid_len;
+        out[off++] = (uint8_t)c->scid_len;
+        memcpy(out + off, c->scid, c->scid_len); off += c->scid_len;
+        memcpy(out + off, tok, sizeof(tok)); off += sizeof(tok);
+        /* RFC 9001 §5.8 pseudo-packet = ODCID len || ODCID || Retry w/o tag,
+         * where ODCID is the destination CID of the client's first Initial. */
+        pseudo[plen++] = (uint8_t)c->odcid_len;
+        memcpy(pseudo + plen, c->odcid, c->odcid_len); plen += c->odcid_len;
+        memcpy(pseudo + plen, out, off); plen += off;
+        if (quic_tls_aead_seal(QUIC_AEAD_AES128GCM, quic_retry_key, 16,
+                               quic_retry_nonce, 12,
+                               pseudo, plen, (const uint8_t *)"", 0,
+                               tag, &tag_len) != 0)
+            return;
+        if (tag_len != 16) return;
+        memcpy(out + off, tag, 16); off += 16;
+        if (!quic_aa_can_send(&c->aa, off)) return;
+        quic_send_to(lfd, &c->peer, c->peer_len, out, off);
+        quic_aa_on_sent(&c->aa, off);
+    }
+}
+
+static void quic_handle_datagrams(int li) {
+    uint8_t buf[2048];
+    for (;;) {
+        struct sockaddr_storage src;
+        socklen_t srclen = sizeof(src);
+        ssize_t n = recvfrom(quic_listeners[li].fd, buf, sizeof(buf), 0,
+                             (struct sockaddr *)&src, &srclen);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (n > 0)
+            quic_handle_datagram(li, buf, (size_t)n, &src, srclen);
+    }
+}
+
 static void addr_to_str(const struct sockaddr_storage *addr, char *out, size_t cap) {
     if (addr->ss_family == AF_INET6) {
         const struct sockaddr_in6 *a6 = (const struct sockaddr_in6 *)addr;
@@ -4648,6 +5082,29 @@ static void worker_loop(void) {
             }
         }
     }
+    build_quic_listeners();
+    for (li = 0; li < quic_listener_count; li++) {
+        struct epoll_event qev;
+        quic_listeners[li].fd = make_quic_listener(&quic_listeners[li].address);
+        memset(&qev, 0, sizeof(qev));
+        qev.events = EPOLLIN;
+        qev.data.ptr = (void *)((uintptr_t)((quic_listeners[li].fd << 8) | 6));
+#ifdef EPOLLEXCLUSIVE
+        qev.events |= EPOLLEXCLUSIVE;
+#endif
+        if (epoll_ctl(ep_fd, EPOLL_CTL_ADD, quic_listeners[li].fd, &qev)) {
+#ifdef EPOLLEXCLUSIVE
+            qev.events &= ~(unsigned)EPOLLEXCLUSIVE;
+            if (epoll_ctl(ep_fd, EPOLL_CTL_ADD, quic_listeners[li].fd, &qev)) {
+                perror("epoll_ctl quic listen");
+                exit(1);
+            }
+#else
+            perror("epoll_ctl quic listen");
+            exit(1);
+#endif
+        }
+    }
     caches = calloc(cfg.site_count, sizeof(Cache));
     if (!caches) {
         fprintf(stderr, "cache allocation failed\n");
@@ -4700,6 +5157,7 @@ static void worker_loop(void) {
             break;
         }
         dl_sweep();
+        quic_udp_sweep(now_ms());
         for (i = 0; i < n; i++) {
             if (events[i].data.ptr && (((uintptr_t)events[i].data.ptr & 7u) == 2u)) {
                 /* Listener socket event: data.ptr is (fd << 8) | 2. The
@@ -4711,6 +5169,17 @@ static void worker_loop(void) {
                 for (j = 0; j < listener_count; j++)
                     if (listeners[j].fd == lfd) {
                         accept_connections((int)j);
+                        break;
+                    }
+                continue;
+            }
+            if (events[i].data.ptr &&
+                (((uintptr_t)events[i].data.ptr & 7u) == 6u)) {
+                unsigned qj;
+                int qfd = (int)((uintptr_t)events[i].data.ptr >> 8);
+                for (qj = 0; qj < quic_listener_count; qj++)
+                    if (quic_listeners[qj].fd == qfd) {
+                        quic_handle_datagrams((int)qj);
                         break;
                     }
                 continue;
@@ -4860,6 +5329,7 @@ static void worker_loop(void) {
     {
         unsigned l;
         for (l = 0; l < listener_count; l++) close(listeners[l].fd);
+        for (l = 0; l < quic_listener_count; l++) close(quic_listeners[l].fd);
     }
     if (tls_ctx) {
         mf_tls_context_destroy(tls_ctx);
@@ -4909,6 +5379,10 @@ static int site_reload_safe(const Site *a, const Site *b) {
     if (a->tls_listen_count != b->tls_listen_count) return 0;
     for (i = 0; i < a->tls_listen_count; i++)
         if (!address_equal(&a->tls_listen[i], &b->tls_listen[i])) return 0;
+    if (a->quic_listen_count != b->quic_listen_count) return 0;
+    for (i = 0; i < a->quic_listen_count; i++)
+        if (!address_equal(&a->quic_listen[i], &b->quic_listen[i])) return 0;
+    if (a->quic_idle_timeout != b->quic_idle_timeout) return 0;
     if (a->cache_bytes != b->cache_bytes ||
         a->cache_file_max != b->cache_file_max ||
         a->cache_entries != b->cache_entries ||
@@ -5283,10 +5757,12 @@ int main(int argc, char **argv) {
            MF_VERSION, cfg.workers, cfg.max_connections);
 
     if (setup_tls()) return 1;
+    quic_secret_init();
 
     /* The listener table is built here (build_listeners); sockets are
      * still created later in the worker loop. */
     build_listeners();
+    build_quic_listeners();
 
     /* Log each listener. */
     for (i = 0; i < listener_count; i++) {
@@ -5304,6 +5780,23 @@ int main(int argc, char **argv) {
             snprintf(addr, sizeof(addr), "%s:%u", ip, l->address.port);
         }
         mf_log(MF_LOG_INFO, "listening on %s (tls=%d)", addr, l->tls);
+    }
+    {
+        unsigned qi;
+        for (qi = 0; qi < quic_listener_count; qi++) {
+            char addr[64];
+            const Address *a = &quic_listeners[qi].address;
+            if (a->ipv6) {
+                char ip[INET6_ADDRSTRLEN];
+                inet_ntop(AF_INET6, a->v6, ip, sizeof(ip));
+                snprintf(addr, sizeof(addr), "[%s]:%u", ip, a->port);
+            } else {
+                char ip[INET_ADDRSTRLEN];
+                inet_ntop(AF_INET, a->v4, ip, sizeof(ip));
+                snprintf(addr, sizeof(addr), "%s:%u", ip, a->port);
+            }
+            mf_log(MF_LOG_INFO, "listening on %s (quic/udp)", addr);
+        }
     }
     if (cfg.admin_listen) {
         mf_log(MF_LOG_INFO, "admin control socket: %s",
