@@ -70,6 +70,8 @@ struct MfTlsContext {
     int tickets_enabled;
     unsigned min_major;
     unsigned min_minor;
+    int refs;                   /* live TLS connections using this ctx */
+    int retired;               /* swapped out by config reload */
 };
 
 /* Suite preference order (RFC 9325 section 4.2, RFC 7905). Names are
@@ -725,6 +727,7 @@ MfTlsConn *mf_tls_conn_create(MfTlsContext *ctx, int fd, uint64_t site_mask,
         return NULL;
     }
     mbedtls_ssl_set_bio(&c->ssl, c, bio_output, bio_input, NULL);
+    ctx->refs++;
     return c;
 }
 
@@ -898,10 +901,20 @@ void mf_tls_close_notify(MfTlsConn *conn) {
 }
 
 void mf_tls_conn_destroy(MfTlsConn *conn) {
+    MfTlsContext *ctx;
     if (!conn) return;
+    ctx = conn->ctx;
     mbedtls_ssl_free(&conn->ssl);
     buffer_free(&conn->in);
     free(conn);
+    if (ctx && --ctx->refs <= 0 && ctx->retired)
+        mf_tls_context_destroy(ctx);
+}
+
+void mf_tls_context_retire(MfTlsContext *ctx) {
+    if (!ctx) return;
+    ctx->retired = 1;
+    if (ctx->refs <= 0) mf_tls_context_destroy(ctx);
 }
 
 
