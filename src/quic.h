@@ -85,9 +85,49 @@ void quic_compute_iv(const uint8_t *base_iv, size_t iv_len, uint64_t pn,
 /* Packet number length (1..4) from the low 2 bits of a first byte. */
 int quic_pn_len_from_first_byte(uint8_t first_byte);
 
+/* Keys derived from a TLS 1.3 traffic secret for one protection level
+ * (RFC 9001 §5.1). */
+typedef struct {
+    int aead;                /* QUIC_AEAD_* */
+    int hp;                  /* QUIC_HP_* */
+    uint8_t key[32];
+    size_t key_len;
+    uint8_t iv[12];
+    uint8_t hp_key[32];
+    size_t hp_key_len;
+} QuicPacketKeys;
+
+/* Derive key/iv/hp from a traffic secret using the suite's hash function. */
+int quic_derive_packet_keys(int hash, int aead, const uint8_t *secret,
+                            size_t secret_len, QuicPacketKeys *out);
+
+/* Protect a packet: copy header (unprotected, including packet number),
+ * AEAD-seal payload with AAD = header, then apply header protection using
+ * the sample at pn_offset + 4 (RFC 9001 §5.4.2). Returns 0 on success. */
+int quic_packet_protect(const QuicPacketKeys *keys, int is_long,
+                        uint64_t pn, int pn_len,
+                        const uint8_t *header, size_t header_len,
+                        int pn_offset,
+                        const uint8_t *payload, size_t payload_len,
+                        uint8_t *out, size_t cap, size_t *out_len);
+
+/* Unprotect a packet in place: packet[0..] is the protected packet. Removes
+ * header protection (header bytes modified in place), recovers packet number
+ * from largest_pn, AEAD-opens payload into plaintext. Returns 0 on success. */
+int quic_packet_unprotect(const QuicPacketKeys *keys, int is_long,
+                          uint64_t largest_pn,
+                          uint8_t *packet, size_t packet_len,
+                          int pn_offset,
+                          uint8_t *plaintext, size_t plaintext_cap,
+                          size_t *plaintext_len,
+                          uint64_t *pn_out, size_t *header_len_out);
+
 /* RFC 9001 §5.3 Initial packet protection / unprotection.
  * aad is the unprotected header (including PN) for protect; for unprotect a
- * work copy of the header is rebuilt internally. */
+ * work copy of the header is rebuilt internally.
+ * quic_protect_initial_packet: *out_len is the capacity of `packet` on input
+ * and receives the output length. quic_unprotect_initial_packet:
+ * *payload_len_out is the capacity of `payload_out` on input. */
 int quic_protect_initial_packet(const uint8_t *dcid, size_t dcid_len,
                                 uint64_t pn, int pn_len,
                                 const uint8_t *payload, size_t payload_len,
