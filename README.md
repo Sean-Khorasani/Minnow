@@ -471,8 +471,8 @@ Additional Minnow measurements:
 | 404 / 304 / 206 range, c=20 | 252,186 / 243,191 / 277,829 req/s |
 | Dynamic gzip / gzip sidecar, c=20 | 200,481 / 271,199 req/s |
 | wrk closed-loop, static 1 KiB c=20 | 283,402 req/s; p50 36 µs, p99 188 µs |
-| Binary size (unstripped / stripped) | 422,960 B / 383,136 B |
-| Idle RSS (full TLS/QUIC probe config) | 9,284 KiB |
+| Binary size (unstripped / stripped) | 431,360 B / 391,328 B |
+| Idle RSS (full TLS/QUIC probe config) | 9,268 KiB |
 
 `wrk` and `ab` are closed-loop load generators; tail numbers are observed
 percentiles, not coordinated-omission-corrected latency. Results vary with
