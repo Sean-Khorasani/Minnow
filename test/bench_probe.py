@@ -4,7 +4,7 @@
 Measures binary size, idle RSS, HTTP/1.1 keep-alive throughput, TLS 1.3
 keep-alive throughput (Python ssl) and optional QUIC v1 handshake latency via
 OpenSSL 4 s_client. Prints BENCH lines suitable for before/after optimization
-comparisons. Usage: python3 test/bench_probe.py <webserver_binary> [count]
+comparisons. Usage: python3 test/bench_probe.py <minnow_binary> [count]
 """
 import os
 import signal
