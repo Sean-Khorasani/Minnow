@@ -406,7 +406,11 @@ CacheEntry *cache_lookup_hint(Cache *cache, const char *path, uint64_t now,
                               int force_revalidate, CacheEntry *hint,
                               int *rc) {
     CacheEntry *entry = NULL;
-    if (cache && hint &&
+    if (!cache) {
+        if (rc) *rc = 500;
+        return NULL;
+    }
+    if (hint &&
         hint >= cache->entries &&
         hint < cache->entries + cache->capacity &&
         !hint->orphan && hint->path && strcmp(hint->path, path) == 0 &&
