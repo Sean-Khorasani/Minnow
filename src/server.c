@@ -2056,6 +2056,230 @@ static void ensure_req_id(Conn *c) {
     }
 }
 
+enum { MF_BUILTIN_NONE = 0, MF_BUILTIN_HEALTH = 1, MF_BUILTIN_METRICS = 2 };
+
+static int builtin_endpoint_path(const Site *site, const char *path) {
+    if (!site || !path) return MF_BUILTIN_NONE;
+    if (site->health_path[0] && !strcmp(site->health_path, path))
+        return MF_BUILTIN_HEALTH;
+    if (site->metrics_path[0] && !strcmp(site->metrics_path, path))
+        return MF_BUILTIN_METRICS;
+    return MF_BUILTIN_NONE;
+}
+
+static void metrics_label_escape(Buffer *b, const char *s) {
+    if (!s) return;
+    for (; *s; s++) {
+        unsigned char ch = (unsigned char)*s;
+        if (ch == '\\' || ch == '"') {
+            char esc[2];
+            esc[0] = '\\';
+            esc[1] = (char)ch;
+            buffer_append(b, esc, 2);
+        } else if (ch == '\n') {
+            buffer_puts(b, "\\n");
+        } else {
+            char one = (char)ch;
+            buffer_append(b, &one, 1);
+        }
+    }
+}
+
+static void metrics_site_labels(Buffer *b, unsigned idx, const Site *site) {
+    const char *nm = "";
+    unsigned k;
+    for (k = 0; site && k < site->name_count && k < MF_MAX_NAMES; k++) {
+        if (site->names[k].name[0]) {
+            nm = site->names[k].name;
+            break;
+        }
+    }
+    buffer_printf(b, "site=\"%u\",server_name=\"", idx);
+    metrics_label_escape(b, nm);
+    buffer_puts(b, "\"");
+}
+
+static void builtin_site_stats(unsigned idx, uint64_t *req, uint64_t *e4,
+                               uint64_t *e5, uint64_t *bytes,
+                               uint32_t *active, unsigned *state) {
+    if (mf_ctl && idx < cfg.site_count) {
+        *req = __atomic_load_n(&mf_ctl->sites[idx].requests, __ATOMIC_RELAXED);
+        *e4 = __atomic_load_n(&mf_ctl->sites[idx].err_4xx, __ATOMIC_RELAXED);
+        *e5 = __atomic_load_n(&mf_ctl->sites[idx].err_5xx, __ATOMIC_RELAXED);
+        *bytes = __atomic_load_n(&mf_ctl->sites[idx].bytes_out, __ATOMIC_RELAXED);
+        *active = __atomic_load_n(&mf_ctl->sites[idx].active, __ATOMIC_RELAXED);
+        *state = __atomic_load_n(&mf_ctl->sites[idx].state, __ATOMIC_ACQUIRE);
+        if (*state > MF_SITE_DRAINING) *state = MF_SITE_RUNNING;
+    } else {
+        *req = *e4 = *e5 = *bytes = 0;
+        *active = 0;
+        *state = MF_SITE_RUNNING;
+    }
+}
+
+/* Built-in health JSON and Prometheus text endpoints (configured per site). */
+static void serve_builtin_endpoint(Conn *c, int kind) {
+    int is_head = slice_ieq(c->req.method, "HEAD");
+    unsigned site_idx;
+    if (!c || !c->site) return;
+    if (!is_head && !slice_ieq(c->req.method, "GET")) {
+        send_error(c, 405);
+        return;
+    }
+    site_idx = (unsigned)(c->site - cfg.sites);
+    if (kind == MF_BUILTIN_HEALTH) {
+        uint64_t req, e4, e5, bytes;
+        uint32_t active;
+        unsigned state;
+        char body[160];
+        const char *sname;
+        int ok, blen;
+        builtin_site_stats(site_idx, &req, &e4, &e5, &bytes, &active, &state);
+        ok = (state == MF_SITE_RUNNING);
+        sname = mf_site_state_name((SiteState)state);
+        if (!sname || sname[0] == '?') sname = "running";
+        blen = snprintf(body, sizeof(body),
+                        "{\"status\":\"%s\",\"state\":\"%s\"}\n",
+                        ok ? "ok" : "unavailable", sname);
+        if (blen < 0) blen = 0;
+        if ((size_t)blen >= sizeof(body)) blen = (int)sizeof(body) - 1;
+        conn_out_reset(c);
+        buffer_printf(&c->out,
+                      "HTTP/1.1 %d %s\r\nDate: %s\r\n"
+                      "Content-Type: application/json\r\n"
+                      "Cache-Control: no-store\r\n"
+                      "Content-Length: %d\r\n"
+                      "X-Request-Id: %s\r\nConnection: %s\r\n\r\n",
+                      ok ? 200 : 503, status_text(ok ? 200 : 503),
+                      http_date_now(), blen,
+                      c->req_id[0] ? c->req_id : "-",
+                      c->req.keep_alive ? "keep-alive" : "close");
+        if (!is_head) buffer_append(&c->out, body, (size_t)blen);
+        c->ctl_status = ok ? 200 : 503;
+        c->ctl_bytes = is_head ? 0 : (uint64_t)blen;
+    } else {
+        Buffer body = {0};
+        unsigned i;
+        unsigned workers = cfg.workers;
+        uint64_t uptime_s = 0;
+        if (mf_ctl) {
+            uint64_t now = now_ms();
+            uint64_t boot = __atomic_load_n(&mf_ctl->boot_ms, __ATOMIC_RELAXED);
+            uint32_t wc = __atomic_load_n(&mf_ctl->worker_count, __ATOMIC_RELAXED);
+            if (now > boot) uptime_s = (now - boot) / 1000u;
+            if (wc) workers = wc;
+        }
+        buffer_puts(&body, "# HELP minnow_up Whether Minnow is serving.\n"
+                           "# TYPE minnow_up gauge\nminnow_up 1\n");
+        buffer_printf(&body,
+                      "# HELP minnow_uptime_seconds Process uptime in seconds.\n"
+                      "# TYPE minnow_uptime_seconds gauge\n"
+                      "minnow_uptime_seconds %llu\n"
+                      "# HELP minnow_workers Active worker processes.\n"
+                      "# TYPE minnow_workers gauge\nminnow_workers %u\n"
+                      "# HELP minnow_build_info Build information.\n"
+                      "# TYPE minnow_build_info gauge\n"
+                      "minnow_build_info{version=\"" MF_VERSION "\"} 1\n"
+                      "# HELP minnow_requests_total Completed HTTP requests.\n"
+                      "# TYPE minnow_requests_total counter\n",
+                      (unsigned long long)uptime_s, workers);
+        for (i = 0; i < cfg.site_count; i++) {
+            const Site *site = &cfg.sites[i];
+            uint64_t req, e4, e5, bytes;
+            uint32_t active;
+            unsigned state;
+            builtin_site_stats(i, &req, &e4, &e5, &bytes, &active, &state);
+            buffer_puts(&body, "minnow_requests_total{");
+            metrics_site_labels(&body, i, site);
+            buffer_printf(&body, "} %llu\n", (unsigned long long)req);
+        }
+        buffer_puts(&body,
+                    "# HELP minnow_requests_4xx_total Completed 4xx responses.\n"
+                    "# TYPE minnow_requests_4xx_total counter\n");
+        for (i = 0; i < cfg.site_count; i++) {
+            const Site *site = &cfg.sites[i];
+            uint64_t req, e4, e5, bytes;
+            uint32_t active;
+            unsigned state;
+            builtin_site_stats(i, &req, &e4, &e5, &bytes, &active, &state);
+            buffer_puts(&body, "minnow_requests_4xx_total{");
+            metrics_site_labels(&body, i, site);
+            buffer_printf(&body, "} %llu\n", (unsigned long long)e4);
+        }
+        buffer_puts(&body,
+                    "# HELP minnow_requests_5xx_total Completed 5xx responses.\n"
+                    "# TYPE minnow_requests_5xx_total counter\n");
+        for (i = 0; i < cfg.site_count; i++) {
+            const Site *site = &cfg.sites[i];
+            uint64_t req, e4, e5, bytes;
+            uint32_t active;
+            unsigned state;
+            builtin_site_stats(i, &req, &e4, &e5, &bytes, &active, &state);
+            buffer_puts(&body, "minnow_requests_5xx_total{");
+            metrics_site_labels(&body, i, site);
+            buffer_printf(&body, "} %llu\n", (unsigned long long)e5);
+        }
+        buffer_puts(&body,
+                    "# HELP minnow_bytes_sent_total Response body bytes sent.\n"
+                    "# TYPE minnow_bytes_sent_total counter\n");
+        for (i = 0; i < cfg.site_count; i++) {
+            const Site *site = &cfg.sites[i];
+            uint64_t req, e4, e5, bytes;
+            uint32_t active;
+            unsigned state;
+            builtin_site_stats(i, &req, &e4, &e5, &bytes, &active, &state);
+            buffer_puts(&body, "minnow_bytes_sent_total{");
+            metrics_site_labels(&body, i, site);
+            buffer_printf(&body, "} %llu\n", (unsigned long long)bytes);
+        }
+        buffer_puts(&body,
+                    "# HELP minnow_active_connections Open connections per site.\n"
+                    "# TYPE minnow_active_connections gauge\n");
+        for (i = 0; i < cfg.site_count; i++) {
+            const Site *site = &cfg.sites[i];
+            uint64_t req, e4, e5, bytes;
+            uint32_t active;
+            unsigned state;
+            builtin_site_stats(i, &req, &e4, &e5, &bytes, &active, &state);
+            buffer_puts(&body, "minnow_active_connections{");
+            metrics_site_labels(&body, i, site);
+            buffer_printf(&body, "} %u\n", active);
+        }
+        buffer_puts(&body,
+                    "# HELP minnow_site_state Site state: 0 running, 1 paused, 2 draining.\n"
+                    "# TYPE minnow_site_state gauge\n");
+        for (i = 0; i < cfg.site_count; i++) {
+            const Site *site = &cfg.sites[i];
+            uint64_t req, e4, e5, bytes;
+            uint32_t active;
+            unsigned state;
+            builtin_site_stats(i, &req, &e4, &e5, &bytes, &active, &state);
+            buffer_puts(&body, "minnow_site_state{");
+            metrics_site_labels(&body, i, site);
+            buffer_printf(&body, "} %u\n", state);
+        }
+        conn_out_reset(c);
+        buffer_printf(&c->out,
+                      "HTTP/1.1 200 OK\r\nDate: %s\r\n"
+                      "Content-Type: text/plain; version=0.0.4; charset=utf-8\r\n"
+                      "Cache-Control: no-store\r\n"
+                      "Content-Length: %zu\r\n"
+                      "X-Request-Id: %s\r\nConnection: %s\r\n\r\n",
+                      http_date_now(), body.len,
+                      c->req_id[0] ? c->req_id : "-",
+                      c->req.keep_alive ? "keep-alive" : "close");
+        if (!is_head) buffer_append(&c->out, body.data ? body.data : "",
+                                    body.len);
+        c->ctl_status = 200;
+        c->ctl_bytes = is_head ? 0 : (uint64_t)body.len;
+        buffer_free(&body);
+    }
+    c->state = 2;
+    c->gw_resp_filtered = 1; /* observability responses bypass transforms */
+    dl_clear(c);
+    if (!c->fake) conn_update(c);
+}
+
 static void dispatch_request(Conn *c) {
     /* Assign a unique request ID for tracing (honors a client-supplied
      * X-Request-Id). */
@@ -2111,35 +2335,46 @@ static void dispatch_request(Conn *c) {
                 mf_conn_set_site(c->ctl_slot, (unsigned)(picked - cfg.sites));
         }
     }
-    /* Runtime control: a paused or draining site answers NEW requests with
-     * 503 + Retry-After. Established connections, WebSocket tunnels and the
-     * cache all survive — only fresh requests are held back. */
+    /* Built-in health/metrics endpoints bypass pause/redirect but still run
+     * through API gateway rules below. */
     {
-        int state = mf_site_state((unsigned)(c->site - cfg.sites));
-        if (state == MF_SITE_PAUSED || state == MF_SITE_DRAINING) {
-            send_error(c, 503);
+        int bep = r ? MF_BUILTIN_NONE
+                    : builtin_endpoint_path(c->site, c->path);
+        if (!bep) {
+            /* Runtime control: a paused or draining site answers NEW requests
+             * with 503 + Retry-After. Established connections, WebSocket
+             * tunnels and the cache all survive. */
+            int state = mf_site_state((unsigned)(c->site - cfg.sites));
+            if (state == MF_SITE_PAUSED || state == MF_SITE_DRAINING) {
+                send_error(c, 503);
+                conn_update(c);
+                return;
+            }
+            /* HTTP to HTTPS redirect (config directive 'redirect'). Applied
+             * after the site block is resolved so per-server redirect URLs
+             * work. */
+            if (c->site->redirect_line > 0 && c->site->redirect_url[0]) {
+                send_redirect(c, c->site->redirect_url);
+                return;
+            }
+        }
+        /* API gateway: API key auth, rate limits, request signing and request
+         * header transformations run before path-error responses or routing so
+         * unauthenticated/tampered requests cannot probe path decoding first. */
+        if (c->site->api_auth || c->site->rate_limit_count ||
+            c->site->request_signing || c->site->req_header_set_count ||
+            c->site->req_header_remove_count) {
+            if (gateway_apply_request(c, c->in.data, c->req.header_len)) return;
+        }
+        if (r) {
+            send_error(c, r);
             conn_update(c);
             return;
         }
-    }
-    /* HTTP to HTTPS redirect (config directive 'redirect'). Applied after
-     * the site block is resolved so per-server redirect URLs work. */
-    if (c->site->redirect_line > 0 && c->site->redirect_url[0]) {
-        send_redirect(c, c->site->redirect_url);
-        return;
-    }
-    /* API gateway: API key auth, rate limits, request signing and request
-     * header transformations run before path-error responses or routing so
-     * unauthenticated/tampered requests cannot probe path decoding first. */
-    if (c->site->api_auth || c->site->rate_limit_count ||
-        c->site->request_signing || c->site->req_header_set_count ||
-        c->site->req_header_remove_count) {
-        if (gateway_apply_request(c, c->in.data, c->req.header_len)) return;
-    }
-    if (r) {
-        send_error(c, r);
-        conn_update(c);
-        return;
+        if (bep) {
+            serve_builtin_endpoint(c, bep);
+            return;
+        }
     }
     /* h2c Upgrade (RFC 9113 §3.2): only when h2 is enabled for this site. */
     if (c->site->http2 && !c->is_h2 && check_upgrade_h2(c)) {
@@ -6301,6 +6536,9 @@ static int quic_h3_serve_bridge(void *arg, const H3Request *req,
             /* error response queued in fc.out */
         } else if (r) {
             send_error(&fc, r);
+        } else if (builtin_endpoint_path(site, fc.path)) {
+            serve_builtin_endpoint(&fc,
+                                   builtin_endpoint_path(site, fc.path));
         } else if (config_route(site, fc.path)) {
             /* Proxied/FastCGI/WebSocket routes are not bridged onto HTTP/3 yet. */
             send_error(&fc, 501);
@@ -9171,6 +9409,10 @@ static void dump_config(FILE *out, const Config *c) {
         fprintf(out, "    early-hints %u;\n", s->early_hints ? 1 : 0);
         if (s->redirect_url[0])
             fprintf(out, "    redirect %s;\n", s->redirect_url);
+        if (s->health_path[0])
+            fprintf(out, "    health_path %s;\n", s->health_path);
+        if (s->metrics_path[0])
+            fprintf(out, "    metrics_path %s;\n", s->metrics_path);
         fprintf(out, "    api_auth %d;\n", s->api_auth ? 1 : 0);
         fprintf(out, "    request_signing %d;\n",
                 s->request_signing ? 1 : 0);
