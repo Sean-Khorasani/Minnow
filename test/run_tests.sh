@@ -1516,7 +1516,7 @@ if "${CC:-cc}" -O2 -Wall -Wextra -Isrc -Isrc/tls -Ithird-party/mbedTLS/include \
     ok "QUIC crypto unit test compiles warning-free (mbedTLS backend)"
     QCRYPTO_OUT=$("$TMP/test_quic_crypto" 2>$TMP/test_quic_crypto.err || true)
     for grp in quic-crypto-rfc9001-initial-secrets quic-crypto-rfc9001-hp-mask \
-               quic-crypto-aead-roundtrip; do
+               quic-crypto-aead-roundtrip quic-crypto-rfc9001-retry-tag; do
         case "$QCRYPTO_OUT" in
             *"UNIT-PASS $grp"*) ok "quic crypto: $grp" ;;
             *) bad "quic crypto: $grp ($(cat $TMP/test_quic_crypto.err | head -3))" ;;
@@ -1531,7 +1531,7 @@ else
         ok "QUIC crypto unit test compiles warning-free (OpenSSL backend)"
         QCRYPTO_OUT=$("$TMP/test_quic_crypto" 2>$TMP/test_quic_crypto.err || true)
         for grp in quic-crypto-rfc9001-initial-secrets quic-crypto-rfc9001-hp-mask \
-                   quic-crypto-aead-roundtrip; do
+                   quic-crypto-aead-roundtrip quic-crypto-rfc9001-retry-tag; do
             case "$QCRYPTO_OUT" in
                 *"UNIT-PASS $grp"*) ok "quic crypto: $grp" ;;
                 *) bad "quic crypto: $grp ($(cat $TMP/test_quic_crypto.err | head -3))" ;;
@@ -1539,7 +1539,7 @@ else
         done
     else
         bad "QUIC crypto unit test compiles warning-free ($(cat $TMP/test_quic_crypto_build.log | head -3))"
-        for grp in 1 2 3; do bad "quic crypto #$grp (build failed)"; done
+        for grp in 1 2 3 4; do bad "quic crypto #$grp (build failed)"; done
     fi
 fi
 
@@ -2021,6 +2021,35 @@ if [ "$CERTC_PASSES" -lt 5 ]; then
     bad "cert_comp_probe emitted too few passing checks ($CERTC_PASSES)"
 fi
 fuser -k 18146/tcp 18147/tcp 18148/tcp 18149/tcp >/dev/null 2>&1 || true
+
+# --- QUIC over UDP: quic_listen, Version Negotiation, Retry, Alt-Svc ----
+echo
+echo "--- QUIC over UDP (quic_listen, Retry/VN, Alt-Svc) ---"
+QUIC_RC=0
+QUIC_OUT=$(python3 test/quic_udp_probe.py "$WS" 2>$TMP/quicudp.err) || QUIC_RC=$?
+QUIC_PASSES=0
+QUIC_FAILS=0
+while IFS= read -r qline; do
+    case "$qline" in
+        QUIC-PASS\ *)
+            ok "quic-udp: ${qline#QUIC-PASS }"
+            QUIC_PASSES=$((QUIC_PASSES + 1))
+            ;;
+        QUIC-FAIL\ *)
+            bad "quic-udp: ${qline#QUIC-FAIL }"
+            QUIC_FAILS=$((QUIC_FAILS + 1))
+            ;;
+    esac
+done <<EOF
+$QUIC_OUT
+EOF
+if [ "$QUIC_RC" -ne 0 ] && [ "$QUIC_FAILS" -eq 0 ]; then
+    bad "quic_udp_probe exited rc=$QUIC_RC ($(head -2 $TMP/quicudp.err))"
+fi
+if [ "$QUIC_PASSES" -lt 5 ]; then
+    bad "quic_udp_probe emitted too few passing checks ($QUIC_PASSES)"
+fi
+fuser -k 18150/tcp 18151/udp 18152/tcp >/dev/null 2>&1 || true
 
 # --- HTTP->HTTPS redirect (config directive 'redirect') ------------------
 echo
