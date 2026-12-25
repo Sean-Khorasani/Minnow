@@ -75,9 +75,12 @@ int mf_ctl_init(void) {
     __atomic_store_n(&ctl->max_sites, (uint32_t)MF_MAX_SITES, __ATOMIC_RELAXED);
     __atomic_store_n(&ctl->boot_ms, mono_ms(), __ATOMIC_RELAXED);
     __atomic_store_n(&ctl->master_pid, getpid(), __ATOMIC_RELAXED);
+    /* Treiber stack of free slot indices: free_list[i] holds the next
+     * free slot, UINT32_MAX terminates the list. */
     for (i = 0; i < MF_CTL_MAX_CONNS; i++)
         __atomic_store_n(&ctl->free_list[i],
-                         MF_CTL_MAX_CONNS - 1 - i, __ATOMIC_RELAXED);
+                         i + 1 < MF_CTL_MAX_CONNS ? i + 1 : UINT32_MAX,
+                         __ATOMIC_RELAXED);
     __atomic_store_n(&ctl->conn_free_head, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&ctl->conn_count, 0u, __ATOMIC_RELAXED);
     __atomic_store_n(&ctl->log_level, (uint32_t)mf_log_level, __ATOMIC_RELAXED);
@@ -210,10 +213,11 @@ void mf_conn_del(uint32_t slot) {
                                __ATOMIC_RELAXED);
         __atomic_fetch_sub(&mf_ctl->conn_count, 1u, __ATOMIC_RELAXED);
     }
-    /* Push the slot back onto the free list (lock-free stack). */
+    /* Push the slot back onto the free list (Treiber stack: next pointer
+     * lives in free_list[slot], CAS publishes the new head). */
     for (;;) {
         head = __atomic_load_n(&mf_ctl->conn_free_head, __ATOMIC_ACQUIRE);
-        __atomic_store_n(&mf_ctl->free_list[head], slot, __ATOMIC_RELAXED);
+        __atomic_store_n(&mf_ctl->free_list[slot], head, __ATOMIC_RELAXED);
         if (__atomic_compare_exchange_n(&mf_ctl->conn_free_head, &head, slot,
                                         0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
             break;
