@@ -1202,6 +1202,44 @@ int mf_tls_context_finalize(MfTlsContext *ctx, char *error, size_t error_len) {
         SSL_CTX_set_cipher_list(sc, TLS12_CIPHER_LIST);
         SSL_CTX_set_ciphersuites(sc, TLS13_CIPHER_LIST);
         SSL_CTX_set1_groups_list(sc, TLS_GROUP_LIST);
+        /* Mirror the main context's ticket/session state so tickets issued
+         * after the SNI switch to this carrier context are interchangeable
+         * with the main context and other workers (same keys, ticket count,
+         * session-cache mode and 0-RTT limits). */
+        if (ctx->ticket_ready &&
+            SSL_CTX_set_tlsext_ticket_keys(sc, ctx->ticket_keys,
+                                           sizeof(ctx->ticket_keys)) != 1) {
+            SSL_CTX_free(sc);
+            if (error && error_len)
+                snprintf(error, error_len,
+                         "site %u: tls_cert_compression failed to share session ticket keys",
+                         i);
+            return -1;
+        }
+        SSL_CTX_set_num_tickets(sc, SSL_CTX_get_num_tickets(ctx->ssl_ctx));
+        SSL_CTX_set_session_cache_mode(sc,
+                                       SSL_CTX_get_session_cache_mode(ctx->ssl_ctx));
+        if (ctx->early_data) {
+            if (SSL_CTX_set_max_early_data(sc, 0xffffffffu) != 1 ||
+                SSL_CTX_set_recv_max_early_data(sc, 0xffffffffu) != 1) {
+                SSL_CTX_free(sc);
+                if (error && error_len)
+                    snprintf(error, error_len,
+                             "site %u: tls_cert_compression failed to mirror early-data limits",
+                             i);
+                return -1;
+            }
+        }
+#if !defined(OPENSSL_NO_ECH)
+        if (ctx->ech_store && SSL_CTX_set1_echstore(sc, ctx->ech_store) != 1) {
+            SSL_CTX_free(sc);
+            if (error && error_len)
+                snprintf(error, error_len,
+                         "site %u: tls_cert_compression failed to mirror ECH config",
+                         i);
+            return -1;
+        }
+#endif
         SSL_CTX_set_alpn_select_cb(sc, alpn_select_cb, ctx);
         SSL_CTX_set_tlsext_status_cb(sc, ocsp_status_callback);
         SSL_CTX_set_tlsext_status_arg(sc, ctx);
