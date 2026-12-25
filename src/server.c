@@ -151,6 +151,7 @@ struct Conn {
     size_t fast_send_off;
     size_t fast_len;
     size_t fast_reqid_off;
+    size_t fast_date_off;
     const CacheEntry *fast_entry;
     const unsigned char *fast_data;
     size_t fast_size;
@@ -594,9 +595,10 @@ static void send_gateway_error(Conn *c, const MfGatewayResult *res,
     if ((size_t)blen >= sizeof(body)) blen = (int)sizeof(body) - 1;
     conn_out_reset(c);
     buffer_printf(out, "HTTP/1.1 %d %s\r\n"
+                       "Date: %s\r\n"
                        "Content-Type: application/json\r\n"
                        "Content-Length: %d\r\n",
-                  status, status_text(status), blen);
+                  status, status_text(status), http_date_now(), blen);
     if (www_auth)
         buffer_printf(out, "WWW-Authenticate: %s\r\n", www_auth);
     if (status == 429) {
@@ -706,8 +708,10 @@ static void send_error(Conn *c, int status) {
         if (c->site && c->site->quic_listen_count)
             snprintf(alt, sizeof(alt), "Alt-Svc: h3=\":%u\"; ma=86400\r\n",
                      (unsigned)c->site->quic_listen[0].port);
+        const char *date = http_date_now();
         if (status == 426) {
             buffer_printf(out, "HTTP/1.1 426 Upgrade Required\r\n"
+                               "Date: %s\r\n"
                                "Upgrade: websocket\r\n"
                                "Sec-WebSocket-Version: 13\r\n"
                                "Content-Type: text/plain; charset=utf-8\r\n"
@@ -715,35 +719,36 @@ static void send_error(Conn *c, int status) {
                                "%s"
                                "X-Request-Id: %s\r\n"
                                "Connection: %s\r\n\r\n%s",
-                          strlen(text), alt, reqid,
+                          date, strlen(text), alt, reqid,
                           c->req.keep_alive ? "keep-alive" : "close",
                           body);
         } else if (status == 503) {
             /* Paused site (admin `pause <site>`): tell the client to back off.
              * Keep-alive connections and WebSocket tunnels survive a pause. */
             buffer_printf(out, "HTTP/1.1 503 Service Unavailable\r\n"
+                               "Date: %s\r\n"
                                "Retry-After: 5\r\n"
                                "Content-Type: text/plain; charset=utf-8\r\n"
                                "Content-Length: %zu\r\n"
                                "%s"
                                "X-Request-Id: %s\r\n"
                                "Connection: %s\r\n\r\n%s",
-                          strlen(text), alt, reqid,
+                          date, strlen(text), alt, reqid,
                           c->req.keep_alive ? "keep-alive" : "close",
                           body);
         } else {
             buffer_printf(out, "HTTP/1.1 %d %s\r\n"
+                               "Date: %s\r\n"
                                "Content-Type: text/plain; charset=utf-8\r\n"
                                "Content-Length: %zu\r\n"
                                "%s"
                                "X-Request-Id: %s\r\n"
                                "Connection: %s\r\n\r\n%s",
-                          status, text, strlen(text), alt, reqid,
+                          status, text, date, strlen(text), alt, reqid,
                           c->req.keep_alive ? "keep-alive" : "close", body);
         }
     }
     c->state = 2;
-    c->closing = 0; /* queued for write; closed once flushed */
     c->ctl_status = status; /* counted once at finish_request */
     c->ctl_bytes = is_head ? 0 : strlen(text);
     dl_clear(c);
@@ -756,14 +761,14 @@ static void send_redirect(Conn *c, const char *url) {
     conn_out_reset(c);
     const char *reqid = c->req_id[0] ? c->req_id : "-";
     buffer_printf(out, "HTTP/1.1 301 Moved Permanently\r\n"
+                       "Date: %s\r\n"
                        "Location: %s\r\n"
                        "Content-Length: 0\r\n"
                        "X-Request-Id: %s\r\n"
                        "Connection: %s\r\n\r\n",
-                  url, reqid,
+                  http_date_now(), url, reqid,
                   c->req.keep_alive ? "keep-alive" : "close");
     c->state = 2;
-    c->closing = 0; /* queued for write; closed once flushed */
     c->ctl_status = 301;
     c->ctl_bytes = 0;
     dl_clear(c);
@@ -1084,9 +1089,10 @@ static void serve_304_variant(Conn *c, const char *etag, uint64_t mtime,
     conn_out_reset(c);
     const char *reqid = c->req_id[0] ? c->req_id : "-";
     buffer_printf(out, "HTTP/1.1 304 Not Modified\r\n"
+                       "Date: %s\r\n"
                        "ETag: %s\r\n"
                        "Last-Modified: %s\r\n",
-                  etag, date);
+                  http_date_now(), etag, date);
     if (content_encoding)
         buffer_printf(out, "Content-Encoding: %s\r\n", content_encoding);
     append_static_vary(c);
@@ -1295,8 +1301,8 @@ static void queue_static_status(Conn *c, CacheEntry *entry, int status,
                           (unsigned long long)range_end,
                           (unsigned long long)entry->stat.size);
     }
-    buffer_printf(out, "Accept-Ranges: bytes\r\nETag: %s\r\nLast-Modified: %s\r\n",
-                  entry->etag, lm);
+    buffer_printf(out, "Date: %s\r\nAccept-Ranges: bytes\r\nETag: %s\r\nLast-Modified: %s\r\n",
+                  http_date_now(), entry->etag, lm);
     append_static_vary(c);
     if (c->cache && c->cache->cache_max_age)
         buffer_printf(out, "Cache-Control: public, max-age=%u\r\n",
@@ -1620,10 +1626,11 @@ static int serve_static(Conn *c) {
                 http_format_date(entry->stat.mtime_sec, date);
                 hn = snprintf(hdr, sizeof(hdr),
                     "HTTP/1.1 206 Partial Content\r\n"
+                    "Date: %s\r\n"
                     "Content-Type: %s\r\nContent-Length: %llu\r\n"
                     "Content-Range: bytes %llu-%llu/%llu\r\n"
                     "Accept-Ranges: bytes\r\nETag: %s\r\nLast-Modified: %s\r\n",
-                    mime, (unsigned long long)rlen,
+                    http_date_now(), mime, (unsigned long long)rlen,
                     (unsigned long long)a, (unsigned long long)b,
                     (unsigned long long)entry->stat.size,
                     entry->etag, date);
@@ -1699,9 +1706,10 @@ static int serve_static(Conn *c) {
                              "multipart/byteranges; boundary=%s", bnd);
                     hn = snprintf(hdr, sizeof(hdr),
                         "HTTP/1.1 206 Partial Content\r\n"
+                        "Date: %s\r\n"
                         "Content-Type: %s\r\nContent-Length: %zu\r\n"
                         "Accept-Ranges: bytes\r\nETag: %s\r\nLast-Modified: %s\r\n",
-                        ctype, mb.len, entry->etag, date);
+                        http_date_now(), ctype, mb.len, entry->etag, date);
                     conn_out_reset(c);
                     if (hn > 0) buffer_append(&c->out, hdr, (size_t)hn);
                     append_static_vary(c);
@@ -1738,6 +1746,8 @@ static int serve_static(Conn *c) {
         strcmp(c->fast_etag, entry->etag) == 0 &&
         c->out.data && c->out.cap >= c->fast_len + 1) {
         memcpy(c->out.data + c->fast_reqid_off, c->req_id, 16);
+        if (c->fast_date_off)
+            memcpy(c->out.data + c->fast_date_off, http_date_now(), 29);
         c->out.len = c->fast_len;
         c->entry = entry;
         c->file_off = 0;
@@ -1767,11 +1777,13 @@ static int serve_static(Conn *c) {
         buffer_append(&c->out, entry->header, entry->header_len);
         if (!site->dict_rule_count && !site->quic_listen_count &&
             site_vary_accept_encoding(site)) {
-            char tail[192];
+            char tail[224];
             int tn = snprintf(tail, sizeof(tail),
                               "Accept-Ranges: bytes\r\n"
                               "Vary: Accept-Encoding\r\n"
+                              "Date: %s\r\n"
                               "X-Request-Id: %s\r\nConnection: %s\r\n\r\n",
+                              http_date_now(),
                               c->req_id[0] ? c->req_id : "-",
                               c->req.keep_alive ? "keep-alive" : "close");
             if (tn > 0 && (size_t)tn < sizeof(tail))
@@ -1779,6 +1791,7 @@ static int serve_static(Conn *c) {
             else {
                 buffer_puts(&c->out, "Accept-Ranges: bytes\r\n");
                 append_static_vary(c);
+                buffer_printf(&c->out, "Date: %s\r\n", http_date_now());
                 buffer_printf(&c->out, "X-Request-Id: %s\r\n",
                               c->req_id[0] ? c->req_id : "-");
                 buffer_puts(&c->out,
@@ -1791,6 +1804,7 @@ static int serve_static(Conn *c) {
             append_static_vary(c);
             append_dict_link_and_uad(c);
             append_alt_svc(c);
+            buffer_printf(&c->out, "Date: %s\r\n", http_date_now());
             buffer_printf(&c->out, "X-Request-Id: %s\r\n",
                           c->req_id[0] ? c->req_id : "-");
             buffer_puts(&c->out,
@@ -1845,6 +1859,15 @@ static int serve_static(Conn *c) {
             if (!found) fast_candidate = 0;
         }
         if (fast_candidate && !c->closing) {
+            size_t di = 0;
+            for (size_t k = 0; k + 29 + 6 <= c->out.len; k++) {
+                if (memcmp(c->out.data + k, "\r\nDate: ", 8) == 0 &&
+                    k + 8 + 29 <= c->out.len) {
+                    di = k + 8;
+                    break;
+                }
+            }
+            c->fast_date_off = di;
             c->fast_entry = entry;
             c->fast_data = entry->data;
             c->fast_size = (size_t)entry->stat.size;
@@ -1873,10 +1896,12 @@ static int serve_static(Conn *c) {
         c->state = 2;
         buffer_printf(&c->out,
             "HTTP/1.1 200 OK\r\n"
+            "Date: %s\r\n"
             "Content-Type: %s\r\n"
             "Content-Length: %llu\r\n"
             "Content-Encoding: %s\r\n",
-            http_mime(fs), (unsigned long long)rep_size, content_encoding);
+            http_date_now(), http_mime(fs), (unsigned long long)rep_size,
+            content_encoding);
         append_static_vary(c);
         buffer_printf(&c->out, "ETag: %s\r\nLast-Modified: %s\r\n", vetag, date);
         if (c->cache && c->cache->cache_max_age)
