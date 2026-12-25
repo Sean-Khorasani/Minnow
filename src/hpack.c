@@ -1311,16 +1311,15 @@ int hpack_validate_request(const HHeader *hdrs, size_t count,
                 slice_text_eq(n, nl, "upgrade"))
                 return -1;
             if (slice_text_eq(n, nl, "te")) {
-                if (vl != 8 || memcmp(v, "trailers", 8) != 0) {
-                    /* Allow case-insensitive "trailers". */
-                    size_t k, ok = 1;
-                    static const char tr[9] = "trailers";
-                    for (k = 0; k < 8; k++) {
-                        char c = v[k];
-                        if (c >= 'A' && c <= 'Z') c = (char)(c + 32);
-                        if (c != tr[k]) { ok = 0; break; }
-                    }
-                    if (!ok) return -1;
+                /* Only the exact value "trailers" (case-insensitive) is
+                 * permitted; any extra codings/whitespace are rejected. */
+                size_t k;
+                static const char tr[9] = "trailers";
+                if (vl != 8) return -1;
+                for (k = 0; k < 8; k++) {
+                    char c = v[k];
+                    if (c >= 'A' && c <= 'Z') c = (char)(c + 32);
+                    if (c != tr[k]) return -1;
                 }
             }
         }
