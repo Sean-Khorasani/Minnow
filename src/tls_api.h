@@ -52,6 +52,7 @@ typedef struct {
     int alpn;                     /* ALPN negotiation */
     int resumption;               /* resumption supported (tickets or cache) */
     int cert_compression;         /* RFC 8879 TLS 1.3 zlib cert compression */
+    int quic_tls;                 /* RFC 9001 QUIC TLS callbacks supported */
 } MfTlsCapability;
 
 /* One parsed certificate chain + private key, per server block. Filled by
@@ -187,5 +188,54 @@ void mf_tls_close_notify(MfTlsConn *conn);
 
 /* Frees the per-connection state. */
 void mf_tls_conn_destroy(MfTlsConn *conn);
+
+/* ---- RFC 9001 QUIC TLS: handshake messages over QUIC CRYPTO frames ---- */
+
+/* Encryption levels; values match the backend callback wire order used by
+ * OpenSSL's OSSL_RECORD_PROTECTION_LEVEL_* constants. */
+#define MF_QUIC_ENC_INITIAL     0
+#define MF_QUIC_ENC_EARLY       1
+#define MF_QUIC_ENC_HANDSHAKE   2
+#define MF_QUIC_ENC_APPDATA     3
+
+typedef struct MfQuicTls MfQuicTls;
+
+typedef struct {
+    void *arg;
+    /* Handshake bytes produced for transmission at `level`. */
+    void (*send_crypto)(void *arg, int level, const unsigned char *data, size_t len);
+    /* Traffic secret established at `level`; direction 0=read, 1=write.
+     * aead/hash are QUIC_AEAD_* / QUIC_HASH_* values. */
+    void (*yield_secret)(void *arg, int level, int direction,
+                         int aead, int hash,
+                         const unsigned char *secret, size_t len);
+    /* Peer transport parameters received in the TLS extension. */
+    void (*got_transport_params)(void *arg, const unsigned char *params, size_t len);
+    /* TLS alert emitted by the handshake. */
+    void (*alert)(void *arg, int alert_code);
+} MfQuicTlsCb;
+
+/* Create/destroy a server-side QUIC TLS handshake engine. The default site
+ * certificate (with SNI selection) of `ctx` is used. `local_params` is the
+ * encoded local transport parameters blob. Returns NULL if the backend does
+ * not support QUIC TLS (capability quic_tls == 0). */
+MfQuicTls *mf_quic_tls_new(MfTlsContext *ctx, const MfQuicTlsCb *cb,
+                           const unsigned char *local_params, size_t local_params_len,
+                           char *error, size_t error_len);
+void mf_quic_tls_destroy(MfQuicTls *qt);
+
+/* Queue received CRYPTO frame payload at `level` (contiguous helper; the
+ * caller supplies already-reassembled bytes). Returns 0 on success. */
+int mf_quic_tls_feed(MfQuicTls *qt, int level,
+                     const unsigned char *data, size_t len);
+
+/* Drive the TLS handshake until it needs more input or completes.
+ * Returns 1 when the handshake is complete, 0 if more CRYPTO data is needed,
+ * -1 on a fatal error. */
+int mf_quic_tls_handshake(MfQuicTls *qt);
+
+int mf_quic_tls_done(const MfQuicTls *qt);
+/* Negotiated ALPN protocol, or NULL before/without selection. */
+const char *mf_quic_tls_alpn(const MfQuicTls *qt);
 
 #endif /* MF_TLS_API_H */
