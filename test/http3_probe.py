@@ -169,6 +169,8 @@ def main():
             '    quic_listen 127.0.0.1:%d\n'
             '    quic_idle_timeout 10\n'
             '    tls_early_data 1\n'
+            '    health_path /healthz\n'
+            '    metrics_path /metrics\n'
             '}\n' % (TCP_PORT, root, CERT, KEY, UDP_PORT))
     p = start_server(conf)
     try:
