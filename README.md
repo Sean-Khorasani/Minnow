@@ -306,8 +306,10 @@ or body copies. Server push is intentionally not implemented.
 
 **HTTP/3** provides QUIC v1 with Retry, anti-amplification, loss recovery and
 CUBIC, QPACK, HTTP/3 static responses (GET/HEAD/Range/conditional/errors),
-QUIC DATAGRAM and WebTransport draft-17 sessions. Proxy/FastCGI/WebSocket
-routes return `501` over HTTP/3.
+proxy/FastCGI dispatch (buffered and streamed, with request trailers) and
+RFC 9220 WebSocket extended CONNECT tunnels. QUIC DATAGRAM and WebTransport
+draft-17 sessions are also supported. Plain WebSocket upgrade requests (not
+extended CONNECT) return `501` over HTTP/3.
 
 **Post-quantum and ECH:** ML-KEM hybrid/raw key exchange and ML-DSA dual
 certificates are enabled by backend capability. ECH uses both
@@ -652,11 +654,13 @@ See [`examples/README.md`](examples/README.md) for setup details.
   capped at 64 KiB; responses above the 256 KiB streaming threshold use
   close-delimited streaming and are not buffered or compressed. Backend
   addresses are literal IPs without DNS resolution.
-- HTTP/3 serves static routes over the static bridge; proxy, FastCGI and
-  WebSocket routes return `501`. QPACK encoding is literal-only while the
-  decoder supports the full dynamic table. WebTransport follows draft-17;
-  native QUIC DATAGRAM support is bounded by OpenSSL's client API. 0-RTT has no
-  anti-replay cache and should be enabled only for idempotent/static traffic.
+- HTTP/3 serves static routes, proxy/FastCGI routes (including streamed
+  responses and request trailers) and RFC 9220 WebSocket extended CONNECT
+  tunnels; plain WebSocket upgrade requests return `501`. QPACK encoding is
+  literal-only while the decoder supports the full dynamic table. WebTransport
+  follows draft-17; native QUIC DATAGRAM support is bounded by OpenSSL's client
+  API. 0-RTT has no anti-replay cache and should be enabled only for
+  idempotent/static traffic.
 - HTTP/2 server push is not implemented. HTTP/2 priority uses dispatch-order
   urgency (RFC 9218).
 - Dynamic compression is gzip only; Brotli/Zstandard/dictionary responses are
