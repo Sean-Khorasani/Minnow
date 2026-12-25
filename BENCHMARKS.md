@@ -65,21 +65,21 @@ References: <https://www.techempower.com/benchmarks/>,
 
 | Scenario | Requests/sec | Mean latency |
 |---|---:|---:|
-| Static 1 KiB, keep-alive c=1 | 34,142 | 0.029 ms |
-| Static 1 KiB, keep-alive c=20 | 384,192 | 0.052 ms |
-| Static 1 KiB, keep-alive c=100 | 361,899 | 0.276 ms |
-| Static 1 KiB, keep-alive c=200 | 308,214 | 0.649 ms |
-| Connection churn c=20 | 47,423 | 0.422 ms |
-| 64 KiB cached c=20 | 129,060 | 0.155 ms |
-| 1 MiB streamed c=8 | 8,845 | 0.905 ms |
-| 404 c=20 | 252,186 | 0.079 ms |
-| 304 conditional c=20 | 243,191 | 0.082 ms |
-| 206 range c=20 | 277,829 | 0.072 ms |
-| Dynamic gzip c=20 | 200,481 | 0.100 ms |
-| Gzip sidecar c=20 | 271,199 | 0.074 ms |
-| API gateway auth + transform c=20 | 336,097 | 0.060 ms |
-| API gateway HMAC signing c=20 | 155,183 | 0.129 ms |
-| TLS 1.3 keep-alive c=20 | 109,497 | 0.183 ms |
+| Static 1 KiB, keep-alive c=1 | 30,566 | 0.033 ms |
+| Static 1 KiB, keep-alive c=20 | 341,336 | 0.059 ms |
+| Static 1 KiB, keep-alive c=100 | 338,318 | 0.296 ms |
+| Static 1 KiB, keep-alive c=200 | 263,736 | 0.758 ms |
+| Connection churn c=20 | 43,459 | 0.460 ms |
+| 64 KiB cached c=20 | 129,660 | 0.154 ms |
+| 1 MiB streamed c=8 | 10,845 | 0.738 ms |
+| 404 c=20 | 242,053 | 0.083 ms |
+| 304 conditional c=20 | 222,552 | 0.090 ms |
+| 206 range c=20 | 247,975 | 0.081 ms |
+| Dynamic gzip c=20 | 181,840 | 0.110 ms |
+| Gzip sidecar c=20 | 247,117 | 0.081 ms |
+| API gateway auth + transform c=20 | 297,619 | 0.067 ms |
+| API gateway HMAC signing c=20 | 140,673 | 0.142 ms |
+| TLS 1.3 keep-alive c=20 | 94,346 | 0.212 ms |
 
 ### Tail latency (closed-loop)
 
@@ -88,8 +88,8 @@ non-2xx errors.
 
 | Workload | Requests/sec | p50 | p99 | Max |
 |---|---:|---:|---:|---:|
-| Static 1 KiB | 283,402 | 36 µs | 188 µs | 1,150 µs |
-| Mixed 5 paths | 38,165 | 276 µs | 1,260 µs | 4,240 µs |
+| Static 1 KiB | 273,264 | 37 µs | 367 µs | 2,630 µs |
+| Mixed 5 paths | 40,001 | 242 µs | 1,570 µs | 5,840 µs |
 
 ### Worker scaling
 
@@ -97,9 +97,9 @@ Aggregate throughput with four concurrent `ab` clients:
 
 | Workers | 4 × c=20 | 4 × c=50 |
 |---:|---:|---:|
-| 1 | 232,558 | 112,782 |
-| 2 | 379,747 | 451,128 |
-| 4 | 1,071,429 | 1,153,846 |
+| 1 | 175,439 | 132,159 |
+| 2 | 397,351 | 394,737 |
+| 4 | 869,565 | 967,742 |
 
 Each worker owns its cache and gateway state. A single `ab` process can
 under-drive multi-worker servers, so concurrent clients are used for this
@@ -111,27 +111,49 @@ Equivalent one-worker configurations, logging disabled, identical files:
 
 | Scenario | Minnow | nginx 1.24.0 | Caddy 2.11.9 | Minnow vs nginx | Minnow vs Caddy |
 |---|---:|---:|---:|---:|---:|
-| Static 1 KiB c=1 | 31,552 | 30,127 | 14,446 | 1.05x | 2.18x |
-| Static 1 KiB c=20 | 364,940 | 187,979 | 118,121 | 1.94x | 3.09x |
-| Static 1 KiB c=100 | 364,807 | 221,383 | 148,723 | 1.65x | 2.45x |
-| Connection churn c=20 | 48,583 | 48,984 | 43,975 | 0.99x | 1.10x |
-| 64 KiB cached c=20 | 130,730 | 118,526 | 65,678 | 1.10x | 1.99x |
-| 1 MiB streamed c=8 | 9,353 | 10,163 | 8,130 | 0.92x | 1.15x |
-| 404 c=20 | 250,545 | 150,023 | 139,577 | 1.67x | 1.80x |
-| 206 range c=20 | 271,249 | 173,079 | 95,870 | 1.57x | 2.83x |
-| 304 conditional c=20 | 188,405 | 171,798 | 128,904 | 1.10x | 1.46x |
+| Static 1 KiB c=1 | 29,315 | 27,078 | 12,945 | 1.08x | 2.26x |
+| Static 1 KiB c=20 | 338,675 | 172,184 | 114,438 | 1.97x | 2.96x |
+| Static 1 KiB c=100 | 337,785 | 203,987 | 136,269 | 1.66x | 2.48x |
+| Connection churn c=20 | 44,051 | 44,347 | 38,819 | 0.99x | 1.13x |
+| 64 KiB cached c=20 | 111,556 | 120,383 | 60,372 | 0.93x | 1.85x |
+| 1 MiB streamed c=8 | 10,390 | 8,835 | 6,889 | 1.18x | 1.51x |
+| 404 c=20 | 201,403 | 174,433 | 102,370 | 1.15x | 1.97x |
+| 206 range c=20 | 250,899 | 146,724 | 90,679 | 1.71x | 2.77x |
+| 304 conditional c=20 | 225,470 | 156,363 | 103,256 | 1.44x | 2.18x |
 
-Minnow leads on cached small/medium static files, error/range/conditional
-paths and TLS/gateway workloads; nginx is slightly faster on raw 1 MiB
-streaming and at parity on connection churn.
+Minnow leads on cached small static files, range/conditional responses and
+TLS/gateway workloads, and is within a few percent on connection churn and
+64 KiB cached responses.
+
+### Perf suite summary
+
+| Metric | Result |
+|---|---:|
+| Static 1 KiB c=20 | 329,663 req/s |
+| Static 1 KiB c=100 | 311,975 req/s |
+| Static 1 KiB c=200 | 251,165 req/s |
+| Connection churn c=20 | 45,831 req/s |
+| Medium 64 KiB c=20 | 119,961 req/s (7,497.5 MiB/s) |
+| Large 1 MiB c=8 | 8,435 req/s (8,434.8 MiB/s) |
+| API gateway auth + transform c=20 | 284,967 req/s |
+| 404 / 304 / range c=20 | 241,195 / 243,863 / 231,845 req/s |
+| Dynamic gzip c=20 | 166,163 req/s |
+| API gateway signing c=20 | 138,213 req/s |
+| syscalls per 1,000 requests | read=1,029, write=1,000, epoll_ctl=45, openat=12, fstat=8, newfstatat=3, close=36, epoll_wait=53 |
+| plain-suite idle / active RSS (1 worker) | 5,280 KiB |
+| binary size (unstripped / stripped) | 444,088 B / 403,632 B |
+
+Probe (`bench_probe`): HTTP/1.1 17,240 req/s (~18.2 MiB/s), TLS 1.3 15,535
+req/s (~16.4 MiB/s), QUIC handshake 85.8 ms average over 10/10 successful
+handshakes, idle RSS ~9,096 KiB on the full TLS/QUIC configuration.
 
 ### Footprint
 
 | Metric | Value |
 |---|---:|
-| OpenSSL 4.1.1 binary (unstripped / stripped) | 431,360 B / 391,328 B |
-| mbedTLS 3.6.5 fully static release binary (stripped) | 1,780,464 B |
-| Idle RSS (full TLS/QUIC configuration) | 9,268 KiB |
+| OpenSSL 4.1.1 binary (unstripped / stripped) | 444,088 B / 403,632 B |
+| mbedTLS 3.6.5 fully static release binary (stripped) | 1,792,752 B |
+| Idle RSS (full TLS/QUIC configuration) | 9,096 KiB |
 
 ## Limitations
 
