@@ -534,16 +534,39 @@ def main():
                         sid.to_bytes(4, 'big') + blk)
             hs.sendall(h2_req(1, '/proxy/slow'))
             time.sleep(0.1)
-            hs.sendall(h2_req(3, '/index.html'))
-            time.sleep(0.1)
             c0 = tree_cpu_seconds(proc.pid)
-            time.sleep(0.5)
+            t_h2 = time.time()
+            hs.sendall(h2_req(3, '/index.html'))
+            got_fast = False
+            hbuf = b''
+            hs.settimeout(0.05)
+            while time.time() - t_h2 < 0.5:
+                try:
+                    d = hs.recv(65536)
+                    if not d:
+                        break
+                    hbuf += d
+                except socket.timeout:
+                    pass
+                while len(hbuf) >= 9:
+                    ln = int.from_bytes(hbuf[:3], 'big')
+                    typ = hbuf[3]
+                    sid = int.from_bytes(hbuf[5:9], 'big') & 0x7fffffff
+                    if len(hbuf) < 9 + ln:
+                        break
+                    hbuf = hbuf[9 + ln:]
+                    if sid == 3 and typ in (0, 1):
+                        got_fast = True
             c1 = tree_cpu_seconds(proc.pid)
             hs.close()
             check('h2-no-epoll-spin', (c1 - c0) < 0.15,
                   'cpu=%.2fs over 0.5s' % (c1 - c0))
+            check('h2-concurrent-stream', got_fast,
+                  'fast stream response elapsed=%.2fs' %
+                  (time.time() - t_h2))
         except Exception as e:
             bad('h2-no-epoll-spin', repr(e))
+            bad('h2-concurrent-stream', repr(e))
 
         # --- trickled body timeout ---
         s = socket.create_connection(('127.0.0.1', p1), timeout=2)
@@ -750,6 +773,13 @@ def main():
               (rep.strip(), rep3.strip(),
                [paused_status, resumed_status, drain_status,
                 undrain_status]))
+        # Let the aborted slow HTTP/2 test stream reach its backend timeout
+        # so the connection table is quiescent before the admin checks below.
+        for _ in range(40):
+            _st = admin_cmd(admin, 'stats')
+            if 'conns=0' in _st and 'active=0' in _st:
+                break
+            time.sleep(0.1)
         stats = admin_cmd(admin, 'stats')
         if os.environ.get('STAB_DEBUG'):
             print('CONNS-STAGE:', admin_cmd(admin, 'conns')[:2000])
