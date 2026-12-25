@@ -1,0 +1,3 @@
+# Python QA tools (property-based testing), install with:
+#   python3 -m pip install --user --break-system-packages -r test/requirements-qa.txt
+hypothesis>=6.100
