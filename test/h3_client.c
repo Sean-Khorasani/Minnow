@@ -1,0 +1,456 @@
+/* Minimal HTTP/3 over QUIC interop client powered by OpenSSL >= 4 native QUIC
+ * (OSSL_QUIC_client_method) for test/http3_probe.py.
+ *
+ * Runs a fixed suite against a local Minnow quic_listen server and prints
+ * H3C-PASS <name> / H3C-FAIL <name> lines:
+ *  - TLS/QUICv1 handshake with ALPN h3
+ *  - server unidirectional control (0x00+SETTINGS) and QPACK (0x02/0x03)
+ *    streams
+ *  - static GET 200 body/headers/Alt-Svc, 404, HEAD, Range 206, If-None-Match
+ *    304 (same QUIC connection), POST 405, large multi-packet body, two
+ *    concurrent requests on one connection.
+ */
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
+#include <unistd.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <openssl/ssl.h>
+#include <openssl/quic.h>
+#include <openssl/bio.h>
+#include <openssl/err.h>
+#include "qpack.h"
+#include "http3.h"
+
+static int failures = 0;
+static void check(int cond, const char *name) {
+    if (cond) printf("H3C-PASS %s\n", name);
+    else { printf("H3C-FAIL %s\n", name); failures++; }
+    fflush(stdout);
+}
+
+static const char INDEX_BODY[] =
+    "hello-http3-body-0123456789\n"; /* 27 bytes */
+
+typedef struct {
+    SSL *ssl;
+    uint64_t id;
+    Buffer data;
+    int eof;
+    int err;
+} InStream;
+
+static InStream ins[16];
+static int nins = 0;
+
+static void pump_incoming(SSL *conn) {
+    for (;;) {
+        SSL *s = SSL_accept_stream(conn, SSL_ACCEPT_STREAM_NO_BLOCK);
+        if (!s) break;
+        if (nins < (int)(sizeof(ins) / sizeof(ins[0]))) {
+            InStream *in = &ins[nins++];
+            memset(in, 0, sizeof(*in));
+            in->ssl = s;
+            in->id = SSL_get_stream_id(s);
+        } else {
+            SSL_free(s);
+        }
+    }
+    for (int i = 0; i < nins; i++) {
+        InStream *in = &ins[i];
+        for (int k = 0; k < 8 && !in->eof && !in->err; k++) {
+            unsigned char tmp[4096];
+            size_t n = 0;
+            int r = SSL_read_ex(in->ssl, tmp, sizeof(tmp), &n);
+            if (r == 1) {
+                if (n && buffer_append(&in->data, tmp, n) != 0) in->err = 1;
+                continue;
+            }
+            int ec = SSL_get_error(in->ssl, r);
+            if (ec == SSL_ERROR_ZERO_RETURN) in->eof = 1;
+            else if (ec != SSL_ERROR_WANT_READ && ec != SSL_ERROR_WANT_WRITE)
+                in->err = 1;
+            break;
+        }
+    }
+}
+
+static int wait_connect(SSL *ssl) {
+    for (int i = 0; i < 5000; i++) {
+        int r = SSL_connect(ssl);
+        if (r == 1) return 0;
+        int ec = SSL_get_error(ssl, r);
+        if (ec != SSL_ERROR_WANT_READ && ec != SSL_ERROR_WANT_WRITE)
+            return -1;
+        SSL_handle_events(ssl);
+        usleep(1000);
+    }
+    return -1;
+}
+
+static int write_all(SSL *s, const unsigned char *d, size_t n) {
+    size_t off = 0;
+    for (int i = 0; i < 8000 && off < n; i++) {
+        size_t w = 0;
+        int r = SSL_write_ex(s, d + off, n - off, &w);
+        if (r == 1) { off += w; continue; }
+        int ec = SSL_get_error(s, r);
+        if (ec != SSL_ERROR_WANT_READ && ec != SSL_ERROR_WANT_WRITE)
+            return -1;
+        SSL_handle_events(s);
+        usleep(500);
+    }
+    return off == n ? 0 : -1;
+}
+
+typedef struct {
+    int status;
+    HHeader hdrs[48];
+    size_t nh;
+    unsigned char *body;
+    size_t blen;
+} Resp;
+
+static void resp_free(Resp *r) {
+    hpack_headers_free(r->hdrs, r->nh);
+    free(r->body);
+    memset(r, 0, sizeof(*r));
+}
+
+static const char *resp_header(const Resp *r, const char *name) {
+    for (size_t i = 0; i < r->nh; i++)
+        if (!strcmp(r->hdrs[i].name, name)) return r->hdrs[i].value;
+    return NULL;
+}
+
+typedef struct { const char *name; const char *value; } Extra;
+
+static SSL *request_start(SSL *conn, const char *method, const char *path,
+                          const Extra *extra, size_t nextra,
+                          const unsigned char *body, size_t body_len) {
+    SSL *req = SSL_new_stream(conn, 0);
+    if (!req) return NULL;
+    HpackField f[16];
+    size_t nf = 0;
+    f[nf++] = (HpackField){ ":method", 7, method, strlen(method), 0 };
+    f[nf++] = (HpackField){ ":scheme", 7, "https", 5, 0 };
+    f[nf++] = (HpackField){ ":authority", 10, "alpha.local", 11, 0 };
+    f[nf++] = (HpackField){ ":path", 5, path, strlen(path), 0 };
+    char clbuf[32];
+    if (body_len) {
+        snprintf(clbuf, sizeof(clbuf), "%zu", body_len);
+        f[nf++] = (HpackField){ "content-length", 14, clbuf, strlen(clbuf), 0 };
+    }
+    for (size_t i = 0; i < nextra && nf < 16; i++)
+        f[nf++] = (HpackField){ extra[i].name, strlen(extra[i].name),
+                                extra[i].value, strlen(extra[i].value), 0 };
+    QpackEncoder qe; qpack_encoder_init(&qe);
+    Buffer sec = {0}, out = {0};
+    int bad = qpack_encode_section(&qe, &sec, f, nf, 1) != 0;
+    qpack_encoder_destroy(&qe);
+    if (!bad && h3_frame_encode(&out, H3_FRAME_HEADERS,
+                                (const unsigned char *)sec.data, sec.len) != 0)
+        bad = 1;
+    if (!bad && body_len &&
+        h3_frame_encode(&out, H3_FRAME_DATA, body, body_len) != 0)
+        bad = 1;
+    if (!bad && write_all(req, (const unsigned char *)out.data, out.len) != 0)
+        bad = 1;
+    if (!bad && !SSL_stream_conclude(req, 0)) bad = 1;
+    buffer_free(&sec);
+    buffer_free(&out);
+    if (bad) { SSL_free(req); return NULL; }
+    return req;
+}
+
+static int request_finish(SSL *conn, SSL *req, Resp *out) {
+    Buffer raw = {0};
+    int eof = 0;
+    memset(out, 0, sizeof(*out));
+    for (int i = 0; i < 12000 && !eof; i++) {
+        for (;;) {
+            unsigned char tmp[8192];
+            size_t n = 0;
+            int r = SSL_read_ex(req, tmp, sizeof(tmp), &n);
+            if (r == 1) {
+                if (n && buffer_append(&raw, tmp, n) != 0) goto fail;
+                continue;
+            }
+            int ec = SSL_get_error(req, r);
+            if (ec == SSL_ERROR_ZERO_RETURN) eof = 1;
+            else if (ec != SSL_ERROR_WANT_READ && ec != SSL_ERROR_WANT_WRITE) {
+                ERR_clear_error();
+                goto fail;
+            }
+            break;
+        }
+        if (eof) break;
+        SSL_handle_events(conn);
+        pump_incoming(conn);
+        usleep(500);
+    }
+    if (!eof && raw.len == 0) goto fail;
+    {
+        QpackDecoder qd;
+        qpack_decoder_init(&qd, 0);
+        size_t pos = 0;
+        Buffer body = {0};
+        while (pos < raw.len) {
+            H3Frame fr;
+            size_t consumed = 0;
+            if (h3_frame_decode((const unsigned char *)raw.data + pos,
+                                raw.len - pos, &fr, &consumed) != 0) {
+                qpack_decoder_destroy(&qd);
+                buffer_free(&body);
+                goto fail;
+            }
+            if (fr.type == H3_FRAME_HEADERS && out->nh == 0) {
+                if (qpack_decoder_decode_section(&qd, fr.payload, fr.payload_len,
+                                                 out->hdrs, 48, &out->nh, 65536,
+                                                 NULL) != 0) {
+                    qpack_decoder_destroy(&qd);
+                    buffer_free(&body);
+                    goto fail;
+                }
+            } else if (fr.type == H3_FRAME_DATA) {
+                if (fr.payload_len &&
+                    buffer_append(&body, fr.payload, fr.payload_len) != 0) {
+                    qpack_decoder_destroy(&qd);
+                    buffer_free(&body);
+                    goto fail;
+                }
+            } else {
+                qpack_decoder_destroy(&qd);
+                buffer_free(&body);
+                goto fail;
+            }
+            pos += consumed;
+        }
+        qpack_decoder_destroy(&qd);
+        out->body = (unsigned char *)body.data;
+        out->blen = body.len;
+    }
+    for (size_t i = 0; i < out->nh; i++) {
+        if (!strcmp(out->hdrs[i].name, ":status")) {
+            out->status = atoi(out->hdrs[i].value);
+            break;
+        }
+    }
+    buffer_free(&raw);
+    return 0;
+fail:
+    buffer_free(&raw);
+    return -1;
+}
+
+static void test_server_streams(void) {
+    int ok_ctrl = 0, ok_enc = 0, ok_dec = 0;
+    for (int i = 0; i < nins; i++) {
+        InStream *in = &ins[i];
+        const unsigned char *d = (const unsigned char *)in->data.data;
+        if (in->id == 3 && in->data.len >= 2 && d[0] == H3_STREAM_CONTROL) {
+            H3Frame f;
+            size_t consumed = 0;
+            if (h3_frame_decode(d + 1, in->data.len - 1, &f, &consumed) == 0 &&
+                f.type == H3_FRAME_SETTINGS) {
+                H3Settings s;
+                if (h3_settings_parse(f.payload, f.payload_len, &s) == 0 &&
+                    s.has_max_field_section_size &&
+                    s.max_field_section_size == 65536 &&
+                    s.qpack_max_table_capacity == 0 &&
+                    s.qpack_blocked_streams == 0)
+                    ok_ctrl = 1;
+            }
+        }
+        if (in->id == 7 && in->data.len >= 1 &&
+            d[0] == H3_STREAM_QPACK_ENCODER)
+            ok_enc = 1;
+        if (in->id == 11 && in->data.len >= 1 &&
+            d[0] == H3_STREAM_QPACK_DECODER)
+            ok_dec = 1;
+    }
+    check(ok_ctrl, "server-control-settings");
+    check(ok_enc && ok_dec, "server-qpack-unistreams");
+}
+
+int main(int argc, char **argv) {
+    int port = argc > 1 ? atoi(argv[1]) : 18171;
+    int fd = BIO_socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP, 0);
+    BIO_socket_nbio(fd, 1);
+    BIO *bio = BIO_new_dgram(fd, 0);
+    BIO_ADDR *sa = BIO_ADDR_new();
+    struct in_addr ina = {0};
+    ina.s_addr = htonl(0x7f000001UL);
+    BIO_ADDR_rawmake(sa, AF_INET, &ina, sizeof(ina), htons((short)port));
+    int peer_rc = BIO_dgram_set_peer(bio, sa);
+    (void)peer_rc;
+    SSL_CTX *ctx = SSL_CTX_new(OSSL_QUIC_client_method());
+    SSL_CTX_set_verify(ctx, SSL_VERIFY_NONE, NULL);
+    SSL *conn = SSL_new(ctx);
+    unsigned char alpn[] = { 2, 'h', '3' };
+    SSL_set_alpn_protos(conn, alpn, sizeof(alpn));
+    SSL_set_incoming_stream_policy(conn, SSL_INCOMING_STREAM_POLICY_ACCEPT, 0);
+    SSL_set0_rbio(conn, bio);
+    BIO_up_ref(bio);
+    SSL_set0_wbio(conn, bio);
+    SSL_set_blocking_mode(conn, 0);
+
+    check(wait_connect(conn) == 0, "quic-tls13-handshake");
+    if (failures) return 1;
+    const unsigned char *sel = NULL;
+    unsigned int sellen = 0;
+    SSL_get0_alpn_selected(conn, &sel, &sellen);
+    check(sel && sellen == 2 && memcmp(sel, "h3", 2) == 0, "alpn-h3");
+
+    /* Open client control + QPACK encoder/decoder uni streams. */
+    {
+        SSL *ctrl = SSL_new_stream(conn, SSL_STREAM_FLAG_UNI);
+        SSL *qenc = SSL_new_stream(conn, SSL_STREAM_FLAG_UNI);
+        SSL *qdec = SSL_new_stream(conn, SSL_STREAM_FLAG_UNI);
+        int ok = ctrl && qenc && qdec;
+        if (ok) {
+            Buffer b = {0};
+            H3Settings cs;
+            unsigned char t;
+            h3_settings_defaults(&cs);
+            cs.max_field_section_size = 65536;
+            cs.has_max_field_section_size = 1;
+            t = H3_STREAM_CONTROL;
+            ok = buffer_append(&b, &t, 1) == 0 &&
+                 h3_settings_encode_frame(&b, &cs) == 0 &&
+                 write_all(ctrl, (const unsigned char *)b.data, b.len) == 0;
+            buffer_free(&b);
+            t = H3_STREAM_QPACK_ENCODER;
+            if (ok) ok = write_all(qenc, &t, 1) == 0;
+            t = H3_STREAM_QPACK_DECODER;
+            if (ok) ok = write_all(qdec, &t, 1) == 0;
+        }
+        check(ok, "client-control-qpack-streams");
+    }
+
+    /* GET 200. */
+    Resp r;
+    memset(&r, 0, sizeof(r));
+    char etag[128] = "";
+    SSL *req = request_start(conn, "GET", "/index.html", NULL, 0, NULL, 0);
+    check(req && request_finish(conn, req, &r) == 0, "get-200-response");
+    if (req) SSL_free(req);
+    check(r.status == 200 && r.blen == sizeof(INDEX_BODY) - 1 &&
+          memcmp(r.body, INDEX_BODY, r.blen) == 0,
+          "get-200-body");
+    const char *ct = resp_header(&r, "content-type");
+    check(ct && strstr(ct, "text/html"), "get-200-content-type");
+    {
+        char want_alt[64];
+        snprintf(want_alt, sizeof(want_alt), "h3=\":%d\"", port);
+        const char *alt = resp_header(&r, "alt-svc");
+        check(alt && strstr(alt, want_alt) != NULL, "get-200-alt-svc");
+    }
+    const char *et = resp_header(&r, "etag");
+    if (et && strlen(et) < sizeof(etag)) strcpy(etag, et);
+
+    /* Pump incoming streams (server control/QPACK) before freeing response. */
+    for (int i = 0; i < 50 && nins < 3; i++) {
+        SSL_handle_events(conn);
+        pump_incoming(conn);
+        usleep(1000);
+    }
+    test_server_streams();
+    resp_free(&r);
+
+    /* 404. */
+    req = request_start(conn, "GET", "/missing", NULL, 0, NULL, 0);
+    check(req && request_finish(conn, req, &r) == 0 && r.status == 404 &&
+          r.blen == 9 && memcmp(r.body, "Not Found", 9) == 0,
+          "get-404");
+    if (req) SSL_free(req);
+    resp_free(&r);
+
+    /* HEAD. */
+    req = request_start(conn, "HEAD", "/index.html", NULL, 0, NULL, 0);
+    check(req && request_finish(conn, req, &r) == 0 && r.status == 200 &&
+          r.blen == 0, "head-200-empty-body");
+    if (req) SSL_free(req);
+    resp_free(&r);
+
+    /* Range 206. */
+    {
+        Extra ex[] = { { "range", "bytes=0-5" } };
+        req = request_start(conn, "GET", "/index.html", ex, 1, NULL, 0);
+        check(req && request_finish(conn, req, &r) == 0 && r.status == 206 &&
+              r.blen == 6 && memcmp(r.body, INDEX_BODY, 6) == 0,
+              "get-range-206");
+        const char *cr = resp_header(&r, "content-range");
+        check(cr && !strncmp(cr, "bytes 0-5/", 10), "get-range-content-range");
+        if (req) SSL_free(req);
+        resp_free(&r);
+    }
+
+    /* Conditional If-None-Match 304. */
+    if (etag[0]) {
+        Extra ex[] = { { "if-none-match", etag } };
+        req = request_start(conn, "GET", "/index.html", ex, 1, NULL, 0);
+        check(req && request_finish(conn, req, &r) == 0 && r.status == 304 &&
+              r.blen == 0, "get-if-none-match-304");
+        if (req) SSL_free(req);
+        resp_free(&r);
+    } else {
+        check(0, "get-if-none-match-304");
+    }
+
+    /* POST -> 405 with DATA body (content-length matches). */
+    {
+        const unsigned char body[] = "abc";
+        req = request_start(conn, "POST", "/index.html", NULL, 0, body, 3);
+        check(req && request_finish(conn, req, &r) == 0 && r.status == 405,
+              "post-405");
+        if (req) SSL_free(req);
+        resp_free(&r);
+    }
+
+    /* Large static body split over multiple 1-RTT STREAM packets. */
+    {
+        req = request_start(conn, "GET", "/large.txt", NULL, 0, NULL, 0);
+        int ok = req && request_finish(conn, req, &r) == 0 && r.status == 200 &&
+                 r.blen == 5000;
+        if (ok) {
+            for (size_t i = 0; i < 5000; i++)
+                if (r.body[i] != (unsigned char)('A' + (i % 26))) { ok = 0; break; }
+        }
+        check(ok, "get-large-multipacket-body");
+        if (req) SSL_free(req);
+        resp_free(&r);
+    }
+
+    /* Two concurrent request streams on the same QUIC connection. */
+    {
+        SSL *q1 = request_start(conn, "GET", "/index.html", NULL, 0, NULL, 0);
+        SSL *q2 = request_start(conn, "GET", "/missing", NULL, 0, NULL, 0);
+        Resp a, b;
+        memset(&a, 0, sizeof(a));
+        memset(&b, 0, sizeof(b));
+        int ok1 = q1 && request_finish(conn, q1, &a) == 0 &&
+                  a.status == 200 && a.blen == sizeof(INDEX_BODY) - 1;
+        int ok2 = q2 && request_finish(conn, q2, &b) == 0 && b.status == 404;
+        check(ok1 && ok2, "concurrent-two-requests");
+        if (q1) SSL_free(q1);
+        if (q2) SSL_free(q2);
+        resp_free(&a);
+        resp_free(&b);
+    }
+
+    for (int i = 0; i < nins; i++) {
+        SSL_free(ins[i].ssl);
+        buffer_free(&ins[i].data);
+    }
+    SSL_free(conn);
+    SSL_CTX_free(ctx);
+    BIO_ADDR_free(sa);
+    if (failures) {
+        fprintf(stderr, "%d HTTP/3 interop check(s) failed\n", failures);
+        return 1;
+    }
+    return 0;
+}
