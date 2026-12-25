@@ -35,9 +35,11 @@
 #include <unistd.h>
 
 #include <arpa/inet.h>
+#include <grp.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <pthread.h>
+#include <pwd.h>
 #include <sys/epoll.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
@@ -78,6 +80,10 @@ static char admin_socket_path[MF_PATH_LEN];
 static pid_t server_main_pid; /* original pre-fork PID (removes bound socket) */
 static volatile sig_atomic_t stopping;
 static unsigned active_conns;
+static int g_drop_user_set, g_drop_group_set;
+static unsigned long g_drop_uid, g_drop_gid;
+static char g_drop_user_name[MF_NAME_LEN];
+static char g_chroot_dir[MF_PATH_LEN];
 static int spare_fd = -1; /* reserve fd used to drain accept queue on EMFILE */
 
 /* Configuration reload runs in each worker's data thread while the admin
@@ -7803,6 +7809,157 @@ static void handle_backend_events(Conn *c, uint32_t evts) {
 
 static void worker_loop(void);
 
+static int parse_ops_id(const char *text, unsigned long *out) {
+    char *end;
+    unsigned long v;
+    if (!text || !text[0]) return -1;
+    errno = 0;
+    v = strtoul(text, &end, 10);
+    if (errno || end == text || *end) return -1;
+    *out = v;
+    return 0;
+}
+
+/* Resolve global process-hardening directives before fork: user/group ids,
+ * chroot directory, and privilege feasibility. Fails closed with path:line
+ * diagnostics during both normal startup and -t/-T config validation. */
+static int resolve_ops_config(const Config *c, char *err, size_t elen) {
+    unsigned long uid = 0, gid = 0;
+    int have_uid = 0, have_gid = 0;
+    const char *who = g_cfg_path[0] ? g_cfg_path : "config";
+
+    g_drop_user_set = g_drop_group_set = 0;
+    g_drop_uid = g_drop_gid = 0;
+    g_drop_user_name[0] = 0;
+    g_chroot_dir[0] = 0;
+    if (c->run_user[0]) {
+        struct passwd *pw = getpwnam(c->run_user);
+        if (pw) {
+            uid = (unsigned long)pw->pw_uid;
+            gid = (unsigned long)pw->pw_gid;
+            have_uid = have_gid = 1;
+            snprintf(g_drop_user_name, sizeof(g_drop_user_name), "%s",
+                     c->run_user);
+        } else if (parse_ops_id(c->run_user, &uid) == 0) {
+            have_uid = 1;
+        } else {
+            snprintf(err, elen, "%.100s:%d: user: unknown user '%s'", who,
+                     c->run_user_line ? c->run_user_line : 1, c->run_user);
+            return -1;
+        }
+    }
+    if (c->run_group[0]) {
+        struct group *gr = getgrnam(c->run_group);
+        if (gr) {
+            gid = (unsigned long)gr->gr_gid;
+            have_gid = 1;
+        } else if (parse_ops_id(c->run_group, &gid) == 0) {
+            have_gid = 1;
+        } else {
+            snprintf(err, elen, "%.100s:%d: group: unknown group '%s'", who,
+                     c->run_group_line ? c->run_group_line : 1,
+                     c->run_group);
+            return -1;
+        }
+    }
+    if (geteuid() != 0) {
+        if (have_uid && uid != (unsigned long)geteuid()) {
+            snprintf(err, elen,
+                     "%.100s:%d: user: dropping privileges requires root (uid %lu != %lu)",
+                     who, c->run_user_line ? c->run_user_line : 1,
+                     (unsigned long)geteuid(), uid);
+            return -1;
+        }
+        if (have_gid && gid != (unsigned long)getegid()) {
+            snprintf(err, elen,
+                     "%.100s:%d: group: dropping privileges requires root (gid %lu != %lu)",
+                     who, c->run_group_line ? c->run_group_line : 1,
+                     (unsigned long)getegid(), gid);
+            return -1;
+        }
+    }
+    if (have_uid) {
+        g_drop_user_set = 1;
+        g_drop_uid = uid;
+    }
+    if (have_gid) {
+        g_drop_group_set = 1;
+        g_drop_gid = gid;
+    }
+    if (c->chroot_dir[0]) {
+        struct stat st;
+        if (geteuid() != 0) {
+            snprintf(err, elen, "%.100s:%d: chroot: requires root privileges", who,
+                     c->chroot_line ? c->chroot_line : 1);
+            return -1;
+        }
+        if (stat(c->chroot_dir, &st) != 0 || !S_ISDIR(st.st_mode)) {
+            snprintf(err, elen, "%.100s:%d: chroot: %.100s: %s", who,
+                     c->chroot_line ? c->chroot_line : 1, c->chroot_dir,
+                     errno ? strerror(errno) : "not a directory");
+            return -1;
+        }
+        snprintf(g_chroot_dir, sizeof(g_chroot_dir), "%s", c->chroot_dir);
+    }
+    return 0;
+}
+
+/* Applied in each worker after fork (the master keeps supervision rights). */
+static void drop_worker_privileges(void) {
+    /* Resolve supplementary groups before chroot hides /etc/group. */
+    if (geteuid() == 0) {
+        if (g_drop_user_set && g_drop_user_name[0]) {
+            if (initgroups(g_drop_user_name,
+                           g_drop_group_set ? (gid_t)g_drop_gid : 0) != 0) {
+                fprintf(stderr, "minnow: worker initgroups %s: %s\n",
+                        g_drop_user_name, strerror(errno));
+                _exit(1);
+            }
+        } else if (g_drop_user_set || g_drop_group_set) {
+            if (setgroups(0, NULL) != 0) {
+                fprintf(stderr, "minnow: worker setgroups: %s\n",
+                        strerror(errno));
+                _exit(1);
+            }
+        }
+    }
+    if (g_chroot_dir[0]) {
+        if (chroot(g_chroot_dir) != 0 || chdir("/") != 0) {
+            fprintf(stderr, "minnow: worker chroot %s: %s\n", g_chroot_dir,
+                    strerror(errno));
+            _exit(1);
+        }
+    }
+    if (geteuid() == 0) {
+        if (g_drop_group_set && setgid((gid_t)g_drop_gid) != 0) {
+            fprintf(stderr, "minnow: worker setgid %lu: %s\n", g_drop_gid,
+                    strerror(errno));
+            _exit(1);
+        }
+        if (g_drop_user_set && setuid((uid_t)g_drop_uid) != 0) {
+            fprintf(stderr, "minnow: worker setuid %lu: %s\n", g_drop_uid,
+                    strerror(errno));
+            _exit(1);
+        }
+    }
+#ifdef __linux__
+    (void)prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
+    (void)prctl(PR_SET_DUMPABLE, 0, 0, 0, 0);
+#endif
+}
+
+static int write_pid_file(const char *path) {
+    char buf[32];
+    int fd, len;
+    ssize_t n;
+    fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (fd < 0) return -1;
+    len = snprintf(buf, sizeof(buf), "%ld\n", (long)getpid());
+    n = write(fd, buf, (size_t)len);
+    close(fd);
+    return n == len ? 0 : -1;
+}
+
 static pid_t spawn_worker(void) {
     pid_t master = getpid();
     pid_t pid = fork();
@@ -7831,6 +7988,11 @@ static int run_master(void) {
     }
     for (i = 0; i < quic_listener_count; i++)
         quic_listeners[i].fd = make_quic_listener(&quic_listeners[i].address);
+    if (cfg.pid_file[0] && write_pid_file(cfg.pid_file) != 0) {
+        fprintf(stderr, "minnow: pid_file %s: %s\n", cfg.pid_file,
+                strerror(errno));
+        return 1;
+    }
     for (i = 0; i < cfg.workers; i++) {
         pid_t pid = spawn_worker();
         if (pid < 0) break;
@@ -7840,6 +8002,7 @@ static int run_master(void) {
         fprintf(stderr, "failed to start any worker process\n");
         return 1;
     }
+    mf_notify("READY=1\nSTATUS=minnow ready");
     while (!stopping) {
         int status = 0;
         pid_t pid;
@@ -7874,6 +8037,7 @@ static int run_master(void) {
         }
     }
     /* Forward the stop signal to all workers and wait for a clean exit. */
+    mf_notify("STOPPING=1\nSTATUS=minnow stopping");
     for (i = 0; i < nchildren; i++) kill(children[i], SIGTERM);
     {
         unsigned li;
@@ -7917,6 +8081,7 @@ static void worker_loop(void) {
      * startup/error messages. */
     mf_log_enable_async();
     mf_log_reopen_requested = 0;
+    drop_worker_privileges();
     /* Each forked worker gets its own request-ID sequence. */
     mf_log_reseed();
     if (tls_ctx && mf_tls_context_reseed(tls_ctx)) {
@@ -8379,9 +8544,13 @@ static int cfg_reload_validate_locked(const Config *nc, char *err,
             cfg.max_connections ||
         nc->admin_listen != cfg.admin_listen ||
         strcmp(nc->admin_path, cfg.admin_path) ||
-        strcmp(nc->log_file, cfg.log_file)) {
+        strcmp(nc->log_file, cfg.log_file) ||
+        strcmp(nc->run_user, cfg.run_user) ||
+        strcmp(nc->run_group, cfg.run_group) ||
+        strcmp(nc->chroot_dir, cfg.chroot_dir) ||
+        strcmp(nc->pid_file, cfg.pid_file)) {
         snprintf(err, err_len,
-                 "reload: global workers/max_connections/admin/log_file config changed; restart required");
+                 "reload: global workers/max_connections/admin/log_file/process config changed; restart required");
         return -1;
     }
     for (i = 0; i < nc->site_count; i++) {
@@ -8489,6 +8658,10 @@ int mf_cfg_reload(const char *path, char *err, size_t err_len) {
     cfg.admin_listen = nc->admin_listen;
     memcpy(cfg.admin_path, nc->admin_path, sizeof(cfg.admin_path));
     memcpy(cfg.log_file, nc->log_file, sizeof(cfg.log_file));
+    memcpy(cfg.run_user, nc->run_user, sizeof(cfg.run_user));
+    memcpy(cfg.run_group, nc->run_group, sizeof(cfg.run_group));
+    memcpy(cfg.chroot_dir, nc->chroot_dir, sizeof(cfg.chroot_dir));
+    memcpy(cfg.pid_file, nc->pid_file, sizeof(cfg.pid_file));
     for (unsigned i = 0; i < old_count; i++) cfg.sites[i] = nc->sites[i];
     cfg.site_count = nc->site_count;
     cfg.site_implicit = nc->site_implicit;
@@ -8941,6 +9114,10 @@ static void dump_config(FILE *out, const Config *c) {
     else
         fprintf(out, "admin_listen none;\n");
     if (c->log_file[0]) fprintf(out, "log_file %s;\n", c->log_file);
+    if (c->run_user[0]) fprintf(out, "user %s;\n", c->run_user);
+    if (c->run_group[0]) fprintf(out, "group %s;\n", c->run_group);
+    if (c->chroot_dir[0]) fprintf(out, "chroot %s;\n", c->chroot_dir);
+    if (c->pid_file[0]) fprintf(out, "pid_file %s;\n", c->pid_file);
     for (i = 0; i < c->site_count; i++) {
         const Site *s = &c->sites[i];
         fprintf(out, "server {\n");
@@ -9209,6 +9386,10 @@ int main(int argc, char **argv) {
         }
         close(lfd);
     }
+    if (resolve_ops_config(&cfg, err, sizeof(err))) {
+        fprintf(stderr, "config error: %s\n", err);
+        return 1;
+    }
     if (test_config || dump_config_out) {
         MfTlsContext *tctx = NULL;
         const MfTlsCapability *tcap = NULL;
@@ -9304,7 +9485,11 @@ int main(int argc, char **argv) {
             snprintf(admin_socket_path, sizeof(admin_socket_path), "%s", ap);
         }
     }
-    return run_master();
+    {
+        int rc = run_master();
+        if (cfg.pid_file[0]) unlink(cfg.pid_file);
+        return rc;
+    }
 }
 
 
