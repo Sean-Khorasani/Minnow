@@ -32,13 +32,98 @@ static int slice_eq(Slice a, const char *text) {
     return a.n == n && !memcmp(a.p, text, n);
 }
 
+static inline unsigned char ascii_lower(unsigned char c) {
+    return (c >= 'A' && c <= 'Z') ? (unsigned char)(c + 32) : c;
+}
+
 int slice_ieq(Slice a, const char *text) {
-    size_t i, n = strlen(text);
-    if (a.n != n) return 0;
-    for (i = 0; i < n; i++) {
-        if (tolower((unsigned char)a.p[i]) != tolower((unsigned char)text[i])) return 0;
+    size_t i = 0;
+    /* Compare until the literal ends; avoids strlen on every header probe and
+     * uses an inline ASCII fold rather than tolower(). */
+    while (text[i]) {
+        if (i >= a.n) return 0;
+        if (ascii_lower((unsigned char)a.p[i]) !=
+            ascii_lower((unsigned char)text[i]))
+            return 0;
+        i++;
+    }
+    return i == a.n;
+}
+
+/* Fast header-name classifier: one length switch + inline fold per line
+ * instead of ~20 slice_ieq() probes for every request header. */
+enum {
+    HK_OTHER = 0,
+    HK_HOST, HK_RANGE, HK_EXPECT, HK_PRAGMA, HK_REFERER,
+    HK_IF_MATCH, HK_IF_RANGE, HK_PRIORITY,
+    HK_CONNECTION, HK_USER_AGENT,
+    HK_CONTENT_TYPE, HK_CACHE_CONTROL, HK_IF_NONE_MATCH, HK_DICTIONARY_ID,
+    HK_CONTENT_LENGTH, HK_ACCEPT_ENCODING,
+    HK_TRANSFER_ENCODING, HK_IF_MODIFIED_SINCE, HK_IF_UNMODIFIED_SINCE,
+    HK_AVAILABLE_DICTIONARY
+};
+
+static int header_lit_eq(const char *p, const char *lit) {
+    while (*lit) {
+        if (ascii_lower((unsigned char)*p++) !=
+            ascii_lower((unsigned char)*lit++))
+            return 0;
     }
     return 1;
+}
+
+static int header_kind(const char *p, size_t n) {
+    switch (n) {
+    case 4:
+        if (header_lit_eq(p, "host")) return HK_HOST;
+        break;
+    case 5:
+        if (header_lit_eq(p, "range")) return HK_RANGE;
+        break;
+    case 6:
+        if (header_lit_eq(p, "expect")) return HK_EXPECT;
+        if (header_lit_eq(p, "pragma")) return HK_PRAGMA;
+        break;
+    case 7:
+        if (header_lit_eq(p, "referer")) return HK_REFERER;
+        break;
+    case 8:
+        if (header_lit_eq(p, "if-match")) return HK_IF_MATCH;
+        if (header_lit_eq(p, "if-range")) return HK_IF_RANGE;
+        if (header_lit_eq(p, "priority")) return HK_PRIORITY;
+        break;
+    case 10:
+        if (header_lit_eq(p, "connection")) return HK_CONNECTION;
+        if (header_lit_eq(p, "user-agent")) return HK_USER_AGENT;
+        break;
+    case 12:
+        if (header_lit_eq(p, "content-type")) return HK_CONTENT_TYPE;
+        break;
+    case 13:
+        if (header_lit_eq(p, "cache-control")) return HK_CACHE_CONTROL;
+        if (header_lit_eq(p, "if-none-match")) return HK_IF_NONE_MATCH;
+        if (header_lit_eq(p, "dictionary-id")) return HK_DICTIONARY_ID;
+        break;
+    case 14:
+        if (header_lit_eq(p, "content-length")) return HK_CONTENT_LENGTH;
+        break;
+    case 15:
+        if (header_lit_eq(p, "accept-encoding")) return HK_ACCEPT_ENCODING;
+        break;
+    case 17:
+        if (header_lit_eq(p, "transfer-encoding")) return HK_TRANSFER_ENCODING;
+        if (header_lit_eq(p, "if-modified-since")) return HK_IF_MODIFIED_SINCE;
+        break;
+    case 19:
+        if (header_lit_eq(p, "if-unmodified-since")) return HK_IF_UNMODIFIED_SINCE;
+        break;
+    case 20:
+        if (header_lit_eq(p, "available-dictionary")) return HK_AVAILABLE_DICTIONARY;
+        break;
+    default:
+        break;
+    }
+    return HK_OTHER;
 }
 
 static int contains_token(Slice value, const char *token) {
@@ -329,10 +414,12 @@ int http_parse(HttpRequest *r, const char *data, size_t len,
             unsigned char c = (unsigned char)value.p[i];
             if ((c < 0x20 && c != '\t') || c == 0x7f) return 400;
         }
-        if (slice_ieq(name, "host")) {
+        switch (header_kind(name.p, name.n)) {
+        case HK_HOST:
             if (have_host++ || !value.n) return 400;
             r->host = value;
-        } else if (slice_ieq(name, "content-length")) {
+            break;
+        case HK_CONTENT_LENGTH: {
             size_t n = 0;
             if (have_length++ || !value.n) return 400;
             for (i = 0; i < value.n; i++) {
@@ -343,85 +430,108 @@ int http_parse(HttpRequest *r, const char *data, size_t len,
                 n = n * 10 + digit;
             }
             content_length = n;
-        } else if (slice_ieq(name, "transfer-encoding")) {
+            break;
+        }
+        case HK_TRANSFER_ENCODING:
             if (have_te++ || !value.n) return 400;
             if (memchr(value.p, ',', value.n)) return 400; /* TE list ambiguous */
             if (!slice_ieq(value, "chunked")) return 501; /* non-chunked coding */
             r->chunked = 1;
-        } else if (slice_ieq(name, "expect")) {
+            break;
+        case HK_EXPECT:
             if (!value.n || !slice_ieq(value, "100-continue") || !r->minor)
                 return 417;
             r->expect_continue = 1;
-        } else if (slice_ieq(name, "cache-control")) {
+            break;
+        case HK_CACHE_CONTROL:
             have_cc = 1;
             if (cache_control_no_cache(value)) r->cache_no_cache = 1;
-        } else if (slice_ieq(name, "pragma")) {
+            break;
+        case HK_PRAGMA:
             if (contains_token(value, "no-cache")) pragma_nc = 1;
-        } else if (slice_ieq(name, "connection")) {
+            break;
+        case HK_CONNECTION:
             if (contains_token(value, "close")) close = 1;
             if (contains_token(value, "keep-alive")) keep_alive = 1;
-        } else if (slice_ieq(name, "if-none-match")) {
+            break;
+        case HK_IF_NONE_MATCH:
             r->if_none_match = value;
-        } else if (slice_ieq(name, "if-match")) {
+            break;
+        case HK_IF_MATCH:
             if (!r->if_match.p) r->if_match = value;
-        } else if (slice_ieq(name, "if-modified-since")) {
+            break;
+        case HK_IF_MODIFIED_SINCE:
             if (!r->if_modified_since.p) r->if_modified_since = value;
-        } else if (slice_ieq(name, "if-unmodified-since")) {
+            break;
+        case HK_IF_UNMODIFIED_SINCE:
             if (!r->if_unmodified_since.p) r->if_unmodified_since = value;
-        } else if (slice_ieq(name, "if-range")) {
+            break;
+        case HK_IF_RANGE:
             if (!r->if_range.p) r->if_range = value;
-        } else if (slice_ieq(name, "range")) {
+            break;
+        case HK_RANGE:
             if (!r->range.p) r->range = value;
-        } else if (slice_ieq(name, "accept-encoding")) {
+            break;
+        case HK_ACCEPT_ENCODING:
             if (!have_ae++) { r->accept_encoding = value; r->has_accept_encoding = 1; }
-        } else if (slice_ieq(name, "available-dictionary")) {
+            break;
+        case HK_AVAILABLE_DICTIONARY:
             if (!r->available_dictionary.p) r->available_dictionary = value;
-        } else if (slice_ieq(name, "dictionary-id")) {
+            break;
+        case HK_DICTIONARY_ID:
             if (!r->dictionary_id.p) r->dictionary_id = value;
-        } else if (slice_ieq(name, "content-type")) {
+            break;
+        case HK_CONTENT_TYPE:
             r->content_type = value;
-        } else if (slice_ieq(name, "referer")) {
+            break;
+        case HK_REFERER:
             if (!r->referer.p) r->referer = value;
-        } else if (slice_ieq(name, "user-agent")) {
+            break;
+        case HK_USER_AGENT:
             if (!r->user_agent.p) r->user_agent = value;
-        } else if (slice_ieq(name, "priority")) {
+            break;
+        case HK_PRIORITY: {
+            size_t pi = 0;
             if (!value.n) return 400;
-            size_t i = 0;
-            while (i < value.n && value.p[i] == ' ') i++;
+            while (pi < value.n && value.p[pi] == ' ') pi++;
             int urgency = 3; /* RFC 9218 §4 default urgency */
             int incremental = 0;
-            if (i < value.n && value.p[i] == 'u') {
-                i++;
-                if (i >= value.n || value.p[i] != '=') return 400;
-                i++;
-                if (i >= value.n || value.p[i] < '0' || value.p[i] > '7')
+            if (pi < value.n && value.p[pi] == 'u') {
+                pi++;
+                if (pi >= value.n || value.p[pi] != '=') return 400;
+                pi++;
+                if (pi >= value.n || value.p[pi] < '0' || value.p[pi] > '7')
                     return 400;
-                urgency = value.p[i] - '0';
-                i++;
-            } else if (i < value.n && value.p[i] >= '0' && value.p[i] <= '7') {
-                urgency = value.p[i] - '0';
-                i++;
+                urgency = value.p[pi] - '0';
+                pi++;
+            } else if (pi < value.n && value.p[pi] >= '0' && value.p[pi] <= '7') {
+                urgency = value.p[pi] - '0';
+                pi++;
             }
-            while (i < value.n && value.p[i] == ' ') i++;
-            if (i < value.n && value.p[i] == ';') {
-                i++;
-                while (i < value.n && value.p[i] == ' ') i++;
-                if (i + 2 <= value.n && value.p[i] == 'i' && value.p[i+1] == '=') {
-                    i += 2;
-                    if (i >= value.n || value.p[i] < '0' || value.p[i] > '9')
+            while (pi < value.n && value.p[pi] == ' ') pi++;
+            if (pi < value.n && value.p[pi] == ';') {
+                pi++;
+                while (pi < value.n && value.p[pi] == ' ') pi++;
+                if (pi + 2 <= value.n && value.p[pi] == 'i' && value.p[pi+1] == '=') {
+                    pi += 2;
+                    if (pi >= value.n || value.p[pi] < '0' || value.p[pi] > '9')
                         return 400;
-                    incremental = value.p[i] - '0';
-                    i++;
-                } else if (i + 11 <= value.n && !memcmp(value.p + i, "incremental=", 12)) {
-                    i += 12;
-                    if (i >= value.n || value.p[i] < '0' || value.p[i] > '9')
+                    incremental = value.p[pi] - '0';
+                    pi++;
+                } else if (pi + 11 <= value.n && !memcmp(value.p + pi, "incremental=", 12)) {
+                    pi += 12;
+                    if (pi >= value.n || value.p[pi] < '0' || value.p[pi] > '9')
                         return 400;
-                    incremental = value.p[i] - '0';
-                    i++;
+                    incremental = value.p[pi] - '0';
+                    pi++;
                 }
             }
             r->priority_urgency = urgency;
             r->priority_incremental = incremental;
+            break;
+        }
+        default:
+            break;
         }
         p = line_end + 1;
     }
