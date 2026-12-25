@@ -2356,6 +2356,34 @@ if [ "$MTLS_PASSES" -lt 15 ]; then
     bad "mtls_probe emitted too few passing checks ($MTLS_PASSES)"
 fi
 
+# --- async logging, log file rotation, JSON escaping and latency fields ----
+echo
+echo "--- Async access logging, rotation, JSON escaping & latency ---"
+LOGP_RC=0
+LOGP_OUT=$(python3 test/logging_probe.py "$WS" 2>$TMP/loggingprobe.err) || LOGP_RC=$?
+LOGP_PASSES=0
+LOGP_FAILS=0
+while IFS= read -r lline; do
+    case "$lline" in
+        LOG-PASS\ *)
+            ok "logging: ${lline#LOG-PASS }"
+            LOGP_PASSES=$((LOGP_PASSES + 1))
+            ;;
+        LOG-FAIL\ *)
+            bad "logging: ${lline#LOG-FAIL }"
+            LOGP_FAILS=$((LOGP_FAILS + 1))
+            ;;
+    esac
+done <<EOF
+$LOGP_OUT
+EOF
+if [ "$LOGP_RC" -ne 0 ] && [ "$LOGP_FAILS" -eq 0 ]; then
+    bad "logging_probe exited rc=$LOGP_RC ($(head -2 $TMP/loggingprobe.err))"
+fi
+if [ "$LOGP_PASSES" -lt 8 ]; then
+    bad "logging_probe emitted too few passing checks ($LOGP_PASSES)"
+fi
+
 # --- QUIC over UDP: quic_listen, Version Negotiation, Retry, Alt-Svc ----
 echo
 echo "--- QUIC over UDP (quic_listen, Retry/VN, Alt-Svc) ---"
