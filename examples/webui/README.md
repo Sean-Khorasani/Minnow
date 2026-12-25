@@ -2,7 +2,7 @@
 
 A modern chat web application for
 [Minnow](../../README.md): a React 19 + Tailwind CSS v4
-frontend, a zero-dependency Node.js backend, and the C webserver as the front
+frontend, a zero-dependency Node.js backend, and the Minnow as the front
 door (static hosting + reverse proxy + SSE streaming).
 
 ```
@@ -29,7 +29,7 @@ browser ──► Minnow :8080
   provider/model defined there. API keys are never stored by the app; the
   configured provider's `baseURL` is used directly (local Ollama-style servers
   need no key).
-- **True token streaming** — the C webserver detects `text/event-stream`
+- **True token streaming** — the Minnow detects `text/event-stream`
   responses and passes them through live with backpressure, so tokens render
   as the model produces them.
 - **Reasoning display** — models that emit `reasoning` deltas get a
@@ -45,7 +45,7 @@ responses. npm is needed only to rebuild the frontend.
 ```sh
 # from the repository root
 sh examples/webui/start-backend.sh   # Node API on 127.0.0.1:3999
-sh examples/webui/start-frontend.sh  # C webserver on :8080
+sh examples/webui/start-frontend.sh  # Minnow on :8080
 # open http://127.0.0.1:8080/
 ```
 
@@ -72,7 +72,7 @@ npm commands automatically.
   picks up changes on the next page load (the backend re-reads it per
   request). Override the path with `OPENCODE_CONFIG` or pass it as the second
   argument to `server/server.js`.
-- **Ports**: `webserver.conf` (`listen` for the front door, `proxy /api`
+- **Ports**: `minnow.conf` (`listen` for the front door, `proxy /api`
   address) and the backend port argument in `start-backend.sh` (`3999`).
 - **Frontend dev server** (optional): `npm run dev` in `frontend/` serves
   Vite on `:5173` and proxies `/api` to `127.0.0.1:3999`.
@@ -87,11 +87,11 @@ webui/
 │   ├── src/App.jsx          # state, SSE streaming parser, model picker
 │   ├── src/components/      # Message (markdown + reasoning), Composer
 │   ├── src/lib/markdown.js  # marked + DOMPurify setup
-│   ├── dist/                # prebuilt assets served by the C webserver
+│   ├── dist/                # prebuilt assets served by the Minnow
 │   ├── package.json / package-lock.json
 │   └── vite.config.js       # dev proxy /api -> :3999
 ├── server/server.js         # zero-dep Node backend: config reader + chat proxy
-├── webserver.conf           # front-door config: static root + /api proxy
+├── minnow.conf           # front-door config: static root + /api proxy
 ├── start-backend.sh         # start backend on :3999
 ├── start-frontend.sh        # start C front door on :8080
 └── README.md
