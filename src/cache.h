@@ -61,6 +61,11 @@ int cache_lookup(Cache *cache, const char *path, uint64_t now, CacheEntry **entr
  * when site cache_revalidate == 0 (used for request Cache-Control: no-cache). */
 int cache_lookup_ex(Cache *cache, const char *path, uint64_t now,
                     int force_revalidate, CacheEntry **entry);
+/* Hinted lookup: if hint is a live entry in this cache for the same path and
+ * revalidation is not due, refresh LRU/checked_at without hashing the path. */
+CacheEntry *cache_lookup_hint(Cache *cache, const char *path, uint64_t now,
+                              int force_revalidate, CacheEntry *hint,
+                              int *rc);
 void cache_release(Cache *cache, CacheEntry *entry);
 /* Returns 0 when a smaller gzip representation is available in *out_data, *out_len,
  * 1 when identity is preferred (compression disabled for entry or result not
