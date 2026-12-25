@@ -7383,6 +7383,11 @@ static void worker_loop(void) {
             int qt = quic_udp_next_timeout_ms();
             if (qt >= 0 && (timeout < 0 || qt < timeout)) timeout = qt;
         }
+        /* Bound idle epoll waits so config-generation changes (admin reload)
+         * and other SHM control state are picked up promptly even when no
+         * socket traffic is arriving. 10 wakeups/s per idle worker is
+         * negligible and avoids stale config on quiet workers. */
+        if (timeout < 0 || timeout > 100) timeout = 100;
         n = epoll_wait(ep_fd, events, (int)(sizeof(events) / sizeof(events[0])),
                        timeout);
         if (n < 0) {
