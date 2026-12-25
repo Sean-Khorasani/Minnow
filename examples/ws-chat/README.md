@@ -36,7 +36,7 @@ and `curl`.
 ```sh
 # from the repository root
 sh examples/ws-chat/start-backend.sh   # raw WebSocket frame server on :4000
-sh examples/ws-chat/start-frontend.sh  # C webserver on :8083
+sh examples/ws-chat/start-frontend.sh  # Minnow on :8083
 # open http://127.0.0.1:8083/
 ```
 
@@ -45,7 +45,7 @@ Both scripts are idempotent and only replace their own port. Logs:
 
 ## Wire contract
 
-- Front-door config: `ws /ws 127.0.0.1:4000` in `webserver.conf`.
+- Front-door config: `ws /ws 127.0.0.1:4000` in `minnow.conf`.
 - A plain HTTP request to `/ws` gets `426 Upgrade Required` advertising
   `Upgrade: websocket` and `Sec-WebSocket-Version: 13`; an invalid key gets
   `400`.
@@ -61,7 +61,7 @@ Both scripts are idempotent and only replace their own port. Logs:
 ws-chat/
 ├── public/             # index.html, style.css, app.js (no external deps)
 ├── server.js           # zero-dep raw RFC 6455 frame server + chat rooms
-├── webserver.conf      # C front door (:8083, ws /ws -> 127.0.0.1:4000)
+├── minnow.conf      # C front door (:8083, ws /ws -> 127.0.0.1:4000)
 ├── start-backend.sh    # start Node backend on :4000
 ├── start-frontend.sh   # start C front door on :8083
 └── README.md
