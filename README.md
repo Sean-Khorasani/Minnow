@@ -143,7 +143,9 @@ Rules and conventions:
 | `default_server` | Marks the default site for a listener |
 | `strict_host 1` | Return `421 Misdirected Request` when `Host` matches no site name |
 | `root <dir>`, `index <file>` | Document root and directory index |
-| `header_timeout <s>`, `backend_timeout <s>` | Header and backend deadlines |
+| `header_timeout <s>`, `backend_timeout <s>` | Header/request-head and backend deadlines (defaults `15` / `30`) |
+| `keepalive_timeout <s>` | Idle keep-alive timeout for HTTP/1.1 and HTTP/2 (default `75`) |
+| `send_timeout <s>` | Slow-client response send timeout (default `60`) |
 | `max_header <size>`, `max_body <size>` | Request limits (defaults `16k` / `1m`; `k`/`m` suffixes accepted) |
 
 Multi-site routing prefers an exact `server_name`, then a single-label
