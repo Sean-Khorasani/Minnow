@@ -77,6 +77,40 @@ static void pump_incoming(SSL *conn) {
     }
 }
 
+static QpackDecoder g_qdec;
+static int g_qdec_ready;
+static int g_dyn_sections;
+static size_t g_qenc_off;
+static int g_qdec_err;
+static SSL *g_qdec_stream;
+
+/* Pump server-initiated streams and feed the server's QPACK encoder stream
+ * (stream type 0x02) into the persistent response decoder. */
+static void feed_server_qpack(SSL *conn) {
+    pump_incoming(conn);
+    for (int i = 0; i < nins; i++) {
+        InStream *in = &ins[i];
+        if (in->id != 7) continue;
+        if (in->data.len <= g_qenc_off) return;
+        if (g_qenc_off == 0) {
+            if ((unsigned char)in->data.data[0] != H3_STREAM_QPACK_ENCODER) {
+                g_qenc_off = in->data.len;
+                return;
+            }
+            g_qenc_off = 1;
+            if (in->data.len <= g_qenc_off) return;
+        }
+        if (qpack_decoder_feed_encoder(
+                &g_qdec,
+                (const unsigned char *)in->data.data + g_qenc_off,
+                in->data.len - g_qenc_off) != 0) {
+            g_qdec_err = 1;
+        }
+        g_qenc_off = in->data.len;
+        return;
+    }
+}
+
 static int wait_connect(SSL *ssl) {
     for (int i = 0; i < 5000; i++) {
         int r = SSL_connect(ssl);
@@ -254,9 +288,9 @@ static int request_finish(SSL *conn, SSL *req, Resp *out) {
         usleep(500);
     }
     if (!eof && raw.len == 0) goto fail;
+    if (!g_qdec_ready) goto fail;
+    feed_server_qpack(conn);
     {
-        QpackDecoder qd;
-        qpack_decoder_init(&qd, 0);
         size_t pos = 0;
         Buffer body = {0};
         while (pos < raw.len) {
@@ -264,33 +298,47 @@ static int request_finish(SSL *conn, SSL *req, Resp *out) {
             size_t consumed = 0;
             if (h3_frame_decode((const unsigned char *)raw.data + pos,
                                 raw.len - pos, &fr, &consumed) != 0) {
-                qpack_decoder_destroy(&qd);
                 buffer_free(&body);
                 goto fail;
             }
             if (fr.type == H3_FRAME_HEADERS && out->nh == 0) {
-                if (qpack_decoder_decode_section(&qd, fr.payload, fr.payload_len,
-                                                 out->hdrs, 48, &out->nh, 65536,
-                                                 NULL) != 0) {
-                    qpack_decoder_destroy(&qd);
+                uint64_t req_ic = 0;
+                int dr = -1;
+                for (int tries = 0; tries < 4000; tries++) {
+                    dr = qpack_decoder_decode_section(
+                        &g_qdec, fr.payload, fr.payload_len, out->hdrs, 48,
+                        &out->nh, 65536, &req_ic);
+                    if (dr == 0) break;
+                    if (dr != QPACK_ERR_BLOCKED || g_qdec_err) break;
+                    SSL_handle_events(conn);
+                    feed_server_qpack(conn);
+                    usleep(500);
+                }
+                if (dr != 0) {
                     buffer_free(&body);
                     goto fail;
+                }
+                if (req_ic > 0) g_dyn_sections++;
+                if (req_ic > 0 && g_qdec_stream) {
+                    Buffer ack = {0};
+                    if (qpack_encode_section_ack(
+                            &ack, SSL_get_stream_id(req)) == 0)
+                        write_all(g_qdec_stream, (const unsigned char *)ack.data,
+                                  ack.len);
+                    buffer_free(&ack);
                 }
             } else if (fr.type == H3_FRAME_DATA) {
                 if (fr.payload_len &&
                     buffer_append(&body, fr.payload, fr.payload_len) != 0) {
-                    qpack_decoder_destroy(&qd);
                     buffer_free(&body);
                     goto fail;
                 }
             } else {
-                qpack_decoder_destroy(&qd);
                 buffer_free(&body);
                 goto fail;
             }
             pos += consumed;
         }
-        qpack_decoder_destroy(&qd);
         out->body = (unsigned char *)body.data;
         out->blen = body.len;
     }
@@ -365,6 +413,8 @@ int main(int argc, char **argv) {
     unsigned int sellen = 0;
     SSL_get0_alpn_selected(conn, &sel, &sellen);
     check(sel && sellen == 2 && memcmp(sel, "h3", 2) == 0, "alpn-h3");
+    qpack_decoder_init(&g_qdec, 1024);
+    g_qdec_ready = 1;
 
     /* Open client control + QPACK encoder/decoder uni streams. */
     {
@@ -372,6 +422,7 @@ int main(int argc, char **argv) {
         SSL *qenc = SSL_new_stream(conn, SSL_STREAM_FLAG_UNI);
         SSL *qdec = SSL_new_stream(conn, SSL_STREAM_FLAG_UNI);
         int ok = ctrl && qenc && qdec;
+        g_qdec_stream = qdec;
         if (ok) {
             Buffer b = {0};
             H3Settings cs;
@@ -379,6 +430,8 @@ int main(int argc, char **argv) {
             h3_settings_defaults(&cs);
             cs.max_field_section_size = 65536;
             cs.has_max_field_section_size = 1;
+            cs.qpack_max_table_capacity = 1024;
+            cs.qpack_blocked_streams = 16;
             cs.h3_datagram = 1;
             t = H3_STREAM_CONTROL;
             ok = buffer_append(&b, &t, 1) == 0 &&
@@ -933,6 +986,10 @@ int main(int argc, char **argv) {
         }
     }
 
+    feed_server_qpack(conn);
+    check(g_qenc_off > 1, "server-qpack-dynamic-encoder-stream");
+    check(g_dyn_sections > 0, "server-qpack-dynamic-references");
+
     /* Abuse: DATA frame before HEADERS on a request stream must make the
      * server close the connection (H3_FRAME_UNEXPECTED) without crashing. */
     {
@@ -964,6 +1021,8 @@ int main(int argc, char **argv) {
         SSL_free(ins[i].ssl);
         buffer_free(&ins[i].data);
     }
+    qpack_decoder_destroy(&g_qdec);
+    g_qdec_ready = 0;
     SSL_free(conn);
     SSL_CTX_free(ctx);
     BIO_ADDR_free(sa);
