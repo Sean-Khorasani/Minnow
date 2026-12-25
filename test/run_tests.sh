@@ -1516,7 +1516,10 @@ if "${CC:-cc}" -O2 -Wall -Wextra -Isrc -Isrc/tls -Ithird-party/mbedTLS/include \
     ok "QUIC crypto unit test compiles warning-free (mbedTLS backend)"
     QCRYPTO_OUT=$("$TMP/test_quic_crypto" 2>$TMP/test_quic_crypto.err || true)
     for grp in quic-crypto-rfc9001-initial-secrets quic-crypto-rfc9001-hp-mask \
-               quic-crypto-aead-roundtrip quic-crypto-rfc9001-retry-tag; do
+               quic-crypto-aead-roundtrip quic-crypto-rfc9001-retry-tag \
+               quic-crypto-packet-keys-chacha-hp quic-crypto-rfc9001-chacha-short-packet \
+               quic-crypto-rfc9001-server-initial-packet \
+               quic-crypto-aes256-sha384-roundtrip; do
         case "$QCRYPTO_OUT" in
             *"UNIT-PASS $grp"*) ok "quic crypto: $grp" ;;
             *) bad "quic crypto: $grp ($(cat $TMP/test_quic_crypto.err | head -3))" ;;
@@ -1531,7 +1534,10 @@ else
         ok "QUIC crypto unit test compiles warning-free (OpenSSL backend)"
         QCRYPTO_OUT=$("$TMP/test_quic_crypto" 2>$TMP/test_quic_crypto.err || true)
         for grp in quic-crypto-rfc9001-initial-secrets quic-crypto-rfc9001-hp-mask \
-                   quic-crypto-aead-roundtrip quic-crypto-rfc9001-retry-tag; do
+                   quic-crypto-aead-roundtrip quic-crypto-rfc9001-retry-tag \
+                   quic-crypto-packet-keys-chacha-hp quic-crypto-rfc9001-chacha-short-packet \
+                   quic-crypto-rfc9001-server-initial-packet \
+                   quic-crypto-aes256-sha384-roundtrip; do
             case "$QCRYPTO_OUT" in
                 *"UNIT-PASS $grp"*) ok "quic crypto: $grp" ;;
                 *) bad "quic crypto: $grp ($(cat $TMP/test_quic_crypto.err | head -3))" ;;
@@ -1539,7 +1545,7 @@ else
         done
     else
         bad "QUIC crypto unit test compiles warning-free ($(cat $TMP/test_quic_crypto_build.log | head -3))"
-        for grp in 1 2 3 4; do bad "quic crypto #$grp (build failed)"; done
+        for grp in 1 2 3 4 5 6 7 8; do bad "quic crypto #$grp (build failed)"; done
     fi
 fi
 
