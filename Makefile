@@ -57,7 +57,7 @@ LINK_OBJS := $(filter-out src/crypto/%,$(OBJS)) $(CRYPTO_LINK_OBJS)
 TARGET  := webserver
 CONF    := webserver.conf
 
-.PHONY: all clean test test-pq test-dsa test-codecs run install FORCE
+.PHONY: all clean test test-pq test-dsa test-codecs fuzz run install FORCE
 
 all: $(TARGET)
 
@@ -89,6 +89,13 @@ run: $(TARGET)
 
 test: $(TARGET)
 	@sh test/run_tests.sh ./$(TARGET) ./$(CONF)
+
+# Fuzz-lite harness (random + seed-mutated parser stress, ASan/UBSan if available).
+test/fuzz_lite: test/fuzz_lite.c src/http.c src/hpack.c src/http2.c src/qpack.c src/http3.c src/quic.c src/quic_recovery.c src/util.c src/header_end_x86_64.S $(TLS_SRC) $(MBEDTLS_A)
+	$(CC) $(CFLAGS) -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer $(TLS_CFLAGS) -Isrc -Isrc/tls -o $@ test/fuzz_lite.c src/http.c src/hpack.c src/http2.c src/qpack.c src/http3.c src/quic.c src/quic_recovery.c src/util.c src/header_end_x86_64.S $(filter src/tls/quic_tls_%.c,$(TLS_SRC)) $(TLS_LIBS) -lpthread
+
+fuzz: test/fuzz_lite
+	./test/fuzz_lite
 
 # Standalone RFC 7541 HPACK + RFC 9113 frame codec unit tests (no TLS needed).
 test-codecs: test/test_hpack_h2 test/test_qpack test/test_http3 test/test_deflate test/test_quic_recovery test/test_quic test/test_quic_crypto
@@ -148,5 +155,5 @@ install: $(TARGET)
 	install -m 644 $(CONF) $(DESTDIR)$(PREFIX)/etc/$(TARGET)/$(CONF)
 
 clean:
-	rm -f $(OBJS) src/tls/tls_mbedtls.o src/tls/tls_openssl.o src/header_end_x86_64.o test/pq/test_pq test/pq/test_dsa test/test_hpack_h2 test/test_qpack test/test_http3 test/test_deflate test/test_quic_recovery test/test_quic test/test_quic_crypto $(TARGET) $(TLS_STAMP)
+	rm -f $(OBJS) src/tls/tls_mbedtls.o src/tls/tls_openssl.o src/header_end_x86_64.o test/pq/test_pq test/pq/test_dsa test/test_hpack_h2 test/test_qpack test/test_http3 test/test_deflate test/test_quic_recovery test/test_quic test/test_quic_crypto test/fuzz_lite $(TARGET) $(TLS_STAMP)
 	$(MAKE) -C $(MBEDTLS_DIR) clean
