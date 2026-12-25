@@ -13,6 +13,7 @@
 #include "deflate.h"
 #include "http.h"
 #include "http2.h"
+#include "http3.h"
 #include "logging.h"
 #include "quic.h"
 #include "runtime.h"
@@ -119,6 +120,7 @@ struct Conn {
     int ep_ctl_done;
     int watch_out;          /* client fd has EPOLLOUT interest (state 1)? */
     int closing;
+    int fake;               /* stack Conn used by HTTP/3 static bridge */
     char req_id[17];        /* unique request ID, empty until assigned */
     Buffer early;           /* interim 1xx responses to flush before final */
 };
@@ -537,7 +539,7 @@ static void ws_update(Conn *c) {
 static void conn_update(Conn *c) {
     struct epoll_event ev;
     uint32_t events = EPOLLERR | EPOLLHUP;
-    if (c->closing) return;
+    if (c->closing || c->fake) return;
     if (c->is_h2) { h2_conn_update(c); return; }
     if (c->state == 0) {
         if (c->tls) {
@@ -4704,6 +4706,23 @@ static size_t quic_build_vn(uint8_t *out, size_t cap,
 
 /* ---------- QUIC TLS 1.3 handshake state (RFC 9001 §4-5) ---------- */
 
+typedef struct QuicTxItem QuicTxItem;
+struct QuicTxItem {
+    uint64_t stream_id;
+    uint64_t offset;
+    const uint8_t *data;
+    size_t len;
+    int fin;
+    uint8_t *base;           /* allocation backing data */
+    QuicTxItem *next;
+};
+
+typedef struct {
+    QuicHs *hs;
+    QuicUdpConn *c;
+    int li;
+} QuicH3Ctx;
+
 struct QuicHs {
     MfQuicTls *qtls;
     int done;
@@ -4725,13 +4744,32 @@ struct QuicHs {
     int send_handshake_done;
     int handshake_done_sent;
     int peer_tp_ok;
+    /* HTTP/3 application layer + outbound 1-RTT STREAM frame queue. */
+    QuicStreamSet streams;
+    H3Conn *h3;
+    QuicH3Ctx h3ctx;
+    int h3_started;
+    uint64_t h3_error;
+    QuicTxItem *tx_head, *tx_tail;
+    size_t tx_bytes;
+    struct { uint64_t id, off; } tx_ids[64];
+    size_t tx_id_count;
 };
 
 static void quic_hs_free(QuicHs *hs) {
     int i;
+    QuicTxItem *it;
     if (!hs) return;
     if (hs->qtls) mf_quic_tls_destroy(hs->qtls);
+    if (hs->h3) h3_conn_destroy(hs->h3);
     for (i = 0; i < 4; i++) buffer_free(&hs->tx[i]);
+    it = hs->tx_head;
+    while (it) {
+        QuicTxItem *next = it->next;
+        free(it->base);
+        free(it);
+        it = next;
+    }
     free(hs);
 }
 
@@ -4808,7 +4846,320 @@ static int quic_build_local_tp(const QuicUdpConn *c, uint8_t *out, size_t cap,
     return quic_transport_params_encode(&tp, out, cap, out_len);
 }
 
-static QuicHs *quic_hs_create(QuicUdpConn *c, const QuicHeader *h) {
+/* ---------- HTTP/3 server callbacks ---------- */
+
+static uint64_t quic_tx_offset_take(QuicHs *hs, uint64_t stream_id, size_t len) {
+    size_t i;
+    for (i = 0; i < hs->tx_id_count; i++) {
+        if (hs->tx_ids[i].id == stream_id) {
+            uint64_t off = hs->tx_ids[i].off;
+            if (off > UINT64_MAX - len) return UINT64_MAX;
+            hs->tx_ids[i].off += len;
+            return off;
+        }
+    }
+    if (hs->tx_id_count >= sizeof(hs->tx_ids) / sizeof(hs->tx_ids[0]))
+        return UINT64_MAX;
+    hs->tx_ids[hs->tx_id_count].id = stream_id;
+    hs->tx_ids[hs->tx_id_count].off = len;
+    hs->tx_id_count++;
+    return 0;
+}
+
+static int quic_h3_send_stream(void *arg, uint64_t stream_id,
+                               const uint8_t *data, size_t len, int fin) {
+    QuicH3Ctx *ctx = (QuicH3Ctx *)arg;
+    QuicHs *hs = ctx ? ctx->hs : NULL;
+    QuicTxItem *it;
+    uint64_t off;
+    if (!hs || hs->failed || hs->h3_error) return -1;
+    if (len > 4u * 1024u * 1024u ||
+        hs->tx_bytes > 4u * 1024u * 1024u - len)
+        return -1;
+    it = calloc(1, sizeof(*it));
+    if (!it) return -1;
+    off = quic_tx_offset_take(hs, stream_id, len);
+    if (off == UINT64_MAX) { free(it); return -1; }
+    if (len) {
+        it->base = malloc(len);
+        if (!it->base) { free(it); return -1; }
+        memcpy(it->base, data, len);
+        it->data = it->base;
+    }
+    it->stream_id = stream_id;
+    it->offset = off;
+    it->len = len;
+    it->fin = fin;
+    if (hs->tx_tail) hs->tx_tail->next = it;
+    else hs->tx_head = it;
+    hs->tx_tail = it;
+    hs->tx_bytes += len;
+    return 0;
+}
+
+static const Site *quic_h3_pick_site(const QuicListener *ql,
+                                     const char *auth, size_t auth_len) {
+    char host[MF_NAME_LEN];
+    const char *p = auth;
+    size_t n = auth_len, i;
+    const Site *def = NULL;
+    if (!p || n == 0) return &cfg.sites[ql->first_site];
+    if (p[0] == '[') {
+        const char *e = memchr(p, ']', n);
+        if (e) { p++; n = (size_t)(e - p); }
+    } else {
+        const char *c = memchr(p, ':', n);
+        if (c) n = (size_t)(c - p);
+    }
+    if (n >= sizeof(host)) n = sizeof(host) - 1;
+    for (i = 0; i < n; i++) {
+        char ch = p[i];
+        if (ch >= 'A' && ch <= 'Z') ch = (char)(ch + 32);
+        host[i] = ch;
+    }
+    host[n] = 0;
+    for (i = 0; i < cfg.site_count && i < MF_MAX_SITES; i++) {
+        const Site *site;
+        unsigned k;
+        if (!(ql->site_mask & ((uint64_t)1 << i))) continue;
+        site = &cfg.sites[i];
+        for (k = 0; k < site->name_count && k < MF_MAX_NAMES; k++) {
+            const SiteName *nm = &site->names[k];
+            size_t nl = strlen(nm->name);
+            if (!nl) continue;
+            if (nm->is_default && !def) def = site;
+            if (nm->is_wildcard) {
+                if (nl > 2 && n > nl - 2 &&
+                    memcmp(host + n - (nl - 2), nm->name + 2, nl - 2) == 0)
+                    return site;
+            } else if (nl == n && memcmp(host, nm->name, n) == 0) {
+                return site;
+            }
+        }
+    }
+    if (def) return def;
+    return &cfg.sites[ql->first_site];
+}
+
+static int quic_cc_no_cache(Slice v) {
+    char buf[128];
+    size_t i, n = v.n < sizeof(buf) - 1 ? v.n : sizeof(buf) - 1;
+    if (!v.p) return 0;
+    for (i = 0; i < n; i++) {
+        char ch = v.p[i];
+        if (ch >= 'A' && ch <= 'Z') ch = (char)(ch + 32);
+        buf[i] = ch;
+    }
+    buf[n] = 0;
+    return strstr(buf, "no-cache") || strstr(buf, "no-store") ||
+           strstr(buf, "max-age=0");
+}
+
+static int quic_h3_serve_bridge(void *arg, const H3Request *req,
+                                H3Response *resp) {
+    QuicH3Ctx *ctx = (QuicH3Ctx *)arg;
+    const QuicListener *ql = &quic_listeners[ctx->li];
+    const Site *site = quic_h3_pick_site(ql, req->authority, req->authority_len);
+    Conn fc;
+    size_t i, rawlen, hdrlen = 0, clen = 0, pos;
+    char *raw, *hdr_end = NULL;
+    unsigned char *body = NULL;
+    size_t body_len = 0;
+    Slice query = { NULL, 0 };
+    int status = 0, r;
+
+    memset(resp, 0, sizeof(*resp));
+    memset(&fc, 0, sizeof(fc));
+    fc.closing = 1;
+    fc.fake = 1;                /* conn_update()/dl_clear() become no-ops */
+    fc.site = site;
+    fc.cache = &caches[site - cfg.sites];
+    fc.req.method.p = req->method; fc.req.method.n = req->method_len;
+    fc.req.target.p = req->path; fc.req.target.n = req->path_len;
+    fc.req.host.p = req->authority; fc.req.host.n = req->authority_len;
+    fc.req.body = (const char *)req->body;
+    fc.req.body_len = req->body_len;
+    fc.req.minor = 1;
+    fc.req.keep_alive = 0;
+    for (i = 0; i < req->header_count; i++) {
+        const HHeader *h = &req->headers[i];
+        Slice v = { h->value ? h->value : "", h->value_len };
+        if (h->name_len == 5 && memcmp(h->name, "range", 5) == 0)
+            fc.req.range = v;
+        else if (h->name_len == 13 && memcmp(h->name, "if-none-match", 13) == 0)
+            fc.req.if_none_match = v;
+        else if (h->name_len == 17 &&
+                 memcmp(h->name, "if-modified-since", 17) == 0)
+            fc.req.if_modified_since = v;
+        else if (h->name_len == 8 && memcmp(h->name, "if-match", 8) == 0)
+            fc.req.if_match = v;
+        else if (h->name_len == 20 &&
+                 memcmp(h->name, "if-unmodified-since", 20) == 0)
+            fc.req.if_unmodified_since = v;
+        else if (h->name_len == 8 && memcmp(h->name, "if-range", 8) == 0)
+            fc.req.if_range = v;
+        else if (h->name_len == 15 &&
+                 memcmp(h->name, "accept-encoding", 15) == 0) {
+            if (!fc.req.has_accept_encoding) {
+                fc.req.accept_encoding = v;
+                fc.req.has_accept_encoding = 1;
+            }
+        } else if (h->name_len == 12 &&
+                   memcmp(h->name, "content-type", 12) == 0)
+            fc.req.content_type = v;
+        else if (h->name_len == 20 &&
+                 memcmp(h->name, "available-dictionary", 20) == 0)
+            fc.req.available_dictionary = v;
+        else if (h->name_len == 13 &&
+                 memcmp(h->name, "dictionary-id", 13) == 0)
+            fc.req.dictionary_id = v;
+        else if (h->name_len == 13 &&
+                 memcmp(h->name, "cache-control", 13) == 0) {
+            if (quic_cc_no_cache(v)) fc.req.cache_no_cache = 1;
+        } else if (h->name_len == 6 && memcmp(h->name, "pragma", 6) == 0) {
+            if (quic_cc_no_cache(v)) fc.req.cache_no_cache = 1;
+        }
+        else if (h->name_len == 10 && memcmp(h->name, "user-agent", 10) == 0)
+            fc.req.user_agent = v;
+        else if (h->name_len == 7 && memcmp(h->name, "referer", 7) == 0)
+            fc.req.referer = v;
+    }
+    r = http_decode_path(fc.req.target, fc.path, sizeof(fc.path), &query);
+    if (r) {
+        send_error(&fc, r);
+    } else if (config_route(site, fc.path)) {
+        /* Proxied/FastCGI/WebSocket routes are not bridged onto HTTP/3 yet. */
+        send_error(&fc, 501);
+    } else {
+        serve_static(&fc);
+    }
+
+    raw = fc.out.data;
+    rawlen = fc.out.len;
+    for (pos = 0; raw && pos + 4 <= rawlen; pos++) {
+        if (raw[pos] == '\r' && raw[pos + 1] == '\n' &&
+            raw[pos + 2] == '\r' && raw[pos + 3] == '\n') {
+            hdr_end = raw + pos;
+            hdrlen = pos + 4;
+            break;
+        }
+    }
+    if (!hdr_end || rawlen < 12 || memcmp(raw, "HTTP/1.1 ", 9) != 0)
+        goto fail;
+    {
+        int st = 0, digits = 0;
+        for (pos = 9; pos < rawlen && raw[pos] >= '0' && raw[pos] <= '9';
+             pos++) {
+            st = st * 10 + (raw[pos] - '0');
+            if (++digits > 3) break;
+        }
+        if (digits != 3 || st < 100 || st > 599) goto fail;
+        status = st;
+    }
+    resp->headers = calloc(64, sizeof(HHeader));
+    if (!resp->headers) goto fail;
+    {
+        char *line = raw;
+        char *nl = memchr(line, '\n', (size_t)(hdr_end - line));
+        if (!nl) goto fail;
+        line = nl + 1;
+        while (line < hdr_end) {
+            char *end;
+            char *colon;
+            char *v;
+            char *ve;
+            size_t nlen, vlen, k;
+            char *nm;
+            nl = memchr(line, '\n', (size_t)(hdr_end - line));
+            end = nl ? nl : hdr_end;
+            if (end > line && end[-1] == '\r') end--;
+            if (end > line) {
+                colon = memchr(line, ':', (size_t)(end - line));
+                if (!colon) goto fail;
+                nlen = (size_t)(colon - line);
+                v = colon + 1;
+                ve = end;
+                while (v < ve && (*v == ' ' || *v == '\t')) v++;
+                while (ve > v && (ve[-1] == ' ' || ve[-1] == '\t')) ve--;
+                vlen = (size_t)(ve - v);
+                nm = malloc(nlen + 1);
+                if (!nm) goto fail;
+                for (k = 0; k < nlen; k++) {
+                    char ch = line[k];
+                    if (ch >= 'A' && ch <= 'Z') ch = (char)(ch + 32);
+                    nm[k] = ch;
+                }
+                nm[nlen] = 0;
+                if (!(nlen == 10 && memcmp(nm, "connection", 10) == 0) &&
+                    !(nlen == 10 && memcmp(nm, "keep-alive", 10) == 0) &&
+                    !(nlen == 16 && memcmp(nm, "proxy-connection", 16) == 0) &&
+                    !(nlen == 17 && memcmp(nm, "transfer-encoding", 17) == 0) &&
+                    !(nlen == 7 && memcmp(nm, "upgrade", 7) == 0)) {
+                    HHeader *h;
+                    if (clen >= 64) { free(nm); goto fail; }
+                    h = &resp->headers[clen];
+                    h->name = nm;
+                    h->name_len = nlen;
+                    h->value = malloc(vlen + 1);
+                    if (!h->value) { free(nm); goto fail; }
+                    if (vlen) memcpy(h->value, v, vlen);
+                    h->value[vlen] = 0;
+                    h->value_len = vlen;
+                    clen++;
+                } else {
+                    free(nm);
+                }
+            }
+            line = nl ? nl + 1 : hdr_end;
+        }
+    }
+    if (fc.entry && !fc.entry->data && fc.file_rem > 0) {
+        size_t done = 0, want = (size_t)fc.file_rem;
+        body = malloc(want ? want : 1);
+        if (!body) goto fail;
+        while (done < want) {
+            ssize_t n = pread(fc.entry->file, body + done, want - done,
+                              (off_t)(fc.file_off + done));
+            if (n > 0) done += (size_t)n;
+            else if (n < 0 && errno == EINTR) continue;
+            else goto fail;
+        }
+        body_len = want;
+    } else if (rawlen > hdrlen) {
+        body_len = rawlen - hdrlen;
+        body = malloc(body_len);
+        if (!body) goto fail;
+        memcpy(body, raw + hdrlen, body_len);
+    }
+    if (fc.entry) { cache_release(fc.cache, fc.entry); fc.entry = NULL; }
+    buffer_free(&fc.out);
+    resp->status = status;
+    resp->header_count = clen;
+    resp->body = body;
+    resp->body_len = body_len;
+    return 0;
+fail:
+    if (fc.entry) { cache_release(fc.cache, fc.entry); fc.entry = NULL; }
+    if (resp->headers) {
+        hpack_headers_free(resp->headers, clen);
+        free(resp->headers);
+        resp->headers = NULL;
+    }
+    free(body);
+    buffer_free(&fc.out);
+    return -1;
+}
+
+static void quic_h3_start_if_ready(QuicHs *hs) {
+    if (hs && hs->done && hs->h3 && !hs->h3_started) {
+        uint64_t rc;
+        hs->h3_started = 1;
+        rc = h3_conn_start(hs->h3);
+        if (rc) hs->h3_error = rc;
+    }
+}
+
+static QuicHs *quic_hs_create(int li, QuicUdpConn *c, const QuicHeader *h) {
     QuicHs *hs;
     uint8_t tp[256];
     size_t tplen = 0;
@@ -4825,6 +5176,11 @@ static QuicHs *quic_hs_create(QuicUdpConn *c, const QuicHeader *h) {
     if (!hs) return NULL;
     for (i = 0; i < 4; i++) quic_crypto_init(&hs->rx[i]);
     for (i = 0; i < 3; i++) quic_ack_init(&hs->ack[i]);
+    quic_streams_init(&hs->streams, 1, 4u * 1024u * 1024u,
+                      1024u * 1024u, 256u * 1024u, 256u * 1024u);
+    hs->h3ctx.hs = hs;
+    hs->h3ctx.c = c;
+    hs->h3ctx.li = li;
     memcpy(hs->peer_scid, h->scid, h->scid_len);
     hs->peer_scid_len = h->scid_len;
     quic_init_to_packet_keys(&ik.client, &hs->read_keys[MF_QUIC_ENC_INITIAL]);
@@ -4845,6 +5201,24 @@ static QuicHs *quic_hs_create(QuicUdpConn *c, const QuicHeader *h) {
     if (!hs->qtls) {
         free(hs);
         return NULL;
+    }
+    {
+        H3Callbacks hcb;
+        H3Settings ls;
+        memset(&hcb, 0, sizeof(hcb));
+        hcb.arg = &hs->h3ctx;
+        hcb.send_stream = quic_h3_send_stream;
+        hcb.serve = quic_h3_serve_bridge;
+        h3_settings_defaults(&ls);
+        ls.max_field_section_size = 65536;
+        ls.has_max_field_section_size = 1;
+        ls.qpack_max_table_capacity = 0;
+        ls.qpack_blocked_streams = 0;
+        hs->h3 = h3_conn_new(&hcb, &ls);
+        if (!hs->h3) {
+            quic_hs_free(hs);
+            return NULL;
+        }
     }
     c->hs = hs;
     return hs;
@@ -4898,6 +5272,19 @@ static int quic_hs_on_packet(QuicHs *hs, const uint8_t *pkt, size_t pkt_len,
                 break;
             }
             new_crypto = 1;
+        } else if (level == MF_QUIC_ENC_APPDATA &&
+                   (f.type & 0xf8u) == QUIC_FRAME_STREAM) {
+            uint64_t nb = 0;
+            if (quic_streams_on_stream(&hs->streams, f.stream_id, f.offset,
+                                       f.data_len, f.fin, &nb) != 0) {
+                hs->failed = 1;
+                break;
+            }
+            if (hs->h3) {
+                uint64_t he = h3_conn_on_stream(hs->h3, f.stream_id, f.offset,
+                                                f.data, f.data_len, f.fin);
+                if (he) { hs->h3_error = he; break; }
+            }
         } else if (f.type == QUIC_FRAME_CONNECTION_CLOSE ||
                    f.type == QUIC_FRAME_CONNECTION_CLOSE_APP) {
             hs->failed = 1;
@@ -4960,6 +5347,7 @@ static void quic_hs_drive(QuicHs *hs) {
     }
     if (mf_quic_tls_done(hs->qtls)) {
         if (!hs->done) { hs->done = 1; hs->send_handshake_done = 1; }
+        quic_h3_start_if_ready(hs);
         return;
     }
     {
@@ -4969,18 +5357,20 @@ static void quic_hs_drive(QuicHs *hs) {
             hs->done = 1;
             hs->send_handshake_done = 1;
         }
+        if (hs->done && !hs->failed) quic_h3_start_if_ready(hs);
     }
 }
 
-/* Build one protected packet for (level, space) if it has ACK/CRYPTO/done
- * content. `pad` appends PADDING frames (used for the 1200-byte Initial
- * requirement). Returns 1 if a packet was written, 0 if nothing to send,
- * -1 on error. */
+/* Build one protected packet for (level, space) if it has ACK/CRYPTO/done/
+ * STREAM content. `pad` appends PADDING frames. Returns 1 if a packet was
+ * written, 0 if nothing to send, -1 on error. */
 static int quic_hs_build_packet(QuicUdpConn *c, QuicHs *hs, int level, int space,
                                 size_t pad, uint8_t *out, size_t cap,
                                 size_t *out_len) {
     uint8_t payload[1400], hdr[64], ackbuf[64];
     size_t plen = 0, hdr_len = 0;
+    size_t payload_cap = (level == MF_QUIC_ENC_APPDATA) ? 1150u
+                                                         : sizeof(payload);
     const int pn_len = 2;
     const int is_long = (level != MF_QUIC_ENC_APPDATA);
     const int ptype = (level == MF_QUIC_ENC_INITIAL) ? QUIC_PKT_INITIAL
@@ -4995,7 +5385,7 @@ static int quic_hs_build_packet(QuicUdpConn *c, QuicHs *hs, int level, int space
     }
     if (hs->tx[level].len > 0) {
         size_t frame_hdr = quic_varint_len(hs->tx_off[level]) + 3;
-        size_t max_chunk = sizeof(payload) - plen - frame_hdr - 4;
+        size_t max_chunk = payload_cap - plen - frame_hdr - 4;
         size_t chunk = hs->tx[level].len;
         int cn;
         if (chunk > max_chunk) chunk = max_chunk;
@@ -5006,7 +5396,7 @@ static int quic_hs_build_packet(QuicUdpConn *c, QuicHs *hs, int level, int space
             size_t cap_chunk = (level == MF_QUIC_ENC_INITIAL) ? 1250 : 900;
             if (chunk > cap_chunk) chunk = cap_chunk;
         }
-        cn = quic_frame_encode_crypto(payload + plen, sizeof(payload) - plen,
+        cn = quic_frame_encode_crypto(payload + plen, payload_cap - plen,
                                       hs->tx_off[level],
                                       (const uint8_t *)hs->tx[level].data, chunk);
         if (cn > 0) {
@@ -5023,6 +5413,50 @@ static int quic_hs_build_packet(QuicUdpConn *c, QuicHs *hs, int level, int space
         hs->handshake_done_sent = 1;
         hs->send_handshake_done = 0;
     }
+    if (level == MF_QUIC_ENC_APPDATA) {
+        while (hs->tx_head && plen < payload_cap) {
+            QuicTxItem *it = hs->tx_head;
+            int n;
+            if (it->len == 0) {
+                n = quic_frame_encode_stream(payload + plen,
+                                             payload_cap - plen,
+                                             it->stream_id, it->offset,
+                                             NULL, 0, it->fin, 1, 1);
+                if (n <= 0) break;
+                plen += (size_t)n;
+                hs->tx_head = it->next;
+                if (!hs->tx_head) hs->tx_tail = NULL;
+                free(it->base);
+                free(it);
+                continue;
+            }
+            if (payload_cap - plen <= 24) break;
+            {
+                size_t chunk = it->len;
+                size_t maxc = payload_cap - plen - 24;
+                if (chunk > maxc) chunk = maxc;
+                n = quic_frame_encode_stream(payload + plen,
+                                             payload_cap - plen,
+                                             it->stream_id, it->offset,
+                                             it->data, chunk,
+                                             it->fin && chunk == it->len,
+                                             1, 1);
+                if (n <= 0) break;
+                plen += (size_t)n;
+                hs->tx_bytes -= chunk;
+                if (chunk == it->len) {
+                    hs->tx_head = it->next;
+                    if (!hs->tx_head) hs->tx_tail = NULL;
+                    free(it->base);
+                    free(it);
+                } else {
+                    it->data += chunk;
+                    it->len -= chunk;
+                    it->offset += chunk;
+                }
+            }
+        }
+    }
     if (plen == 0 && pad == 0) return 0;
     if (plen + pad > sizeof(payload)) return -1;
     if (pad) { memset(payload + plen, 0, pad); plen += pad; }
@@ -5033,6 +5467,7 @@ static int quic_hs_build_packet(QuicUdpConn *c, QuicHs *hs, int level, int space
                                             hs->peer_scid, hs->peer_scid_len,
                                             c->scid, c->scid_len, NULL, 0,
                                             length, pn_len);
+            if (hl < 0) return -1;
             hdr_len = (size_t)hl;
         } else {
             int hl = quic_header_build_short(hdr, sizeof(hdr), hs->peer_scid,
@@ -5045,9 +5480,8 @@ static int quic_hs_build_packet(QuicUdpConn *c, QuicHs *hs, int level, int space
         return -1;
     if (quic_packet_protect(&hs->write_keys[level], is_long, pn, pn_len,
                             hdr, hdr_len + (size_t)pn_len, (int)hdr_len,
-                            payload, plen, out, cap, out_len) != 0) {
+                            payload, plen, out, cap, out_len) != 0)
         return -1;
-    }
     hs->next_pn[space] = pn + 1;
     return 1;
 }
@@ -5072,39 +5506,24 @@ static size_t quic_hs_initial_plen(const QuicHs *hs) {
     return plen;
 }
 
-/* Send any pending handshake flights / ACKs. Initial CRYPTO/ACK goes in its
- * own datagram (padded to >=1200 bytes when it has ack-eliciting content) and
- * Handshake/1-RTT packets follow in a second datagram, so a peer that needs
- * ServerHello to install Handshake keys is not asked to decrypt a coalesced
- * Handshake packet from the same datagram. */
+/* Send pending Initial/Handshake/1-RTT packets. Initial and Handshake are
+ * emitted as separate datagrams; 1-RTT packets are built repeatedly until
+ * all queued STREAM frames/ACKs are sent (bounded per flush). */
 static void quic_hs_flush(int li, QuicUdpConn *c, QuicHs *hs) {
-    uint8_t initpkt[1600], tail[2048];
-    size_t init_len = 0, tail_len = 0, hlen;
-    int built[3] = {0, 0, 0};
-    int spaces[3] = {0, 1, 2};
-    int k;
+    uint8_t pkt[1800];
+    size_t plen = 0;
 
-    if (!hs || hs->failed || !c->address_validated) return;
+    if (!hs || hs->failed || hs->h3_error || !c->address_validated) return;
 
-    if (hs->have_write[MF_QUIC_ENC_HANDSHAKE]) {
-        int r = quic_hs_build_packet(c, hs, MF_QUIC_ENC_HANDSHAKE, 1, 0,
-                                     tail + tail_len, sizeof(tail) - tail_len, &hlen);
-        if (r == 1) { tail_len += hlen; built[1] = 1; }
-    }
-    if (hs->have_write[MF_QUIC_ENC_APPDATA]) {
-        int r = quic_hs_build_packet(c, hs, MF_QUIC_ENC_APPDATA, 2, 0,
-                                     tail + tail_len, sizeof(tail) - tail_len, &hlen);
-        if (r == 1) { tail_len += hlen; built[2] = 1; }
-    }
     if (hs->have_write[MF_QUIC_ENC_INITIAL]) {
-        size_t plen = quic_hs_initial_plen(hs);
-        if (plen > 0) {
+        size_t payload_len = quic_hs_initial_plen(hs);
+        if (payload_len > 0) {
             const int pn_len = 2;
             size_t pad = 0, hdr_len = 0;
             uint8_t hdr[64];
-            int it;
+            int it, r;
             for (it = 0; it < 8; it++) {
-                uint64_t length = (uint64_t)(pn_len + plen + pad + 16);
+                uint64_t length = (uint64_t)(pn_len + payload_len + pad + 16);
                 int hl = quic_header_build_long(hdr, sizeof(hdr), QUIC_PKT_INITIAL,
                                                 QUIC_VERSION_V1, hs->peer_scid,
                                                 hs->peer_scid_len, c->scid,
@@ -5112,9 +5531,7 @@ static void quic_hs_flush(int li, QuicUdpConn *c, QuicHs *hs) {
                 size_t tot;
                 if (hl < 0) { hdr_len = 0; break; }
                 hdr_len = (size_t)hl;
-                tot = hdr_len + (size_t)pn_len + plen + pad + 16;
-                /* Pad to at least 1200; iterate because a wider Length
-                 * varint shifts the total by one byte. */
+                tot = hdr_len + (size_t)pn_len + payload_len + pad + 16;
                 if (tot < 1200) { pad += 1200 - tot; continue; }
                 if (tot > 1200 && pad >= tot - 1200) {
                     pad -= tot - 1200;
@@ -5123,28 +5540,42 @@ static void quic_hs_flush(int li, QuicUdpConn *c, QuicHs *hs) {
                 break;
             }
             if (hdr_len > 0) {
-                int r = quic_hs_build_packet(c, hs, MF_QUIC_ENC_INITIAL, 0, pad,
-                                             initpkt, sizeof(initpkt), &init_len);
-                if (r == 1) built[0] = 1;
+                r = quic_hs_build_packet(c, hs, MF_QUIC_ENC_INITIAL, 0, pad,
+                                         pkt, sizeof(pkt), &plen);
+                if (r == 1 && plen > 0 && quic_aa_can_send(&c->aa, plen)) {
+                    quic_send_to(quic_listeners[li].fd, &c->peer, c->peer_len,
+                                 pkt, plen);
+                    quic_aa_on_sent(&c->aa, plen);
+                    hs->ack[0].ack_needed = 0;
+                }
             }
         }
     }
-    if (built[0] && init_len > 0) {
-        if (quic_aa_can_send(&c->aa, init_len)) {
-            quic_send_to(quic_listeners[li].fd, &c->peer, c->peer_len,
-                         initpkt, init_len);
-            quic_aa_on_sent(&c->aa, init_len);
+    if (hs->have_write[MF_QUIC_ENC_HANDSHAKE]) {
+        int r = quic_hs_build_packet(c, hs, MF_QUIC_ENC_HANDSHAKE, 1, 0,
+                                     pkt, sizeof(pkt), &plen);
+        if (r == 1 && plen > 0 && quic_aa_can_send(&c->aa, plen)) {
+            quic_send_to(quic_listeners[li].fd, &c->peer, c->peer_len, pkt, plen);
+            quic_aa_on_sent(&c->aa, plen);
+            hs->ack[1].ack_needed = 0;
         }
     }
-    if (tail_len > 0) {
-        if (quic_aa_can_send(&c->aa, tail_len)) {
+    if (hs->have_write[MF_QUIC_ENC_APPDATA]) {
+        int n;
+        for (n = 0; n < 256; n++) {
+            int r = quic_hs_build_packet(c, hs, MF_QUIC_ENC_APPDATA, 2, 0,
+                                         pkt, sizeof(pkt), &plen);
+            if (r != 1 || plen == 0) break;
+            if (!quic_aa_can_send(&c->aa, plen)) break;
             quic_send_to(quic_listeners[li].fd, &c->peer, c->peer_len,
-                         tail, tail_len);
-            quic_aa_on_sent(&c->aa, tail_len);
+                         pkt, plen);
+            quic_aa_on_sent(&c->aa, plen);
+            hs->ack[2].ack_needed = 0;
+            if (!hs->tx_head && !hs->send_handshake_done &&
+                hs->tx[MF_QUIC_ENC_APPDATA].len == 0)
+                break;
         }
     }
-    for (k = 0; k < 3; k++)
-        if (built[k]) hs->ack[spaces[k]].ack_needed = 0;
 }
 
 static QuicUdpConn *quic_udp_find_scid(const uint8_t *cid, size_t len) {
@@ -5157,6 +5588,42 @@ static QuicUdpConn *quic_udp_find_scid(const uint8_t *cid, size_t len) {
     return NULL;
 }
 
+static void quic_h3_send_close(int li, QuicUdpConn *c, QuicHs *hs,
+                               uint64_t code) {
+    uint8_t payload[64], hdr[32], out[128];
+    size_t plen = 0, hdr_len = 0, out_len = 0;
+    uint64_t pn = hs->next_pn[2];
+    const int pn_len = 2;
+    int n, hl;
+    if (!hs->have_write[MF_QUIC_ENC_APPDATA]) return;
+    n = quic_varint_encode(payload + plen, sizeof(payload) - plen,
+                           QUIC_FRAME_CONNECTION_CLOSE_APP);
+    if (n < 0) return;
+    plen += (size_t)n;
+    n = quic_varint_encode(payload + plen, sizeof(payload) - plen, code);
+    if (n < 0) return;
+    plen += (size_t)n;
+    n = quic_varint_encode(payload + plen, sizeof(payload) - plen, 0);
+    if (n < 0) return;
+    plen += (size_t)n;
+    n = quic_varint_encode(payload + plen, sizeof(payload) - plen, 0);
+    if (n < 0) return;
+    plen += (size_t)n;
+    hl = quic_header_build_short(hdr, sizeof(hdr), hs->peer_scid,
+                                 hs->peer_scid_len, pn_len);
+    if (hl < 0) return;
+    hdr_len = (size_t)hl;
+    if (quic_pn_encode(hdr + hdr_len, sizeof(hdr) - hdr_len, pn, pn_len) != pn_len)
+        return;
+    if (quic_packet_protect(&hs->write_keys[MF_QUIC_ENC_APPDATA], 0, pn,
+                            pn_len, hdr, hdr_len + (size_t)pn_len,
+                            (int)hdr_len, payload, plen, out, sizeof(out),
+                            &out_len) != 0)
+        return;
+    quic_send_to(quic_listeners[li].fd, &c->peer, c->peer_len, out, out_len);
+    hs->next_pn[2] = pn + 1;
+}
+
 static void quic_hs_after_rx(int li, QuicUdpConn *c, int new_crypto) {
     if (!c->hs) return;
     if (c->hs->failed) {
@@ -5164,13 +5631,31 @@ static void quic_hs_after_rx(int li, QuicUdpConn *c, int new_crypto) {
         c->hs = NULL;
         return;
     }
+    if (c->hs->h3_error) {
+        quic_h3_send_close(li, c, c->hs, c->hs->h3_error);
+        quic_hs_free(c->hs);
+        c->hs = NULL;
+        return;
+    }
     if (new_crypto || !c->hs->done) quic_hs_drive(c->hs);
-    if (c->hs && c->hs->failed) {
+    if (!c->hs) return;
+    if (c->hs->h3_error) {
+        quic_h3_send_close(li, c, c->hs, c->hs->h3_error);
+        quic_hs_free(c->hs);
+        c->hs = NULL;
+        return;
+    }
+    if (c->hs->failed) {
         quic_hs_free(c->hs);
         c->hs = NULL;
         return;
     }
     if (c->hs) quic_hs_flush(li, c, c->hs);
+    if (c->hs && c->hs->h3_error) {
+        quic_h3_send_close(li, c, c->hs, c->hs->h3_error);
+        quic_hs_free(c->hs);
+        c->hs = NULL;
+    }
 }
 
 static void quic_handle_datagram(int li, const uint8_t *buf, size_t len,
@@ -5281,7 +5766,7 @@ static void quic_handle_datagram(int li, const uint8_t *buf, size_t len,
 
     if (c->address_validated) {
         if (!c->hs) {
-            if (!quic_hs_create(c, &h)) return; /* backend lacks QUIC TLS */
+            if (!quic_hs_create(li, c, &h)) return; /* backend lacks QUIC TLS */
         }
         quic_hs_process_datagram(c->hs, c, buf, len);
         quic_hs_after_rx(li, c, 1);
