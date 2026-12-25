@@ -109,9 +109,9 @@ the final OpenSSL 4.1.1 build).
 
 Latest probe (`make bench` -> `bench_probe.py ./minnow 800`, OpenSSL 4.1.1,
 1 worker, 4 Python client threads, 1 KiB file):
-binary 422,960 B unstripped / 383,136 B stripped; idle RSS 9,284 KiB (full
-TLS/QUIC probe config; plain perf suite 5,592 KiB); HTTP/1.1 17,447 req/s
-(18.4 MiB/s); TLS 1.3 17,062 req/s (18.0 MiB/s); QUIC 84.8 ms avg 10/10 OK.
+binary 431,360 B unstripped / 391,328 B stripped; idle RSS 9,268 KiB (full
+TLS/QUIC probe config; plain perf suite 5,592 KiB); HTTP/1.1 18,668 req/s
+(19.7 MiB/s); TLS 1.3 16,209 req/s (17.1 MiB/s); QUIC 84.3 ms avg 10/10 OK.
 
 Comprehensive performance suite (`make perf` -> `perf_suite.py ./minnow
 --requests 5000`):
