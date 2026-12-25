@@ -1469,6 +1469,25 @@ else
     for grp in 1 2 3 4 5 6 7 8 9 10; do bad "deflate unit group #$grp (build failed)"; done
 fi
 
+# QUIC v1 codec primitives (RFC 9000 varint / packet number).
+if "${CC:-cc}" -O2 -Wall -Wextra -Isrc \
+    test/test_quic.c src/quic.c \
+    -o "$TMP/test_quic" >$TMP/test_quic_build.log 2>&1; then
+    ok "QUIC codec unit test compiles warning-free"
+    QUIC_OUT=$("$TMP/test_quic" 2>$TMP/test_quic.err || true)
+    for grp in quic-varint-len-rfc9000 quic-varint-encode-rfc9000 quic-varint-decode-rfc9000 \
+               quic-varint-errors quic-pn-decode-rfc9000-a3 quic-pn-decode-window \
+               quic-pn-encode-roundtrip quic-header-helpers; do
+        case "$QUIC_OUT" in
+            *"UNIT-PASS $grp"*) ok "quic unit: $grp" ;;
+            *) bad "quic unit: $grp ($(cat $TMP/test_quic.err | head -3))" ;;
+        esac
+    done
+else
+    bad "QUIC codec unit test compiles warning-free ($(cat $TMP/test_quic_build.log | head -3))"
+    for grp in 1 2 3 4 5 6 7 8; do bad "quic unit #$grp (build failed)"; done
+fi
+
 # Config validation + 103 Early Hints regression tests (RFC 9113 §10 / 103).
 echo
 echo "--- HTTP config validation & 103 Early Hints ---"
