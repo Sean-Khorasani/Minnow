@@ -28,6 +28,7 @@
  */
 #include "tls_api.h"
 #include "deflate.h"
+#include "quic_tls.h"
 #include "common.h"
 #include "util.h"
 
@@ -39,6 +40,9 @@
 #include <unistd.h>
 
 #include <openssl/bio.h>
+#if OPENSSL_VERSION_NUMBER >= 0x30500000L
+#include <openssl/core_dispatch.h>
+#endif
 #include <openssl/err.h>
 #include <openssl/opensslv.h>
 #include <openssl/pem.h>
@@ -129,6 +133,7 @@ struct MfTlsConn {
     int site;           /* SNI-selected (or listener default) site index */
     uint64_t site_mask; /* cfg.sites[] indices served by this listener */
     int default_site;   /* fallback site when SNI is absent/unmatched */
+    int is_quic;        /* QUIC TLS handshake: ALPN restricted to h3 */
     char alpn[256];     /* negotiated ALPN protocol (NUL-terminated) */
 };
 
@@ -454,6 +459,11 @@ const MfTlsCapability *mf_tls_context_create(MfTlsContext **ctx_out,
 #endif
     cap.alpn = 1;
     cap.resumption = 1;     /* session-ID cache + tickets */
+#if OPENSSL_VERSION_NUMBER >= 0x30500000L
+    cap.quic_tls = 1;       /* SSL_set_quic_tls_cbs (RFC 9001 third-party QUIC) */
+#else
+    cap.quic_tls = 0;
+#endif
 #if OPENSSL_VERSION_MAJOR >= 4
     {
         /* Probe that OpenSSL's certificate-compression support (zlib BIO
@@ -721,7 +731,24 @@ static int alpn_select_cb(SSL *s, const unsigned char **out,
     const unsigned char *wire = ctx->alpn_wire;
     size_t wlen = ctx->alpn_wire_len;
     size_t i = 0;
-    (void)s;
+    /* QUIC connections require ALPN "h3" (RFC 9001 §8.1 / HTTP/3). */
+    {
+        const MfTlsConn *conn = (const MfTlsConn *)SSL_get_app_data(s);
+        if (conn && conn->is_quic) {
+            size_t j = 0;
+            while (j < inlen) {
+                unsigned clen = in[j];
+                if (j + 1 + clen > inlen) break;
+                if (clen == 2 && in[j + 1] == 'h' && in[j + 2] == '3') {
+                    *out = in + j + 1;
+                    *outlen = 2;
+                    return SSL_TLSEXT_ERR_OK;
+                }
+                j += clen + 1;
+            }
+            return SSL_TLSEXT_ERR_ALERT_FATAL;
+        }
+    }
     if (!ctx || !wire || !wlen) return SSL_TLSEXT_ERR_NOACK;
     while (i < wlen) {
         unsigned plen = wire[i];
@@ -1400,3 +1427,252 @@ void mf_tls_conn_destroy(MfTlsConn *conn) {
     buffer_free(&conn->in);
     free(conn);
 }
+
+
+/* ---------- RFC 9001 QUIC TLS callbacks (OpenSSL >= 3.5) ---------- */
+
+#if OPENSSL_VERSION_NUMBER >= 0x30500000L
+
+struct MfQuicTls {
+    MfTlsContext *ctx;
+    SSL *ssl;
+    MfTlsConn fake_conn;        /* supplies ctx/site_mask to sni_callback */
+    MfQuicTlsCb cb;
+    int wlevel, rlevel;         /* protection levels (MF_QUIC_ENC_*) */
+    Buffer in[4];               /* queued CRYPTO input per read level */
+    int aead, hash;
+    int done;
+    int failed;
+    int alerted;
+    char alpn[256];
+};
+
+static int quic_cipher_to_algs(SSL *s, int *aead, int *hash) {
+    const SSL_CIPHER *c = SSL_get_current_cipher(s);
+    uint16_t id;
+    if (!c) return -1;
+    id = SSL_CIPHER_get_protocol_id(c);
+    switch (id) {
+    case 0x1301: /* TLS_AES_128_GCM_SHA256 */
+        *aead = QUIC_AEAD_AES128GCM; *hash = QUIC_HASH_SHA256; return 0;
+    case 0x1302: /* TLS_AES_256_GCM_SHA384 */
+        *aead = QUIC_AEAD_AES256GCM; *hash = QUIC_HASH_SHA384; return 0;
+    case 0x1303: /* TLS_CHACHA20_POLY1305_SHA256 */
+        *aead = QUIC_AEAD_CHACHA20POLY1305; *hash = QUIC_HASH_SHA256; return 0;
+    default:
+        return -1;
+    }
+}
+
+static int quic_crypto_send_cb(SSL *s, const unsigned char *buf, size_t buf_len,
+                               size_t *consumed, void *arg) {
+    MfQuicTls *qt = (MfQuicTls *)arg;
+    (void)s;
+    if (!qt || qt->wlevel < 0 || qt->wlevel > 3) return 0;
+    if (buf_len && qt->cb.send_crypto)
+        qt->cb.send_crypto(qt->cb.arg, qt->wlevel, buf, buf_len);
+    *consumed = buf_len;
+    return 1;
+}
+
+static int quic_crypto_recv_rcd_cb(SSL *s, const unsigned char **buf,
+                                   size_t *bytes_read, void *arg) {
+    MfQuicTls *qt = (MfQuicTls *)arg;
+    (void)s;
+    if (!qt || qt->rlevel < 0 || qt->rlevel > 3) return 0;
+    *bytes_read = qt->in[qt->rlevel].len;
+    *buf = qt->in[qt->rlevel].len
+               ? (const unsigned char *)qt->in[qt->rlevel].data
+               : NULL;
+    return 1;
+}
+
+static int quic_crypto_release_rcd_cb(SSL *s, size_t bytes_read, void *arg) {
+    MfQuicTls *qt = (MfQuicTls *)arg;
+    (void)s;
+    (void)bytes_read;
+    if (!qt || qt->rlevel < 0 || qt->rlevel > 3) return 0;
+    qt->in[qt->rlevel].len = 0;
+    return 1;
+}
+
+static int quic_yield_secret_cb(SSL *s, uint32_t prot_level, int direction,
+                                const unsigned char *secret, size_t secret_len,
+                                void *arg) {
+    MfQuicTls *qt = (MfQuicTls *)arg;
+    int aead = 0, hash = 0;
+    if (!qt || prot_level > 3 || (direction != 0 && direction != 1)) return 0;
+    if (quic_cipher_to_algs(s, &aead, &hash) != 0) return 0;
+    qt->aead = aead;
+    qt->hash = hash;
+    if (direction == 0) qt->rlevel = (int)prot_level;
+    else qt->wlevel = (int)prot_level;
+    if (qt->cb.yield_secret)
+        qt->cb.yield_secret(qt->cb.arg, (int)prot_level, direction,
+                            aead, hash, secret, secret_len);
+    return 1;
+}
+
+static int quic_got_transport_params_cb(SSL *s, const unsigned char *params,
+                                        size_t params_len, void *arg) {
+    MfQuicTls *qt = (MfQuicTls *)arg;
+    (void)s;
+    if (!qt) return 0;
+    if (qt->cb.got_transport_params)
+        qt->cb.got_transport_params(qt->cb.arg, params, params_len);
+    return 1;
+}
+
+static int quic_alert_cb(SSL *s, unsigned char alert_code, void *arg) {
+    MfQuicTls *qt = (MfQuicTls *)arg;
+    (void)s;
+    if (!qt) return 0;
+    qt->alerted = 1;
+    if (qt->cb.alert) qt->cb.alert(qt->cb.arg, (int)alert_code);
+    return 1;
+}
+
+static const OSSL_DISPATCH quic_tls_dispatch[] = {
+    { OSSL_FUNC_SSL_QUIC_TLS_CRYPTO_SEND, (void (*)(void))quic_crypto_send_cb },
+    { OSSL_FUNC_SSL_QUIC_TLS_CRYPTO_RECV_RCD,
+      (void (*)(void))quic_crypto_recv_rcd_cb },
+    { OSSL_FUNC_SSL_QUIC_TLS_CRYPTO_RELEASE_RCD,
+      (void (*)(void))quic_crypto_release_rcd_cb },
+    { OSSL_FUNC_SSL_QUIC_TLS_YIELD_SECRET, (void (*)(void))quic_yield_secret_cb },
+    { OSSL_FUNC_SSL_QUIC_TLS_GOT_TRANSPORT_PARAMS,
+      (void (*)(void))quic_got_transport_params_cb },
+    { OSSL_FUNC_SSL_QUIC_TLS_ALERT, (void (*)(void))quic_alert_cb },
+    { 0, NULL }
+};
+
+MfQuicTls *mf_quic_tls_new(MfTlsContext *ctx, const MfQuicTlsCb *cb,
+                           const unsigned char *local_params,
+                           size_t local_params_len,
+                           char *error, size_t error_len) {
+    MfQuicTls *qt;
+
+    if (!ctx || !cb || !cb->send_crypto || !cb->yield_secret) {
+        if (error && error_len)
+            snprintf(error, error_len, "invalid QUIC TLS arguments");
+        return NULL;
+    }
+    qt = calloc(1, sizeof(*qt));
+    if (!qt) {
+        if (error && error_len) snprintf(error, error_len, "out of memory");
+        return NULL;
+    }
+    qt->ctx = ctx;
+    qt->cb = *cb;
+    qt->wlevel = MF_QUIC_ENC_INITIAL;
+    qt->rlevel = MF_QUIC_ENC_INITIAL;
+    qt->ssl = SSL_new(ctx->ssl_ctx);
+    if (!qt->ssl) {
+        if (error && error_len)
+            snprintf(error, error_len, "SSL_new failed for QUIC TLS");
+        goto fail;
+    }
+    qt->fake_conn.ctx = ctx;
+    qt->fake_conn.site_mask = ((uint64_t)1 << MF_MAX_SITES) - 1;
+    qt->fake_conn.default_site = ctx->default_site >= 0 ? ctx->default_site : 0;
+    qt->fake_conn.site = -1;
+    qt->fake_conn.is_quic = 1;
+    SSL_set_app_data(qt->ssl, &qt->fake_conn);
+    /* RFC 9001 §4.2: QUIC uses TLS 1.3 exclusively. */
+    if (SSL_set_min_proto_version(qt->ssl, TLS1_3_VERSION) != 1 ||
+        SSL_set_max_proto_version(qt->ssl, TLS1_3_VERSION) != 1) {
+        if (error && error_len)
+            snprintf(error, error_len, "cannot pin QUIC TLS to TLS 1.3");
+        goto fail;
+    }
+    SSL_set_accept_state(qt->ssl);
+    if (SSL_set_quic_tls_cbs(qt->ssl, quic_tls_dispatch, qt) != 1) {
+        if (error && error_len)
+            snprintf(error, error_len, "SSL_set_quic_tls_cbs failed");
+        goto fail;
+    }
+    if (local_params && local_params_len) {
+        if (SSL_set_quic_tls_transport_params(qt->ssl, local_params,
+                                              local_params_len) != 1) {
+            if (error && error_len)
+                snprintf(error, error_len,
+                         "SSL_set_quic_tls_transport_params failed");
+            goto fail;
+        }
+    }
+    return qt;
+fail:
+    mf_quic_tls_destroy(qt);
+    return NULL;
+}
+
+void mf_quic_tls_destroy(MfQuicTls *qt) {
+    int i;
+    if (!qt) return;
+    if (qt->ssl) SSL_free(qt->ssl);
+    for (i = 0; i < 4; i++) buffer_free(&qt->in[i]);
+    free(qt);
+}
+
+int mf_quic_tls_feed(MfQuicTls *qt, int level,
+                     const unsigned char *data, size_t len) {
+    if (!qt || level < 0 || level > 3 || (!data && len)) return -1;
+    if (len == 0) return 0;
+    return buffer_append(&qt->in[level], data, len) == 0 ? 0 : -1;
+}
+
+int mf_quic_tls_handshake(MfQuicTls *qt) {
+    int r, err;
+    if (!qt || !qt->ssl) return -1;
+    if (qt->done) return 1;
+    if (qt->failed) return -1;
+    ERR_clear_error();
+    r = SSL_do_handshake(qt->ssl);
+    if (r == 1) {
+        const unsigned char *alpn = NULL;
+        unsigned int alen = 0;
+        qt->done = 1;
+        SSL_get0_alpn_selected(qt->ssl, &alpn, &alen);
+        if (alpn && alen > 0 && alen < sizeof(qt->alpn)) {
+            memcpy(qt->alpn, alpn, alen);
+            qt->alpn[alen] = 0;
+        }
+        return 1;
+    }
+    err = SSL_get_error(qt->ssl, r);
+    if (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE)
+        return 0;
+    qt->failed = 1;
+    ERR_clear_error();
+    return -1;
+}
+
+int mf_quic_tls_done(const MfQuicTls *qt) {
+    return qt && qt->done;
+}
+
+const char *mf_quic_tls_alpn(const MfQuicTls *qt) {
+    return (qt && qt->alpn[0]) ? qt->alpn : NULL;
+}
+
+#else /* OpenSSL < 3.5: no SSL_set_quic_tls_cbs */
+
+struct MfQuicTls { int unused; };
+
+MfQuicTls *mf_quic_tls_new(MfTlsContext *ctx, const MfQuicTlsCb *cb,
+                           const unsigned char *local_params,
+                           size_t local_params_len,
+                           char *error, size_t error_len) {
+    (void)ctx; (void)cb; (void)local_params; (void)local_params_len;
+    if (error && error_len)
+        snprintf(error, error_len,
+                 "QUIC TLS requires OpenSSL >= 3.5 (SSL_set_quic_tls_cbs)");
+    return NULL;
+}
+void mf_quic_tls_destroy(MfQuicTls *qt) { (void)qt; }
+int mf_quic_tls_feed(MfQuicTls *qt, int level, const unsigned char *data, size_t len) {
+    (void)qt; (void)level; (void)data; (void)len; return -1;
+}
+int mf_quic_tls_handshake(MfQuicTls *qt) { (void)qt; return -1; }
+int mf_quic_tls_done(const MfQuicTls *qt) { (void)qt; return 0; }
+const char *mf_quic_tls_alpn(const MfQuicTls *qt) { (void)qt; return NULL; }
+#endif
