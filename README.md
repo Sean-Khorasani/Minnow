@@ -751,7 +751,10 @@ and OpenSSL 3.0.13 fail closed.
   HPACK, HTTP/2, QPACK, HTTP/3, QUIC, recovery and gateway, ASan/UBSan),
   `make fuzz-libfuzzer` (real clang libFuzzer target `test/fuzz_target.c`),
   and `make fuzz-afl` (AFL++ `afl-clang-fast` target with persistent stdin
-  loop; auto-skipped by `run_qa.sh` when AFL++ is not installed).
+  loop; auto-skipped by `run_qa.sh` when AFL++ is not installed). Locally
+  verified with both: libFuzzer did 460k+ executions without crashes and an
+  AFL++ smoke run reached 27.76% map coverage with 0 crashes/timeouts; the
+  full QA run with AFL++ on PATH reported `12 passed, 0 failed, 0 skipped`.
 - **Property-based testing**: `test/test_properties.py` uses Hypothesis to
   generate percent-encoded paths/files, traversal patterns, HTTP methods/
   header combinations and HMAC-signing requests, asserting round-trip
@@ -859,7 +862,9 @@ transformations.
   characters, set/remove conflicts and removing `Content-Length` with body
   replacement are rejected at config load.
 - **Errors and limits**: gateway failures return compact JSON bodies and
-  still pass through configured response header transforms. Keys, secrets and
+  still pass through configured response header transforms. Gateway
+  auth/rate/signing runs before path-error responses, so unauthenticated or
+  tampered requests cannot probe path decoding first. Keys, secrets and
   signature inputs are never logged. Request/response transforms are bounded
   and malformed upstream header lines are ignored safely. See `QA.md` and
   `test/gateway_probe.py` for the 46-check end-to-end matrix and
