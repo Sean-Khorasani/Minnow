@@ -59,7 +59,7 @@ References: <https://www.techempower.com/benchmarks/>,
 
 ## Scenario matrix
 
-`python3 test/bench_matrix.py ./webserver --workers-sweep 1,2,4` covers:
+`python3 test/bench_matrix.py ./minnow --workers-sweep 1,2,4` covers:
 
 | scenario | path / headers | clients / concurrency |
 |---|---|---|
@@ -79,7 +79,7 @@ References: <https://www.techempower.com/benchmarks/>,
 | workers 1/2/4 | static 1 KiB with four concurrent `ab` clients, c=20 and c=50 each | 4 x 20 / 4 x 50 |
 | compare | Minnow vs nginx vs Caddy: 1 KiB c=1/20/100, churn, 64 KiB, 1 MiB, 404, 206 range, 304 | 1, 8, 20, 100 |
 
-`python3 test/perf_suite.py ./webserver --requests 5000` is the lighter
+`python3 test/perf_suite.py ./minnow --requests 5000` is the lighter
 regression suite used by `make perf` and QA (c=1/20/100/200, churn, 64 KiB,
 1 MiB, 404/304/range, gzip, gateway auth, gateway signing, CPU, syscall
 profile, bench_probe size/RSS/TLS/QUIC).
@@ -88,7 +88,7 @@ profile, bench_probe size/RSS/TLS/QUIC).
 
 ### Multi-scenario Minnow matrix
 
-`WRK=/path/to/wrk python3 test/bench_matrix.py ./webserver
+`WRK=/path/to/wrk python3 test/bench_matrix.py ./minnow
 --workers-sweep 1,2,4` (requests=15000, rounds=3; compare rounds=2):
 
 | scenario | req/s | mean ms |
@@ -157,7 +157,7 @@ nonblocking `sendfile()` loop raised large-file throughput roughly 10x to
 
 ### Perf suite / bench probe / syscalls (final build)
 
-`python3 test/perf_suite.py ./webserver --requests 5000`:
+`python3 test/perf_suite.py ./minnow --requests 5000`:
 
 | metric | value |
 |---|---:|
@@ -185,7 +185,7 @@ temporary reload buffer only for the duration of the reload.
 
 ## Stability and resource evidence
 
-`make stability` (`python3 test/stability_probe.py ./webserver --seconds 4`)
+`make stability` (`python3 test/stability_probe.py ./minnow --seconds 4`)
 runs a multi-worker live server through static/gzip/range/304/HEAD/404, proxy
 fast/timeout, gateway auth/signing/transform, slowloris header timeout, idle
 keep-alive timeout, slow-body timeout, malformed requests, abrupt resets
@@ -236,5 +236,5 @@ make compare                       # Minnow vs nginx vs Caddy single scenario
 WRK=/path/to/wrk make bench-matrix MATRIX_ARGS="--workers-sweep 1,2,4 --json /tmp/matrix.json"
 make test-qa                       # fuzz, property, h2spec, perf, stability, matrix, leaks, ASan, static, OSV
 sh test/asan_probe.sh
-python3 test/leak_probe.py ./webserver
+python3 test/leak_probe.py ./minnow
 ```
