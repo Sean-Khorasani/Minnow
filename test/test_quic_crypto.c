@@ -223,11 +223,178 @@ static void test_rfc9001_retry_tag(void) {
     check(ok, "quic-crypto-rfc9001-retry-tag");
 }
 
+
+static size_t unhex(const char *hex, uint8_t *out, size_t cap) {
+    size_t n = 0;
+    while (*hex && n < cap) {
+        while (*hex == ' ' || *hex == '\n') hex++;
+        if (!*hex) break;
+        if (!sscanf(hex, "%2hhx", &out[n])) break;
+        n++;
+        hex += 2;
+    }
+    return n;
+}
+
+/* RFC 9001 A.5 key derivation + ChaCha20 header protection mask. */
+static void test_packet_keys_and_chacha_hp(void) {
+    static const char *secret_hex =
+        "9ac312a7f877468ebe69422748ad00a15443f18203a07d6060f688f30f21632b";
+    static const char *key_hex =
+        "c6d98ff3441c3fe1b2182094f69caa2ed4b716b65488960a7a984979fb23e1c8";
+    static const char *iv_hex = "e0459b3474bdd0e44a41c144";
+    static const char *hp_hex =
+        "25a282b9e82f06f21f488917a4fc8f1b73573685608597d0efcb076b0ab7a7a4";
+    static const char *sample_hex = "5e5cd55c41f69080575d7999c25a5bfb";
+    uint8_t secret[32], exp_key[32], exp_iv[12], exp_hp[32];
+    uint8_t sample[16], mask[5];
+    QuicPacketKeys k;
+    int ok = 1;
+
+    unhex(secret_hex, secret, sizeof(secret));
+    unhex(key_hex, exp_key, 32);
+    unhex(iv_hex, exp_iv, 12);
+    unhex(hp_hex, exp_hp, 32);
+    unhex(sample_hex, sample, 16);
+
+    if (quic_derive_packet_keys(QUIC_HASH_SHA256, QUIC_AEAD_CHACHA20POLY1305,
+                                secret, 32, &k) != 0) ok = 0;
+    if (k.aead != QUIC_AEAD_CHACHA20POLY1305 || k.hp != QUIC_HP_CHACHA20 ||
+        k.key_len != 32 || k.hp_key_len != 32) ok = 0;
+    if (memcmp(k.key, exp_key, 32) != 0) ok = 0;
+    if (memcmp(k.iv, exp_iv, 12) != 0) ok = 0;
+    if (memcmp(k.hp_key, exp_hp, 32) != 0) ok = 0;
+    if (quic_tls_hp_mask(QUIC_HP_CHACHA20, exp_hp, 32, sample, 16, mask, 5) != 0)
+        ok = 0;
+    if (memcmp(mask, "\xae\xfe\xfe\x7d\x03", 5) != 0) ok = 0;
+    check(ok, "quic-crypto-packet-keys-chacha-hp");
+}
+
+/* RFC 9001 A.5: ChaCha20-Poly1305 short header packet (empty DCID). */
+static void test_rfc9001_chacha_short_packet(void) {
+    static const char *secret_hex =
+        "9ac312a7f877468ebe69422748ad00a15443f18203a07d6060f688f30f21632b";
+    static const char *hdr_hex = "4200bff4";
+    static const char *exp_hex =
+        "4cfe4189655e5cd55c41f69080575d7999c25a5bfb";
+    uint8_t secret[32], header[8], payload[1] = {0x01}, out[64];
+    uint8_t exp[64], buf[64], pt[16];
+    size_t hlen, elen, outlen = 0, ptlen = 0, hdr_out = 0;
+    uint64_t pn = 0;
+    QuicPacketKeys k;
+    int ok = 1;
+
+    unhex(secret_hex, secret, sizeof(secret));
+    hlen = unhex(hdr_hex, header, sizeof(header));
+    elen = unhex(exp_hex, exp, sizeof(exp));
+    if (hlen != 4 || elen != 21) ok = 0;
+    if (quic_derive_packet_keys(QUIC_HASH_SHA256, QUIC_AEAD_CHACHA20POLY1305,
+                                secret, 32, &k) != 0) ok = 0;
+    if (quic_packet_protect(&k, 0, 654360564ull, 3, header, hlen, 1,
+                            payload, 1, out, sizeof(out), &outlen) != 0)
+        ok = 0;
+    if (outlen != 21 || memcmp(out, exp, 21) != 0) ok = 0;
+
+    /* Unprotect from a mutable copy: recover pn + protected header + payload */
+    memcpy(buf, out, 21);
+    if (quic_packet_unprotect(&k, 0, 654360563ull, buf, 21, 1, pt, sizeof(pt),
+                              &ptlen, &pn, &hdr_out) != 0) ok = 0;
+    if (pn != 654360564ull || ptlen != 1 || pt[0] != 0x01 || hdr_out != 4) ok = 0;
+    if (memcmp(buf, header, 4) != 0) ok = 0;
+    check(ok, "quic-crypto-rfc9001-chacha-short-packet");
+}
+
+/* RFC 9001 A.3: server Initial packet (AES-128-GCM, exact protected bytes). */
+static void test_rfc9001_server_initial_packet(void) {
+    static const char *key_hex = "cf3a5331653c364c88f0f379b6067e37";
+    static const char *iv_hex = "0ac1493ca1905853b0bba03e";
+    static const char *hp_hex = "c206b8d9b9f0f37644430b490eeaa314";
+    static const char *hdr_hex = "c1000000010008f067a5502a4262b50040750001";
+    static const char *payload_hex =
+        "02000000000600405a020000560303eefce7f7b37ba1d1632e96677825ddf739"
+        "88cfc79825df566dc5430b9a045a1200130100002e00330024001d00209d3c94"
+        "0d89690b84d08a60993c144eca684d1081287c834d5311bcf32bb9da1a002b00"
+        "020304";
+    static const char *exp_hex =
+        "cf000000010008f067a5502a4262b5004075c0d95a482cd0991cd25b0aac406a"
+        "5816b6394100f37a1c69797554780bb38cc5a99f5ede4cf73c3ec2493a1839b3"
+        "dbcba3f6ea46c5b7684df3548e7ddeb9c3bf9c73cc3f3bded74b562bfb19fb84"
+        "022f8ef4cdd93795d77d06edbb7aaf2f58891850abbdca3d20398c276456cbc4"
+        "2158407dd074ee";
+    uint8_t header[32], payload[256], exp[512];
+    uint8_t out[512], buf[512], pt[512];
+    size_t hlen, plen, elen, outlen = 0, ptlen = 0, hdr_out = 0;
+    uint64_t pn = 0;
+    QuicPacketKeys k;
+    int ok = 1;
+
+    unhex(key_hex, k.key, 32);
+    unhex(iv_hex, k.iv, 12);
+    unhex(hp_hex, k.hp_key, 32);
+    k.aead = QUIC_AEAD_AES128GCM;
+    k.hp = QUIC_HP_AES;
+    k.key_len = 16;
+    k.hp_key_len = 16;
+
+    hlen = unhex(hdr_hex, header, sizeof(header));
+    plen = unhex(payload_hex, payload, sizeof(payload));
+    elen = unhex(exp_hex, exp, sizeof(exp));
+    if (hlen != 20 || plen != 99 || elen != 135) ok = 0;
+
+    if (quic_packet_protect(&k, 1, 1, 2, header, hlen, 18,
+                            payload, plen, out, sizeof(out), &outlen) != 0)
+        ok = 0;
+    if (outlen != elen || memcmp(out, exp, elen) != 0) ok = 0;
+
+    memcpy(buf, out, outlen);
+    if (quic_packet_unprotect(&k, 1, 0, buf, outlen, 18, pt, sizeof(pt),
+                              &ptlen, &pn, &hdr_out) != 0) ok = 0;
+    if (pn != 1 || ptlen != plen || memcmp(pt, payload, plen) != 0) ok = 0;
+    if (hdr_out != hlen || memcmp(buf, header, hlen) != 0) ok = 0;
+    check(ok, "quic-crypto-rfc9001-server-initial-packet");
+}
+
+/* AES-256-GCM / SHA-384 key derivation + long header roundtrip. */
+static void test_aes256_sha384_roundtrip(void) {
+    uint8_t secret[48], header[20], payload[20], out[128], buf[128], pt[64];
+    size_t outlen = 0, ptlen = 0, hdr_out = 0, i;
+    uint64_t pn = 0;
+    QuicPacketKeys k;
+    int ok = 1;
+
+    for (i = 0; i < sizeof(secret); i++) secret[i] = (uint8_t)(i * 7 + 3);
+    memset(header, 0, sizeof(header));
+    header[0] = 0xe1; /* long Handshake, pn_len 2 */
+    header[1] = 0; header[2] = 0; header[3] = 0; header[4] = 1;
+    header[18] = 0x12; header[19] = 0x34; /* pn bytes at pn_offset=18 */
+    for (i = 0; i < sizeof(payload); i++) payload[i] = (uint8_t)(i + 1);
+
+    if (quic_derive_packet_keys(QUIC_HASH_SHA384, QUIC_AEAD_AES256GCM,
+                                secret, sizeof(secret), &k) != 0) ok = 0;
+    if (k.key_len != 32 || k.hp_key_len != 32 || k.hp != QUIC_HP_AES) ok = 0;
+    if (quic_packet_protect(&k, 1, 0x1234, 2, header, sizeof(header), 18,
+                            payload, sizeof(payload),
+                            out, sizeof(out), &outlen) != 0) ok = 0;
+    if (outlen != sizeof(header) + sizeof(payload) + 16) ok = 0;
+    if (memcmp(out, header, sizeof(header)) == 0) ok = 0; /* protected */
+    memcpy(buf, out, outlen);
+    if (quic_packet_unprotect(&k, 1, 0, buf, outlen, 18, pt, sizeof(pt),
+                              &ptlen, &pn, &hdr_out) != 0) ok = 0;
+    if (pn != 0x1234 || ptlen != sizeof(payload) ||
+        memcmp(pt, payload, sizeof(payload)) != 0) ok = 0;
+    if (memcmp(buf, header, sizeof(header)) != 0) ok = 0;
+    check(ok, "quic-crypto-aes256-sha384-roundtrip");
+}
+
 int main(void) {
     test_rfc9001_initial_secrets();
     test_rfc9001_header_protection();
     test_aead_roundtrip();
     test_rfc9001_retry_tag();
+    test_packet_keys_and_chacha_hp();
+    test_rfc9001_chacha_short_packet();
+    test_rfc9001_server_initial_packet();
+    test_aes256_sha384_roundtrip();
     test_quic_derive_initial_keys();
     if (failures) {
         fprintf(stderr, "%d QUIC crypto test(s) failed\n", failures);
