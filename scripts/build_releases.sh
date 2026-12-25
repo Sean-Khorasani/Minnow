@@ -24,6 +24,9 @@ OUT="${RELEASE_DIR:-$ROOT/release}"
 JOBS="${JOBS:-$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 2)}"
 SKIP_BUNDLES="${SKIP_BUNDLES:-0}"
 SKIP_SMOKE="${SKIP_SMOKE:-0}"
+# Smallest/fastest release profile: LTO + section garbage collection.
+REL_CFLAGS="-O2 -Wall -Wextra -g0 -ffunction-sections -fdata-sections -flto"
+REL_LDFLAGS="-Wl,--gc-sections -flto"
 
 say()  { printf '==> %s\n' "$*"; }
 note() { printf '    %s\n' "$*"; }
@@ -303,13 +306,14 @@ say "Output: ${OUT}"
 build_and_package "mbedtls" "static" \
     "vendored mbedTLS 3.6.5 linked statically into a fully static executable" \
     "Fully static ELF executable: no shared libraries or dynamic loader are required." \
-    TLS_BACKEND=mbedtls LDFLAGS=-static
+    TLS_BACKEND=mbedtls CFLAGS="$REL_CFLAGS -I$ROOT/third-party/mbedTLS/include" \
+    LDFLAGS="-static $REL_LDFLAGS"
 
 # 2. System OpenSSL (dynamically linked)
 build_and_package "system-openssl" "dynamic" \
     "system OpenSSL shared libraries" \
     "Uses the system OpenSSL shared libraries (libssl/libcrypto)." \
-    TLS_BACKEND=openssl
+    TLS_BACKEND=openssl CFLAGS="$REL_CFLAGS" LDFLAGS="$REL_LDFLAGS"
 
 # 3. Every installed OpenSSL prefix available on this host
 declare -a OPENSSL_PREFIXES=()
@@ -342,7 +346,8 @@ for p in "${OPENSSL_PREFIXES[@]}"; do
     build_and_package "openssl-prefix-${idx}" "dynamic" \
         "OpenSSL from ${pshown} (dynamically linked, RUNPATH baked)" \
         "Requires the OpenSSL runtime at \`${p}/lib\` (the binary carries a RUNPATH to it)." \
-        TLS_BACKEND=openssl OPENSSL_PREFIX="$p"
+        TLS_BACKEND=openssl OPENSSL_PREFIX="$p" CFLAGS="$REL_CFLAGS" \
+        LDFLAGS="$REL_LDFLAGS"
 done
 
 # --- example bundles ---------------------------------------------------------
