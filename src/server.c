@@ -7705,22 +7705,23 @@ static int is_admin_verb(const char *s) {
 
 /* Client mode: send one command line to the admin socket, print the
  * reply. Returns the process exit code. */
-static int admin_client_mode(int argc, char **argv) {
+static int admin_client_mode(const char *prog, const char *cmd,
+                             const char *arg) {
     char line[512];
     Buffer reply = {0};
     const char *path = mf_admin_socket_path();
-    int n = snprintf(line, sizeof(line), "%s", argv[1]);
-    if (argc > 2) {
-        if ((size_t)n + 1 + strlen(argv[2]) < sizeof(line) - 1) {
+    int n = snprintf(line, sizeof(line), "%s", cmd);
+    if (arg && arg[0]) {
+        if ((size_t)n + 1 + strlen(arg) < sizeof(line) - 1) {
             line[n++] = ' ';
-            memcpy(line + n, argv[2], strlen(argv[2]) + 1);
+            memcpy(line + n, arg, strlen(arg) + 1);
         }
     }
     strncat(line, "\n", sizeof(line) - strlen(line) - 1);
     if (mf_admin_request(path, line, &reply)) {
         int e = errno;
-        fprintf(stderr, "webserver: cannot connect to admin socket '%s': %s%s\n",
-                path, strerror(e),
+        fprintf(stderr, "%s: cannot connect to admin socket '%s': %s%s\n",
+                prog, path, strerror(e),
                 e == ECONNREFUSED ? " (no server listening; stale socket file)" : "");
         fprintf(stderr, "hint: pass --admin <socket> or set MFWS_ADMIN=<socket> "
                         "matching the server's admin_listen (see startup log "
@@ -7738,6 +7739,80 @@ static int admin_client_mode(int argc, char **argv) {
         buffer_free(&reply);
         return failed;
     }
+}
+
+static const char *program_name(const char *arg0) {
+    const char *slash;
+    if (!arg0 || !arg0[0]) return "minnow";
+    slash = strrchr(arg0, '/');
+    return slash && slash[1] ? slash + 1 : arg0;
+}
+
+static void print_usage(FILE *out, const char *prog) {
+    fprintf(out,
+        "Minnow web server\n"
+        "\n"
+        "Usage:\n"
+        "  %s [options] [config-file]\n"
+        "  %s [options] --admin <socket> <command> [arg]\n"
+        "\n"
+        "With no config file, Minnow reads webserver.conf in the current\n"
+        "directory, then looks beside the executable. Server control commands\n"
+        "may also be invoked directly (for example: %s stats).\n"
+        "\n"
+        "Options:\n"
+        "  -h, --help           Show this help message and exit\n"
+        "  -V, -v, --version    Show version and TLS backend information\n"
+        "      --tls-features   Print TLS backend capability flags and exit\n"
+        "  -c, --config FILE    Use FILE as the server configuration\n"
+        "  -a, --admin SOCKET   Send a control command to SOCKET\n"
+        "      --               End option processing\n"
+        "\n"
+        "Control commands:\n"
+        "  ping                 Check that the admin socket answers\n"
+        "  list                 List sites with state, counters and listeners\n"
+        "  status <site>        Show resolved settings for one site\n"
+        "  stats                Show worker, connection and request totals\n"
+        "  conns                Show the live connection table\n"
+        "  pause <site>         Return 503 for new requests on a site\n"
+        "  resume <site>        Resume a paused site (alias: enable)\n"
+        "  drain <site>         Drain a site (new requests get 503)\n"
+        "  undrain <site>       Stop draining a site\n"
+        "  log_level [level]    Get or set runtime log level\n"
+        "  log_format [format]  Get or set runtime log format\n"
+        "  reload [path]        Reload configuration without downtime\n"
+        "  quit                 Gracefully stop all workers\n"
+        "  help                 Show admin protocol help\n"
+        "\n"
+        "Examples:\n"
+        "  %s\n"
+        "  %s /etc/minnow/minnow.conf\n"
+        "  %s --admin /run/minnow-admin.sock stats\n",
+        prog, prog, prog, prog, prog, prog);
+}
+
+static void print_tls_features(void) {
+    MfTlsContext *tctx = NULL;
+    const MfTlsCapability *tcap = NULL;
+    mf_tls_context_create(&tctx, &tcap);
+    printf("backend=%s cert_compression_zlib=%d mldsa=%d quic_tls=%d "
+           "early_data=%d ech=%d\n",
+           (tcap && tcap->name) ? tcap->name : "none",
+           (tcap && tcap->cert_compression) ? 1 : 0,
+           (tcap && tcap->mldsa) ? 1 : 0,
+           (tcap && tcap->quic_tls) ? 1 : 0,
+           (tcap && tcap->early_data) ? 1 : 0,
+           (tcap && tcap->ech) ? 1 : 0);
+    if (tctx) mf_tls_context_destroy(tctx);
+}
+
+static void print_version(void) {
+    MfTlsContext *tctx = NULL;
+    const MfTlsCapability *tcap = NULL;
+    mf_tls_context_create(&tctx, &tcap);
+    printf("minnow %s (TLS: %s)\n", MF_VERSION,
+           (tcap && tcap->version) ? tcap->version : "none");
+    if (tctx) mf_tls_context_destroy(tctx);
 }
 
 /* Builds the shared TLS context before fork: per-site cert/key material,
@@ -7947,45 +8022,155 @@ int main(int argc, char **argv) {
     const char *conf = NULL;
     unsigned i;
 
+    const char *prog = program_name(argc > 0 ? argv[0] : NULL);
+    const char *admin_sock = NULL;
+    const char *admin_cmd = NULL;
+    const char *admin_arg = NULL;
+
     config_defaults(&cfg);
-    if (argc > 1 && !strcmp(argv[1], "--tls-features")) {
-        MfTlsContext *tctx = NULL;
-        const MfTlsCapability *tcap = NULL;
-        mf_tls_context_create(&tctx, &tcap);
-        printf("backend=%s cert_compression_zlib=%d mldsa=%d quic_tls=%d early_data=%d ech=%d\n",
-               (tcap && tcap->name) ? tcap->name : "none",
-               (tcap && tcap->cert_compression) ? 1 : 0,
-               (tcap && tcap->mldsa) ? 1 : 0,
-               (tcap && tcap->quic_tls) ? 1 : 0,
-               (tcap && tcap->early_data) ? 1 : 0,
-               (tcap && tcap->ech) ? 1 : 0);
-        if (tctx) mf_tls_context_destroy(tctx);
-        return 0;
-    }
-    /* Explicit target socket option: webserver --admin <socket> <verb> [arg]
-     * (or -a). Overrides MFWS_ADMIN and avoids needing an env var or guessing
-     * among multiple running instances. */
-    if (argc > 1 && (!strcmp(argv[1], "--admin") || !strcmp(argv[1], "-a"))) {
-        if (argc < 4 || !is_admin_verb(argv[3])) {
-            fprintf(stderr, "usage: %s --admin <socket> <command> [arg]\n",
-                    argv[0]);
-            return 2;
+    {
+        int i = 1;
+        int end_opts = 0;
+        while (i < argc) {
+            const char *a = argv[i];
+            if (!end_opts && !strcmp(a, "--")) {
+                end_opts = 1;
+                i++;
+                break;
+            }
+            if (!end_opts) {
+                if (!strcmp(a, "-h") || !strcmp(a, "--help")) {
+                    print_usage(stdout, prog);
+                    return 0;
+                }
+                if (!strcmp(a, "-V") || !strcmp(a, "-v") ||
+                    !strcmp(a, "--version")) {
+                    print_version();
+                    return 0;
+                }
+                if (!strcmp(a, "--tls-features")) {
+                    print_tls_features();
+                    return 0;
+                }
+                if (!strcmp(a, "-a") || !strcmp(a, "--admin")) {
+                    if (i + 1 >= argc) {
+                        fprintf(stderr, "%s: option '%s' requires a socket path\n",
+                                prog, a);
+                        fprintf(stderr, "Try '%s --help' for usage.\n", prog);
+                        return 2;
+                    }
+                    if (admin_sock) {
+                        fprintf(stderr, "%s: duplicate admin socket option\n", prog);
+                        return 2;
+                    }
+                    admin_sock = argv[i + 1];
+                    i += 2;
+                    continue;
+                }
+                if (!strncmp(a, "--admin=", 8)) {
+                    if (!a[8]) {
+                        fprintf(stderr, "%s: option '--admin' requires a socket path\n", prog);
+                        return 2;
+                    }
+                    if (admin_sock) {
+                        fprintf(stderr, "%s: duplicate admin socket option\n", prog);
+                        return 2;
+                    }
+                    admin_sock = a + 8;
+                    i++;
+                    continue;
+                }
+                if (!strcmp(a, "-c") || !strcmp(a, "--config")) {
+                    if (i + 1 >= argc) {
+                        fprintf(stderr, "%s: option '%s' requires a config file\n",
+                                prog, a);
+                        fprintf(stderr, "Try '%s --help' for usage.\n", prog);
+                        return 2;
+                    }
+                    if (conf) {
+                        fprintf(stderr, "%s: configuration file specified more than once\n", prog);
+                        return 2;
+                    }
+                    conf = argv[i + 1];
+                    i += 2;
+                    continue;
+                }
+                if (!strncmp(a, "--config=", 9)) {
+                    if (!a[9]) {
+                        fprintf(stderr, "%s: option '--config' requires a config file\n", prog);
+                        return 2;
+                    }
+                    if (conf) {
+                        fprintf(stderr, "%s: configuration file specified more than once\n", prog);
+                        return 2;
+                    }
+                    conf = a + 9;
+                    i++;
+                    continue;
+                }
+                if (a[0] == '-' && a[1] != '\0') {
+                    fprintf(stderr, "%s: unknown option '%s'\n", prog, a);
+                    fprintf(stderr, "Try '%s --help' for usage.\n", prog);
+                    return 2;
+                }
+            }
+            break;
         }
-        if (setenv("MFWS_ADMIN", argv[2], 1)) {
-            perror("setenv");
-            return 1;
+        /* A leading control verb (with no explicit --admin) acts as a client
+         * unless a readable file with that name exists. Bare 'help' is local
+         * help unless --admin was supplied. */
+        if (!admin_sock && i < argc && !strcmp(argv[i], "help") &&
+            access(argv[i], R_OK) != 0) {
+            print_usage(stdout, prog);
+            return 0;
         }
-        return admin_client_mode(argc - 2, argv + 2);
+        if (admin_sock) {
+            if (i >= argc || !is_admin_verb(argv[i])) {
+                fprintf(stderr, "%s: --admin requires a control command\n", prog);
+                fprintf(stderr, "Try '%s --help' for usage.\n", prog);
+                return 2;
+            }
+            admin_cmd = argv[i++];
+            if (i < argc) admin_arg = argv[i++];
+            if (i < argc) {
+                fprintf(stderr, "%s: unexpected argument '%s'\n", prog, argv[i]);
+                return 2;
+            }
+            if (setenv("MFWS_ADMIN", admin_sock, 1)) {
+                perror("setenv");
+                return 1;
+            }
+            return admin_client_mode(prog, admin_cmd, admin_arg);
+        }
+        if (i < argc && is_admin_verb(argv[i]) && access(argv[i], R_OK) != 0) {
+            admin_cmd = argv[i++];
+            if (i < argc) admin_arg = argv[i++];
+            if (i < argc) {
+                fprintf(stderr, "%s: unexpected argument '%s'\n", prog, argv[i]);
+                return 2;
+            }
+            return admin_client_mode(prog, admin_cmd, admin_arg);
+        }
+        if (conf) {
+            if (i < argc) {
+                fprintf(stderr, "%s: unexpected argument '%s'\n", prog, argv[i]);
+                return 2;
+            }
+        } else if (i < argc) {
+            conf = argv[i++];
+            if (i < argc) {
+                fprintf(stderr, "%s: unexpected argument '%s'\n", prog, argv[i]);
+                return 2;
+            }
+        }
     }
-    if (argc > 1 && is_admin_verb(argv[1]) && access(argv[1], R_OK) != 0)
-        return admin_client_mode(argc, argv);
-    if (argc > 1) {
-        conf = argv[1];
-    } else if (access("webserver.conf", R_OK) == 0) {
-        conf = "webserver.conf";
-    } else {
-        default_config_path(conf_path, sizeof(conf_path));
-        if (access(conf_path, R_OK) == 0) conf = conf_path;
+    if (!conf) {
+        if (access("webserver.conf", R_OK) == 0) {
+            conf = "webserver.conf";
+        } else {
+            default_config_path(conf_path, sizeof(conf_path));
+            if (access(conf_path, R_OK) == 0) conf = conf_path;
+        }
     }
     if (conf) snprintf(g_cfg_path, sizeof(g_cfg_path), "%s", conf);
     if (conf && config_load(conf, &cfg, err, sizeof(err))) {
