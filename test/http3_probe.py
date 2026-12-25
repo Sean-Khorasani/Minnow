@@ -123,6 +123,7 @@ def main():
         print('http3 probe: %d passed, %d failed' %
               (len(PASS), len(FAIL)), flush=True)
         return 0
+    check('early-data-feature', 'early_data=1' in features, features)
 
     prefix = find_openssl_prefix()
     check('openssl4-prefix-available', prefix is not None,
@@ -165,6 +166,7 @@ def main():
             '    tls_key %s\n'
             '    quic_listen 127.0.0.1:%d\n'
             '    quic_idle_timeout 10\n'
+            '    tls_early_data 1\n'
             '}\n' % (TCP_PORT, root, CERT, KEY, UDP_PORT))
     p = start_server(conf)
     try:
