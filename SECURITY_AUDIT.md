@@ -220,15 +220,15 @@ TLS/QUIC, config handling or request dispatch.
 ## 6. Verification Commands
 
 ```sh
-make clean && make && sh test/run_tests.sh ./webserver ./webserver.conf
-make clean && make TLS_BACKEND=openssl && sh test/run_tests.sh ./webserver ./webserver.conf
+make clean && make && sh test/run_tests.sh ./minnow ./minnow.conf
+make clean && make TLS_BACKEND=openssl && sh test/run_tests.sh ./minnow ./minnow.conf
 make clean && make TLS_BACKEND=openssl OPENSSL_PREFIX=$HOME/.local/openssl-4.1.1 \
-    && sh test/run_tests.sh ./webserver ./webserver.conf
+    && sh test/run_tests.sh ./minnow ./minnow.conf
 make test-codecs
 make fuzz
 make fuzz-libfuzzer
 make stability
 make bench-matrix
 make test-qa
-python3 test/bench_probe.py ./webserver
+python3 test/bench_probe.py ./minnow
 ```
