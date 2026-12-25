@@ -118,8 +118,8 @@ curl -skf --tls-max 1.2 --resolve ecdsa.local:8444:127.0.0.1 \
     https://ecdsa.local:8444/ | grep -o '<title>[^<]*'
 ```
 
-Or run the automated probe (curl + OpenSSL CLI; uses an OpenSSL ≥ 3.5 CLI
-for the ML-KEM/ML-DSA checks when available):
+Or run the optional helper script (uses curl and an OpenSSL ≥ 3.5 CLI
+for ML-KEM/ML-DSA checks when available):
 
 ```sh
 sh examples/tls_pq_demo/probe.sh             # classical config
