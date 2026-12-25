@@ -8,15 +8,15 @@ LOG="$LOGDIR/zero_downtime_reload.log"
 SOCK=/tmp/minnow-reload-admin.sock
 mkdir -p "$LOGDIR"
 
-if [ ! -x "$ROOT/webserver" ]; then
-    echo "building webserver..."
+if [ ! -x "$ROOT/minnow" ]; then
+    echo "building minnow..."
     make -C "$ROOT" >/dev/null
 fi
 
 fuser -k 8092/tcp >/dev/null 2>&1 || true
 sleep 0.3
 rm -f "$SOCK"
-setsid nohup "$ROOT/webserver" "$HERE/webserver.conf" \
+setsid nohup "$ROOT/minnow" "$HERE/minnow.conf" \
     >"$LOG" 2>&1 </dev/null &
 
 i=0
@@ -25,11 +25,11 @@ while [ "$i" -lt 40 ]; do
         echo "zero-downtime reload demo up on http://127.0.0.1:8092/ (site-a)"
         echo "  logs: tail -f $LOG"
         echo "  runtime logging (via --admin socket):"
-        echo "    $ROOT/webserver --admin $SOCK log_level debug"
-        echo "    $ROOT/webserver --admin $SOCK log_format json"
-        echo "    $ROOT/webserver --admin $SOCK log_level"
+        echo "    $ROOT/minnow --admin $SOCK log_level debug"
+        echo "    $ROOT/minnow --admin $SOCK log_format json"
+        echo "    $ROOT/minnow --admin $SOCK log_level"
         echo "  reload config B (canary/root swap in place):"
-        echo "    $ROOT/webserver --admin $SOCK reload $HERE/webserver-reloaded.conf"
+        echo "    $ROOT/minnow --admin $SOCK reload $HERE/minnow-reloaded.conf"
         echo "  zero-failure traffic demo:"
         echo "    sh $HERE/reload-demo.sh"
         exit 0
