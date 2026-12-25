@@ -136,6 +136,7 @@ struct Conn {
     uint64_t fast_path_hash;
     const Site *fast_site;
     char fast_etag[48];
+    CacheEntry *cache_hint; /* last live static entry (not pinned) */
     int sent_100_continue; /* interim 100 Continue already sent for request */
     uint64_t deadline;      /* ms, 0 = none */
     Conn *dl_next;
@@ -1419,17 +1420,23 @@ static int serve_static(Conn *c) {
             }
             memcpy(fs + root_len + path_len, site->index, idx_len + 1);
         }
-        r = cache_lookup_ex(c->cache, fs, now_ms(), c->req.cache_no_cache,
-                            &entry);
-        if (r == 403 && idx_len &&
-            !(path_len && c->path[path_len - 1] == '/')) {
-            size_t len = strlen(fs);
-            if (len + 1 + idx_len < sizeof(fs)) {
-                fs[len] = '/';
-                memcpy(fs + len + 1, site->index, idx_len + 1);
-                r = cache_lookup_ex(c->cache, fs, now_ms(),
-                                    c->req.cache_no_cache, &entry);
+        {
+            uint64_t cnow = now_ms();
+            entry = cache_lookup_hint(c->cache, fs, cnow,
+                                      c->req.cache_no_cache, c->cache_hint,
+                                      &r);
+            if (r == 403 && idx_len &&
+                !(path_len && c->path[path_len - 1] == '/')) {
+                size_t len = strlen(fs);
+                if (len + 1 + idx_len < sizeof(fs)) {
+                    fs[len] = '/';
+                    memcpy(fs + len + 1, site->index, idx_len + 1);
+                    entry = cache_lookup_hint(c->cache, fs, cnow,
+                                              c->req.cache_no_cache,
+                                              c->cache_hint, &r);
+                }
             }
+            if (!r && entry) c->cache_hint = entry;
         }
     }
     if (r) {
