@@ -1470,6 +1470,28 @@ else
     for grp in 1 2 3 4 5 6 7 8; do bad "qpack unit group #$grp (build failed)"; done
 fi
 
+# HTTP/3 frame/SETTINGS/stream state machine unit groups (RFC 9114).
+if "${CC:-cc}" -O2 -Wall -Wextra -Isrc \
+    test/test_http3.c src/http3.c src/qpack.c src/hpack.c src/util.c \
+    -o "$TMP/test_http3" >$TMP/test_http3_build.log 2>&1; then
+    ok "HTTP/3 unit test compiles warning-free"
+    H3_OUT=$("$TMP/test_http3" 2>$TMP/test_http3.err || true)
+    for grp in http3-varint-frame-codec http3-settings-codec \
+               http3-start-control-streams http3-request-response-basic \
+               http3-request-out-of-order-reassembly \
+               http3-control-stream-errors http3-request-error-paths \
+               http3-request-body-trailers-unknown-frames \
+               http3-qpack-and-stream-errors; do
+        case "$H3_OUT" in
+            *"UNIT-PASS $grp"*) ok "http3 unit group $grp" ;;
+            *) bad "http3 unit group $grp ($(cat $TMP/test_http3.err | head -3))" ;;
+        esac
+    done
+else
+    bad "HTTP/3 unit test compiles warning-free ($(cat $TMP/test_http3_build.log | head -3))"
+    for grp in 1 2 3 4 5 6 7 8 9; do bad "http3 unit group #$grp (build failed)"; done
+fi
+
 # Hand-rolled DEFLATE / zlib / gzip unit groups (independent inflate decoder).
 if "${CC:-cc}" -O2 -Wall -Wextra -Isrc \
     test/test_deflate.c src/deflate.c src/util.c \
@@ -2106,6 +2128,35 @@ if [ "$QTLS_PASSES" -lt 2 ]; then
     bad "quic_tls_probe emitted too few passing checks ($QTLS_PASSES)"
 fi
 fuser -k 18170/tcp 18171/udp >/dev/null 2>&1 || true
+
+# --- HTTP/3 over QUIC (RFC 9114 framing, QPACK, static dispatch) ---------
+echo
+echo "--- HTTP/3 over QUIC ---"
+H3_RC=0
+H3_OUT=$(python3 test/http3_probe.py "$WS" 2>$TMP/http3.err) || H3_RC=$?
+H3_PASSES=0
+H3_FAILS=0
+while IFS= read -r qline; do
+    case "$qline" in
+        H3-PASS\ *)
+            ok "http3: ${qline#H3-PASS }"
+            H3_PASSES=$((H3_PASSES + 1))
+            ;;
+        H3-FAIL\ *)
+            bad "http3: ${qline#H3-FAIL }"
+            H3_FAILS=$((H3_FAILS + 1))
+            ;;
+    esac
+done <<EOF
+$H3_OUT
+EOF
+if [ "$H3_RC" -ne 0 ] && [ "$H3_FAILS" -eq 0 ]; then
+    bad "http3_probe exited rc=$H3_RC ($(head -2 $TMP/http3.err))"
+fi
+if [ "$H3_PASSES" -lt 1 ]; then
+    bad "http3_probe emitted no passing checks ($H3_PASSES)"
+fi
+fuser -k 18180/tcp 18181/udp >/dev/null 2>&1 || true
 
 # --- HTTP->HTTPS redirect (config directive 'redirect') ------------------
 echo
