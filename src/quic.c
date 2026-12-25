@@ -192,3 +192,184 @@ int quic_long_packet_type(uint8_t first_byte) {
     if (!quic_is_long_header(first_byte)) return -1;
     return (int)((first_byte >> 4) & 0x03);
 }
+
+/* --- Header protection (RFC 9001 §5.4) --- */
+
+int quic_hp_apply(uint8_t *header, size_t header_len, int pn_offset, int pn_len,
+                  const uint8_t *mask, int is_long) {
+    int i;
+    (void)header_len;
+    if (is_long) {
+        header[0] ^= (uint8_t)(mask[0] & 0x0f);
+    } else {
+        header[0] ^= (uint8_t)(mask[0] & 0x1f);
+    }
+    for (i = 0; i < pn_len; i++) {
+        header[pn_offset + i] ^= mask[1 + i];
+    }
+    return 0;
+}
+
+void quic_compute_iv(const uint8_t *base_iv, size_t iv_len, uint64_t pn,
+                     uint8_t *iv_out) {
+    size_t i;
+    memcpy(iv_out, base_iv, iv_len);
+    /* XOR with packet number left-padded with zeros to iv_len */
+    for (i = 0; i < 8 && i < iv_len; i++) {
+        iv_out[iv_len - 1 - i] ^= (uint8_t)(pn >> (i * 8));
+    }
+}
+
+int quic_pn_len_from_first_byte(uint8_t first_byte) {
+    return (first_byte & 0x03) + 1;
+}
+
+/* --- Packet protection (RFC 9001 §5.3) --- */
+
+/* Protect a QUIC Initial packet.
+ * dcid, dcid_len: destination connection ID.
+ * pn: full packet number.
+ * pn_len: packet number length (1-4).
+ * payload: plaintext frames.
+ * payload_len: length of plaintext.
+ * aad: unprotected header bytes (including PN).
+ * aad_len: length of unprotected header.
+ * packet: output buffer for protected packet.
+ * out_len: set to total protected packet length.
+ * Returns 0 on success. */
+int quic_protect_initial_packet(const uint8_t *dcid, size_t dcid_len,
+                               uint64_t pn, int pn_len,
+                               const uint8_t *payload, size_t payload_len,
+                               const uint8_t *aad, size_t aad_len,
+                               uint8_t *packet, size_t *out_len) {
+    QuicInitialKeys keys;
+    uint8_t iv[12];
+    uint8_t mask[5];
+    uint8_t sample[16];
+    size_t ct_len = 0;
+    int pn_offset;
+
+    if (!dcid || !payload || !packet || !out_len || pn_len < 1 || pn_len > 4)
+        return -1;
+
+    if (quic_derive_initial_keys(dcid, dcid_len, &keys) != 0)
+        return -1;
+
+    /* Copy unprotected header to packet */
+    memcpy(packet, aad, aad_len);
+
+    /* Compute IV */
+    quic_compute_iv(keys.client.iv, 12, pn, iv);
+
+    /* AEAD seal with AAD = unprotected header */
+    if (quic_tls_aead_seal(QUIC_AEAD_AES128GCM, keys.client.key, 16,
+                           iv, 12, aad, aad_len,
+                           payload, payload_len,
+                           packet + aad_len, &ct_len) != 0)
+        return -1;
+
+    /* Extract sample for header protection.
+     * Sample = 16 bytes starting at PN position in the protected packet.
+     * PN position = aad_len - pn_len (PN is last pn_len bytes of header). */
+    pn_offset = (int)aad_len - pn_len;
+    if (pn_offset < 0 || pn_offset + 16 > (int)(aad_len + ct_len))
+        return -1;
+    memcpy(sample, packet + pn_offset, 16);
+
+    /* Compute HP mask */
+    if (quic_tls_hp_mask(QUIC_HP_AES, keys.client.hp, 16, sample, 16, mask, 5) != 0)
+        return -1;
+
+    /* Apply header protection */
+    quic_hp_apply(packet, aad_len, pn_offset, pn_len, mask, 1);
+
+    *out_len = aad_len + ct_len;
+    return 0;
+}
+
+/* Unprotect a QUIC Initial packet.
+ * Derives keys from dcid, removes header protection, AEAD-opens payload.
+ * packet: protected packet bytes.
+ * packet_len: length of protected packet.
+ * pn_out: set to packet number.
+ * payload_out: buffer for plaintext payload.
+ * payload_len_out: set to plaintext length.
+ * Returns 0 on success. */
+int quic_unprotect_initial_packet(const uint8_t *dcid, size_t dcid_len,
+                                 const uint8_t *packet, size_t packet_len,
+                                 uint64_t *pn_out, uint8_t *payload_out,
+                                 size_t *payload_len_out) {
+    QuicInitialKeys keys;
+    uint8_t iv[12];
+    uint8_t mask[5];
+    uint8_t sample[16];
+    uint8_t header[256];
+    int pn_len;
+    uint64_t pn = 0;
+    size_t ct_offset, ct_len, pt_len;
+    int i;
+
+    if (!dcid || !packet || !pn_out || !payload_out || !payload_len_out)
+        return -1;
+
+    if (packet_len > sizeof(header) + 16) return -1;
+
+    if (quic_derive_initial_keys(dcid, dcid_len, &keys) != 0)
+        return -1;
+
+    /* Copy packet header portion (we'll modify in place) */
+    /* For Initial packets, the header is at least 20 bytes. Sample at offset 18. */
+    int sample_offset = 18;
+    if (sample_offset + 16 > (int)packet_len) return -1;
+    memcpy(sample, packet + sample_offset, 16);
+
+    /* Compute HP mask */
+    if (quic_tls_hp_mask(QUIC_HP_AES, keys.client.hp, 16, sample, 16, mask, 5) != 0)
+        return -1;
+
+    /* Copy header to work buffer */
+    /* Header length = packet_len - (ct_len). We don't know ct_len yet. */
+    /* For Initial, header is everything before ciphertext. */
+    /* Use sample_offset + 16 as minimum header, but actually header is sample_offset + pn_len */
+    /* We'll try: pn is at sample_offset, pn_len from first byte after unprotect */
+
+    /* First, unprotect first byte to get pn_len */
+    uint8_t first = packet[0] ^ (mask[0] & 0x0f);
+    pn_len = (first & 0x03) + 1;
+
+    /* PN is at sample_offset (pn_offset) */
+    int pn_offset = sample_offset;
+
+    /* Copy header */
+    size_t hdr_len = pn_offset + pn_len;
+    if (hdr_len > packet_len) return -1;
+    memcpy(header, packet, hdr_len);
+
+    /* Remove header protection */
+    header[0] = first;
+    for (i = 0; i < pn_len; i++) {
+        header[pn_offset + i] ^= mask[1 + i];
+    }
+
+    /* Extract PN */
+    pn = 0;
+    for (i = 0; i < pn_len; i++) {
+        pn = (pn << 8) | header[pn_offset + i];
+    }
+
+    /* AEAD open */
+    ct_offset = hdr_len;
+    ct_len = packet_len - ct_offset;
+    if (ct_len < 16) return -1; /* need at least tag */
+
+    quic_compute_iv(keys.client.iv, 12, pn, iv);
+    if (quic_tls_aead_open(QUIC_AEAD_AES128GCM, keys.client.key, 16,
+                           iv, 12, header, hdr_len,
+                           packet + ct_offset, ct_len,
+                           payload_out, &pt_len) != 0)
+        return -1;
+
+    *pn_out = pn;
+    *payload_len_out = pt_len;
+    return 0;
+}
