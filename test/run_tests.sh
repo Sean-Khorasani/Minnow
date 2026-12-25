@@ -127,6 +127,23 @@ check "proxy status passthru" 404 "$(curl -s -o /dev/null -w '%{http_code}' "$BA
 check "proxy 500 passthru"    500 "$(curl -s -o /dev/null -w '%{http_code}' "$BASE/node/status/500")"
 curl -s -o $TMP/bigproxy.out "$BASE/node/big"
 check "proxy large body"      524288 "$(wc -c < $TMP/bigproxy.out | tr -d ' ')"
+# Forwarded headers: Host rewritten to upstream, original Host preserved,
+# X-Forwarded-For chained, X-Real-IP + X-Forwarded-For-Server added, and
+# client-supplied forwarding overrides replaced.
+curl -s -H 'Host: alpha.local:18089' -H 'X-Forwarded-For: 203.0.113.9' \
+    -H 'X-Forwarded-Host: spoofed.invalid' -H 'X-Real-IP: 198.51.100.7' \
+    -H 'X-Forwarded-For-Server: spoofed' "$BASE/node/echo" > $TMP/fwd.json
+python3 - $TMP/fwd.json <<'PYEOF' && ok "proxy forwarding headers" || bad "proxy forwarding headers ($(cat $TMP/fwd.json | head -c 300))"
+import json, sys
+j = json.load(open(sys.argv[1]))
+h = {k.lower(): v for k, v in j.get("req_headers", {}).items()}
+assert h.get("host") == "127.0.0.1:3000", h.get("host")
+assert h.get("x-forwarded-host") == "alpha.local:18089", h.get("x-forwarded-host")
+assert h.get("x-forwarded-for") == "203.0.113.9, 127.0.0.1", h.get("x-forwarded-for")
+assert h.get("x-real-ip") == "127.0.0.1", h.get("x-real-ip")
+assert h.get("x-forwarded-for-server") == "127.0.0.1:18080", h.get("x-forwarded-for-server")
+sys.exit(0)
+PYEOF
 
 # --- fastcgi ------------------------------------------------------------------
 FCGI_OUT=$(curl -s "$BASE/php/index.php?a=1")
