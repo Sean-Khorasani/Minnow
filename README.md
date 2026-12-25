@@ -69,6 +69,8 @@ Command-line options:
 | `-V`, `-v`, `--version` | Print the Minnow version and selected TLS library |
 | `-c`, `--config <file>` | Use an explicit configuration file |
 | `-a`, `--admin <socket>` | Target a specific admin socket for control commands |
+| `-t`, `--test-config` | Validate the configuration and TLS material, then exit |
+| `-T`, `--dump-config` | Print the effective configuration and exit |
 | `--tls-features` | Print TLS backend capability flags and exit |
 | `--` | End option processing |
 
