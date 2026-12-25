@@ -5445,6 +5445,17 @@ struct QuicTxItem {
     QuicTxItem *next;
 };
 
+/* Per-stream send state: next queued offset, highest offset put on the wire,
+ * peer-advertised stream credit and whether FIN has been queued. */
+typedef struct {
+    int used;
+    int fin_queued;
+    uint64_t id;
+    uint64_t off;            /* queued end offset */
+    uint64_t sent;           /* highest offset sent on the wire */
+    uint64_t max;            /* peer flow-control limit */
+} QuicTxStream;
+
 typedef struct {
     QuicHs *hs;
     QuicUdpConn *c;
@@ -5481,8 +5492,9 @@ struct QuicHs {
     QuicTxItem *tx_head, *tx_tail;
     size_t tx_bytes;
     Buffer ctrl;            /* queued 1-RTT control frames (MAX_DATA, ...) */
-    struct { uint64_t id, off; } tx_ids[64];
-    size_t tx_id_count;
+    QuicTxStream tx_streams[256];
+    uint64_t tx_max_data;  /* peer connection-level receive limit */
+    uint64_t tx_data_sent;  /* unique stream bytes put on the wire */
     QuicTransportParams peer_tp;
     QuicDgramItem *dg_head, *dg_tail;
     size_t dg_bytes;
@@ -5621,8 +5633,20 @@ static void quic_hs_got_tp(void *arg, const unsigned char *params, size_t len) {
     QuicHs *hs = (QuicHs *)arg;
     QuicTransportParams tp;
     if (hs && quic_transport_params_decode(params, len, &tp) == 0) {
+        size_t i;
         hs->peer_tp = tp;
         hs->peer_tp_ok = 1;
+        hs->tx_max_data = tp.initial_max_data;
+        for (i = 0; i < sizeof(hs->tx_streams) / sizeof(hs->tx_streams[0]); i++) {
+            if (hs->tx_streams[i].used) {
+                uint64_t m = (hs->tx_streams[i].id & 3u) == 0
+                    ? tp.initial_max_stream_data_bidi_local
+                    : ((hs->tx_streams[i].id & 3u) == 1
+                       ? tp.initial_max_stream_data_bidi_remote
+                       : tp.initial_max_stream_data_uni);
+                if (m > hs->tx_streams[i].max) hs->tx_streams[i].max = m;
+            }
+        }
     }
 }
 
@@ -5674,28 +5698,62 @@ static int quic_build_local_tp(const QuicUdpConn *c, uint8_t *out, size_t cap,
 
 /* ---------- HTTP/3 server callbacks ---------- */
 
-static uint64_t quic_tx_offset_take(QuicHs *hs, uint64_t stream_id,
-                                    size_t len, int fin) {
+static QuicTxStream *quic_tx_stream_find(QuicHs *hs, uint64_t id) {
     size_t i;
-    for (i = 0; i < hs->tx_id_count; i++) {
-        if (hs->tx_ids[i].id == stream_id) {
-            uint64_t off = hs->tx_ids[i].off;
-            if (off > UINT64_MAX - len) return UINT64_MAX;
-            hs->tx_ids[i].off += len;
-            if (fin) {
-                hs->tx_ids[i] = hs->tx_ids[hs->tx_id_count - 1];
-                hs->tx_id_count--;
+    for (i = 0; i < sizeof(hs->tx_streams) / sizeof(hs->tx_streams[0]); i++) {
+        if (hs->tx_streams[i].used && hs->tx_streams[i].id == id)
+            return &hs->tx_streams[i];
+    }
+    return NULL;
+}
+
+static uint64_t quic_peer_stream_max(const QuicHs *hs, uint64_t stream_id) {
+    if (!hs || !hs->peer_tp_ok) return 0;
+    switch (stream_id & 3u) {
+    case 0: return hs->peer_tp.initial_max_stream_data_bidi_local;
+    case 1: return hs->peer_tp.initial_max_stream_data_bidi_remote;
+    case 3: return hs->peer_tp.initial_max_stream_data_uni;
+    default: return 0;
+    }
+}
+
+static QuicTxStream *quic_tx_stream_get(QuicHs *hs, uint64_t id) {
+    size_t i, victim = SIZE_MAX;
+    QuicTxStream *e = quic_tx_stream_find(hs, id);
+    if (e) return e;
+    for (i = 0; i < sizeof(hs->tx_streams) / sizeof(hs->tx_streams[0]); i++) {
+        if (!hs->tx_streams[i].used) { victim = i; break; }
+    }
+    if (victim == SIZE_MAX) {
+        /* Only reclaim streams whose queued bytes were sent and FIN queued:
+         * an open tunnel (e.g. WebTransport CONNECT) can send again later. */
+        for (i = 0; i < sizeof(hs->tx_streams) / sizeof(hs->tx_streams[0]); i++) {
+            if (hs->tx_streams[i].fin_queued &&
+                hs->tx_streams[i].sent >= hs->tx_streams[i].off) {
+                victim = i;
+                break;
             }
-            return off;
         }
     }
-    if (fin) return 0; /* one-shot stream: no offset state to keep */
-    if (hs->tx_id_count >= sizeof(hs->tx_ids) / sizeof(hs->tx_ids[0]))
-        return UINT64_MAX;
-    hs->tx_ids[hs->tx_id_count].id = stream_id;
-    hs->tx_ids[hs->tx_id_count].off = len;
-    hs->tx_id_count++;
-    return 0;
+    if (victim == SIZE_MAX) return NULL;
+    e = &hs->tx_streams[victim];
+    memset(e, 0, sizeof(*e));
+    e->used = 1;
+    e->id = id;
+    e->max = quic_peer_stream_max(hs, id);
+    return e;
+}
+
+static uint64_t quic_tx_offset_take(QuicHs *hs, uint64_t stream_id,
+                                    size_t len, int fin) {
+    QuicTxStream *e = quic_tx_stream_get(hs, stream_id);
+    uint64_t off;
+    if (!e) return UINT64_MAX;
+    off = e->off;
+    if (off > UINT64_MAX - len) return UINT64_MAX;
+    e->off += len;
+    if (fin) e->fin_queued = 1;
+    return off;
 }
 
 static int quic_h3_send_datagram_cb(void *arg, const uint8_t *data,
@@ -5842,10 +5900,13 @@ static int quic_h3_serve_bridge(void *arg, const H3Request *req,
     char *raw, *hdr_end = NULL;
     unsigned char *body = NULL;
     size_t body_len = 0;
+    int stream_fd = -1;
+    uint64_t stream_off = 0, stream_len = 0;
     Slice query = { NULL, 0 };
     int status = 0, r;
 
     memset(resp, 0, sizeof(*resp));
+    resp->body_fd = -1;
     if (req->is_connect) {
         if (req->protocol && req->protocol_len == 15 &&
             memcmp(req->protocol, "webtransport-h3", 15) == 0) {
@@ -6025,17 +6086,13 @@ static int quic_h3_serve_bridge(void *arg, const H3Request *req,
         }
     }
     if (fc.entry && !fc.entry->data && fc.file_rem > 0) {
-        size_t done = 0, want = (size_t)fc.file_rem;
-        body = malloc(want ? want : 1);
-        if (!body) goto fail;
-        while (done < want) {
-            ssize_t n = pread(fc.entry->file, body + done, want - done,
-                              (off_t)(fc.file_off + done));
-            if (n > 0) done += (size_t)n;
-            else if (n < 0 && errno == EINTR) continue;
-            else goto fail;
-        }
-        body_len = want;
+        /* Stream large/uncached file bodies instead of buffering them. */
+        size_t want = (size_t)fc.file_rem;
+        int dfd = dup((int)fc.entry->file);
+        if (dfd < 0) goto fail;
+        stream_fd = dfd;
+        stream_off = fc.file_off;
+        stream_len = want;
     } else if (rawlen > hdrlen) {
         body_len = rawlen - hdrlen;
         body = malloc(body_len);
@@ -6049,8 +6106,14 @@ static int quic_h3_serve_bridge(void *arg, const H3Request *req,
     resp->header_count = clen;
     resp->body = body;
     resp->body_len = body_len;
+    if (stream_fd >= 0) {
+        resp->body_fd = stream_fd;
+        resp->body_fd_off = stream_off;
+        resp->body_fd_len = stream_len;
+    }
     return 0;
 fail:
+    if (stream_fd >= 0) close(stream_fd);
     if (fc.entry) { cache_release(fc.cache, fc.entry); fc.entry = NULL; }
     buffer_free(&fc.gw_req_headers);
     if (resp->headers) {
@@ -6375,6 +6438,11 @@ static int quic_hs_on_packet(QuicHs *hs, const uint8_t *pkt, size_t pkt_len,
                 uint64_t he = h3_conn_on_datagram(hs->h3, f.data, f.data_len);
                 if (he) { hs->h3_error = he; break; }
             }
+        } else if (f.type == QUIC_FRAME_MAX_DATA) {
+            if (f.limit > hs->tx_max_data) hs->tx_max_data = f.limit;
+        } else if (f.type == QUIC_FRAME_MAX_STREAM_DATA) {
+            QuicTxStream *tse = quic_tx_stream_find(hs, f.stream_id);
+            if (tse && f.limit > tse->max) tse->max = f.limit;
         } else if (f.type == QUIC_FRAME_CONNECTION_CLOSE ||
                    f.type == QUIC_FRAME_CONNECTION_CLOSE_APP) {
             hs->failed = 1;
@@ -6588,6 +6656,7 @@ static int quic_hs_build_packet(QuicUdpConn *c, QuicHs *hs, int level, int space
     if (level == MF_QUIC_ENC_APPDATA) {
         while (hs->tx_head && plen < payload_cap) {
             QuicTxItem *it = hs->tx_head;
+            QuicTxStream *tse = quic_tx_stream_find(hs, it->stream_id);
             int n;
             if (it->len == 0) {
                 n = quic_frame_encode_stream(payload + plen,
@@ -6603,9 +6672,28 @@ static int quic_hs_build_packet(QuicUdpConn *c, QuicHs *hs, int level, int space
             }
             if (payload_cap - plen <= 24) break;
             {
+                uint64_t lim = hs->tx_max_data;
                 size_t chunk = it->len;
                 size_t maxc = payload_cap - plen - 24;
+                if (tse && tse->max < lim) lim = tse->max;
+                if (tse && it->offset < tse->sent) {
+                    /* Retransmission of already-counted bytes. */
+                    if (tse->sent < lim) lim = tse->sent;
+                } else {
+                    uint64_t conn_left =
+                        hs->tx_max_data > hs->tx_data_sent
+                            ? hs->tx_max_data - hs->tx_data_sent : 0;
+                    if (conn_left < UINT64_MAX - it->offset &&
+                        it->offset + conn_left < lim)
+                        lim = it->offset + conn_left;
+                    else if (conn_left > UINT64_MAX - it->offset)
+                        lim = UINT64_MAX;
+                }
+                if (it->offset >= lim) break;
                 if (chunk > maxc) chunk = maxc;
+                if ((uint64_t)chunk > lim - it->offset)
+                    chunk = (size_t)(lim - it->offset);
+                if (chunk == 0) break;
                 n = quic_frame_encode_stream(payload + plen,
                                              payload_cap - plen,
                                              it->stream_id, it->offset,
@@ -6614,7 +6702,21 @@ static int quic_hs_build_packet(QuicUdpConn *c, QuicHs *hs, int level, int space
                                              1, 1);
                 if (n <= 0) break;
                 plen += (size_t)n;
-                hs->tx_bytes -= chunk;
+                {
+                    uint64_t endoff = it->offset + chunk;
+                    uint64_t old_sent = tse ? tse->sent : 0;
+                    if (tse && endoff > old_sent) {
+                        uint64_t add = it->offset >= old_sent
+                            ? (uint64_t)chunk : (endoff - old_sent);
+                        if (hs->tx_data_sent <= UINT64_MAX - add)
+                            hs->tx_data_sent += add;
+                        else
+                            hs->tx_data_sent = UINT64_MAX;
+                        tse->sent = endoff;
+                    }
+                }
+                if (hs->tx_bytes >= chunk) hs->tx_bytes -= chunk;
+                else hs->tx_bytes = 0;
                 if (chunk == it->len) {
                     hs->tx_head = it->next;
                     if (!hs->tx_head) hs->tx_tail = NULL;
@@ -6761,9 +6863,30 @@ static void quic_hs_flush(int li, QuicUdpConn *c, QuicHs *hs) {
     }
     if (hs->done && hs->have_write[MF_QUIC_ENC_APPDATA]) {
         int n;
-        for (n = 0; n < 256; n++) {
-            int r = quic_hs_build_packet(c, hs, MF_QUIC_ENC_APPDATA, 2, 0,
-                                         pkt, sizeof(pkt), &plen);
+        /* Bound the burst per flush so the peer's UDP receive buffer and our
+         * sent-packet tracking table are not overwhelmed before ACKs arrive. */
+        for (n = 0; n < 8; n++) {
+            int h3_pending = 0;
+            int r;
+            if (hs->recovery.sent_count + 2 >= QUIC_REC_MAX_SENT)
+                break; /* wait for ACKs before sending more tracked packets */
+            if (!quic_recovery_can_send(&hs->recovery, 1200))
+                break; /* congestion window full: wait for ACKs */
+            if (hs->h3 && !hs->h3_error) {
+                /* Only read more body from disk when the tx queue has room;
+                 * otherwise a flow-control-blocked stream would accumulate
+                 * queued bytes up to the tx cap. */
+                if (hs->tx_bytes < 2048) {
+                    int pr = h3_conn_pump(hs->h3, 1024);
+                    if (pr < 0) {
+                        hs->h3_error = h3_conn_error(hs->h3);
+                        break;
+                    }
+                }
+                h3_pending = h3_conn_has_pending(hs->h3);
+            }
+            r = quic_hs_build_packet(c, hs, MF_QUIC_ENC_APPDATA, 2, 0,
+                                     pkt, sizeof(pkt), &plen);
             if (r != 1 || plen == 0) break;
             if (!quic_aa_can_send(&c->aa, plen)) break;
             quic_send_to(quic_listeners[li].fd, &c->peer, c->peer_len,
@@ -6771,7 +6894,8 @@ static void quic_hs_flush(int li, QuicUdpConn *c, QuicHs *hs) {
             quic_aa_on_sent(&c->aa, plen);
             hs->ack[2].ack_needed = 0;
             if (!hs->tx_head && !hs->dg_head && !hs->send_handshake_done &&
-                hs->tx[MF_QUIC_ENC_APPDATA].len == 0 && hs->ctrl.len == 0)
+                hs->tx[MF_QUIC_ENC_APPDATA].len == 0 && hs->ctrl.len == 0 &&
+                !h3_pending)
                 break;
         }
     }
