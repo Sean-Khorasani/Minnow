@@ -24,6 +24,9 @@
 
 #include <sys/time.h>
 #include <sys/types.h>
+#ifdef __linux__
+#include <sys/random.h>
+#endif
 
 /* ---------- globals ---------- */
 
@@ -259,15 +262,35 @@ static void log_write(const char *line, size_t len) {
 
 /* ---------- public API ---------- */
 
+static uint64_t splitmix64(uint64_t x) {
+    x += 0x9e3779b97f4a7c15ULL;
+    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+    return x ^ (x >> 31);
+}
+
+void mf_log_reseed(void) {
+    struct timespec ts;
+    uint64_t seed;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    seed = ((uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec)
+           ^ ((uint64_t)(unsigned long)getpid() << 32)
+           ^ ((uint64_t)(uintptr_t)&req_id_counter);
+#ifdef __linux__
+    {
+        uint64_t rnd = 0;
+        if (getrandom(&rnd, sizeof(rnd), 0) == (ssize_t)sizeof(rnd))
+            seed ^= rnd;
+    }
+#endif
+    __atomic_store_n(&req_id_counter, splitmix64(seed), __ATOMIC_RELEASE);
+}
+
 void mf_log_init(MfLogLevel level, MfLogFormat format, int to_stderr) {
     __atomic_store_n(&mf_log_level, level, __ATOMIC_RELEASE);
     __atomic_store_n(&mf_log_format, format, __ATOMIC_RELEASE);
     mf_log_fd = to_stderr ? STDERR_FILENO : STDOUT_FILENO;
-    struct timeval tv;
-    gettimeofday(&tv, NULL);
-    uint64_t seed = ((uint64_t)tv.tv_sec * 1000000ULL + (uint64_t)tv.tv_usec)
-                    ^ ((uint64_t)getpid() << 16);
-    __atomic_store_n(&req_id_counter, seed, __ATOMIC_RELEASE);
+    mf_log_reseed();
 }
 
 const char *mf_req_id(char out[17]) {
