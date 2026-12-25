@@ -7202,6 +7202,8 @@ static void handle_backend_events(Conn *c, uint32_t evts) {
 static void worker_loop(void) {
     struct epoll_event events[128];
     unsigned li;
+    /* Each forked worker gets its own request-ID sequence. */
+    mf_log_reseed();
     if (tls_ctx && mf_tls_context_reseed(tls_ctx)) {
         fprintf(stderr, "tls: worker reseed failed\n");
         exit(1);
