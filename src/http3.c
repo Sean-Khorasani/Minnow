@@ -18,9 +18,11 @@
 #define H3_MAX_STREAMS      64
 #define H3_MAX_HEADERS      64
 #define H3_FIELD_SECTION_MAX (64u * 1024u)
-#define H3_STREAM_RX_MAX    (256u * 1024u)
-#define H3_OOO_MAX_CHUNKS   32
-#define H3_OOO_MAX_BYTES    (256u * 1024u)
+/* Must hold a complete incoming DATA frame (up to the 1 MiB request body
+ * limit) in addition to any pending frame header. */
+#define H3_STREAM_RX_MAX    (2u * 1024u * 1024u)
+#define H3_OOO_MAX_CHUNKS   256
+#define H3_OOO_MAX_BYTES    (2u * 1024u * 1024u)
 #define H3_REQ_BODY_MAX     (1024u * 1024u)
 
 /* ---------- QUIC variable-length integers (RFC 9000 §16) ---------- */
