@@ -1058,3 +1058,349 @@ int quic_header_build_short(uint8_t *out, size_t cap, const uint8_t *dcid,
     if (dcid_len) memcpy(out + 1, dcid, dcid_len);
     return (int)(1 + dcid_len);
 }
+
+/* --- CRYPTO stream reassembly (RFC 9000 §19.6) --- */
+
+void quic_crypto_init(QuicCryptoStream *cs) {
+    memset(cs, 0, sizeof(*cs));
+}
+
+int quic_crypto_receive(QuicCryptoStream *cs, uint64_t offset,
+                        const uint8_t *data, size_t len) {
+    uint64_t rel;
+    size_t i;
+
+    if (!cs || (!data && len)) return -1;
+    if (len == 0) return 0;
+    if (offset < cs->offset) {
+        uint64_t skip = cs->offset - offset;
+        if (skip >= len) return 0; /* already delivered */
+        data += (size_t)skip;
+        len -= (size_t)skip;
+        offset = cs->offset;
+    }
+    rel = offset - cs->offset;
+    if (rel >= QUIC_CRYPTO_WINDOW ||
+        len > QUIC_CRYPTO_WINDOW - (size_t)rel)
+        return -1;
+    for (i = 0; i < len; i++) {
+        cs->data[rel + i] = data[i];
+        cs->present[rel + i] = 1;
+    }
+    return 0;
+}
+
+size_t quic_crypto_available(const QuicCryptoStream *cs) {
+    size_t n = 0;
+    if (!cs) return 0;
+    while (n < QUIC_CRYPTO_WINDOW && cs->present[n]) n++;
+    return n;
+}
+
+size_t quic_crypto_consume(QuicCryptoStream *cs, uint8_t *out, size_t cap) {
+    size_t avail, n;
+
+    if (!cs) return 0;
+    avail = quic_crypto_available(cs);
+    n = avail < cap ? avail : cap;
+    if (n == 0) return 0;
+    if (out) memcpy(out, cs->data, n);
+    cs->offset += n;
+    if (n < QUIC_CRYPTO_WINDOW) {
+        memmove(cs->data, cs->data + n, QUIC_CRYPTO_WINDOW - n);
+        memmove(cs->present, cs->present + n, QUIC_CRYPTO_WINDOW - n);
+        memset(cs->data + QUIC_CRYPTO_WINDOW - n, 0, n);
+        memset(cs->present + QUIC_CRYPTO_WINDOW - n, 0, n);
+    } else {
+        memset(cs->data, 0, QUIC_CRYPTO_WINDOW);
+        memset(cs->present, 0, QUIC_CRYPTO_WINDOW);
+    }
+    return n;
+}
+
+/* --- ACK tracking (RFC 9000 §13.2, §19.3) --- */
+
+void quic_ack_init(QuicAckState *ack) {
+    memset(ack, 0, sizeof(*ack));
+}
+
+int quic_ack_record(QuicAckState *ack, uint64_t pn) {
+    unsigned i;
+
+    if (!ack) return -1;
+    if (!ack->has_largest) {
+        ack->has_largest = 1;
+        ack->largest = pn;
+        ack->nranges = 1;
+        ack->lo[0] = ack->hi[0] = pn;
+        ack->ack_needed = 1;
+        return 1;
+    }
+    for (i = 0; i < ack->nranges; i++) {
+        if (pn >= ack->lo[i] && pn <= ack->hi[i]) return 0; /* duplicate */
+    }
+    if (pn > ack->largest) {
+        if (pn == ack->largest + 1) {
+            ack->hi[0] = pn; /* contiguous extension of top range */
+        } else {
+            unsigned n = ack->nranges;
+            if (n < QUIC_ACK_MAX_RANGES) ack->nranges = n + 1;
+            else n = QUIC_ACK_MAX_RANGES - 1; /* drop lowest range */
+            for (i = n; i > 0; i--) {
+                ack->lo[i] = ack->lo[i - 1];
+                ack->hi[i] = ack->hi[i - 1];
+            }
+            ack->lo[0] = ack->hi[0] = pn;
+        }
+        ack->largest = pn;
+        ack->ack_needed = 1;
+        return 1;
+    }
+    /* pn < largest: extend/merge an existing range or insert a new one. */
+    for (i = 0; i < ack->nranges; i++) {
+        if (pn + 1 == ack->lo[i]) {
+            ack->lo[i] = pn;
+            if (i + 1 < ack->nranges && ack->hi[i + 1] + 1 == pn) {
+                unsigned k;
+                ack->lo[i] = ack->lo[i + 1];
+                for (k = i + 1; k + 1 < ack->nranges; k++) {
+                    ack->lo[k] = ack->lo[k + 1];
+                    ack->hi[k] = ack->hi[k + 1];
+                }
+                ack->nranges--;
+            }
+            ack->ack_needed = 1;
+            return 1;
+        }
+        if (ack->hi[i] + 1 == pn) {
+            ack->hi[i] = pn;
+            if (i > 0 && ack->lo[i - 1] == pn + 1) {
+                unsigned k;
+                ack->lo[i - 1] = ack->lo[i];
+                for (k = i; k + 1 < ack->nranges; k++) {
+                    ack->lo[k] = ack->lo[k + 1];
+                    ack->hi[k] = ack->hi[k + 1];
+                }
+                ack->nranges--;
+            }
+            ack->ack_needed = 1;
+            return 1;
+        }
+    }
+    {
+        unsigned pos = ack->nranges;
+        for (i = 0; i < ack->nranges; i++) {
+            if (pn > ack->lo[i]) { pos = i; break; }
+        }
+        if (pos >= QUIC_ACK_MAX_RANGES) return 0; /* tracking table full */
+        if (ack->nranges < QUIC_ACK_MAX_RANGES) ack->nranges++;
+        for (i = ack->nranges - 1; i > pos; i--) {
+            ack->lo[i] = ack->lo[i - 1];
+            ack->hi[i] = ack->hi[i - 1];
+        }
+        ack->lo[pos] = ack->hi[pos] = pn;
+        ack->ack_needed = 1;
+        return 1;
+    }
+}
+
+static int qa_put(uint8_t *out, size_t cap, size_t *off, uint64_t v) {
+    int n = quic_varint_encode(out + *off, cap - *off, v);
+    if (n < 0) return -1;
+    *off += (size_t)n;
+    return 0;
+}
+
+int quic_ack_build_frame(const QuicAckState *ack, uint8_t *out, size_t cap) {
+    size_t off = 0;
+    unsigned i;
+
+    if (!ack || !out || !ack->has_largest || ack->nranges == 0) return -1;
+    if (qa_put(out, cap, &off, QUIC_FRAME_ACK) != 0 ||
+        qa_put(out, cap, &off, ack->largest) != 0 ||
+        qa_put(out, cap, &off, 0) != 0 ||                 /* ack_delay */
+        qa_put(out, cap, &off, ack->nranges - 1) != 0 ||  /* range count */
+        qa_put(out, cap, &off, ack->hi[0] - ack->lo[0]) != 0)
+        return -1;
+    for (i = 1; i < ack->nranges; i++) {
+        uint64_t gap = ack->lo[i - 1] - ack->hi[i] - 2;
+        uint64_t rlen = ack->hi[i] - ack->lo[i];
+        if (qa_put(out, cap, &off, gap) != 0 ||
+            qa_put(out, cap, &off, rlen) != 0)
+            return -1;
+    }
+    return (int)off;
+}
+
+/* --- Streams and flow control (RFC 9000 §2.1, §4) --- */
+
+void quic_streams_init(QuicStreamSet *ss, int is_server,
+                       uint64_t tx_max_data, uint64_t rx_max_data,
+                       uint64_t tx_max_stream, uint64_t rx_max_stream) {
+    memset(ss, 0, sizeof(*ss));
+    ss->is_server = is_server ? 1 : 0;
+    ss->tx_max_data = tx_max_data;
+    ss->rx_max_data = rx_max_data;
+    ss->tx_max_stream = tx_max_stream;
+    ss->rx_max_stream = rx_max_stream;
+}
+
+int quic_streams_is_client(uint64_t id) { return (id & 1) == 0; }
+int quic_streams_is_uni(uint64_t id) { return (id & 2) != 0; }
+
+QuicStream *quic_streams_find(QuicStreamSet *ss, uint64_t id) {
+    unsigned i;
+    if (!ss) return NULL;
+    for (i = 0; i < QUIC_MAX_STREAMS; i++) {
+        if (ss->streams[i].in_use && ss->streams[i].id == id)
+            return &ss->streams[i];
+    }
+    return NULL;
+}
+
+static QuicStream *stream_get(QuicStreamSet *ss, uint64_t id) {
+    QuicStream *s = quic_streams_find(ss, id);
+    unsigned i;
+    if (s) return s;
+    for (i = 0; i < QUIC_MAX_STREAMS; i++) {
+        if (!ss->streams[i].in_use) {
+            s = &ss->streams[i];
+            memset(s, 0, sizeof(*s));
+            s->id = id;
+            s->in_use = 1;
+            s->is_uni = quic_streams_is_uni(id);
+            s->is_client = quic_streams_is_client(id);
+            s->tx_max = ss->tx_max_stream;
+            s->rx_max = ss->rx_max_stream;
+            return s;
+        }
+    }
+    return NULL; /* stream table full */
+}
+
+int quic_streams_on_stream(QuicStreamSet *ss, uint64_t id, uint64_t offset,
+                           size_t len, int fin, uint64_t *new_bytes) {
+    QuicStream *s;
+    uint64_t end, delta = 0;
+    int local_bit;
+
+    if (new_bytes) *new_bytes = 0;
+    if (!ss) return -1;
+    if (offset > QUIC_MAX_STREAM_OFFSET ||
+        (uint64_t)len > QUIC_MAX_STREAM_OFFSET - offset)
+        return -1;
+    end = offset + (uint64_t)len;
+    local_bit = ss->is_server ? 1 : 0;
+    /* Locally-initiated unidirectional streams are send-only. */
+    if (quic_streams_is_uni(id) && (int)(id & 1) == local_bit) return -1;
+
+    s = stream_get(ss, id);
+    if (!s) return -1;
+
+    /* RFC 9000 §4.5 final-size consistency. */
+    if (fin) {
+        if (s->has_rx_final && s->rx_final != end) return -1;
+        if (!s->has_rx_final && end < s->rx_offset) return -1;
+    }
+    if (s->has_rx_final && end > s->rx_final) return -1;
+    if (end > s->rx_max) return -1;
+    if (end > s->rx_offset) delta = end - s->rx_offset;
+    if (ss->rx_data + delta > ss->rx_max_data) return -1;
+
+    if (end > s->rx_offset) s->rx_offset = end;
+    if (fin) {
+        s->has_rx_final = 1;
+        s->rx_final = end;
+        s->fin_recv = 1;
+    }
+    ss->rx_data += delta;
+    if (new_bytes) *new_bytes = delta;
+    return 0;
+}
+
+int quic_streams_on_max_data(QuicStreamSet *ss, uint64_t max_data) {
+    if (!ss || max_data > (1ULL << 60)) return -1;
+    if (max_data > ss->tx_max_data) ss->tx_max_data = max_data;
+    return 0;
+}
+
+int quic_streams_on_max_stream_data(QuicStreamSet *ss, uint64_t id,
+                                    uint64_t max_data) {
+    QuicStream *s;
+    int local_bit;
+
+    if (!ss || max_data > (1ULL << 60)) return -1;
+    s = quic_streams_find(ss, id);
+    if (!s) return -1;
+    local_bit = ss->is_server ? 1 : 0;
+    /* Peer-initiated unidirectional streams are receive-only for us. */
+    if (s->is_uni && (int)(id & 1) != local_bit) return -1;
+    if (max_data > s->tx_max) s->tx_max = max_data;
+    return 0;
+}
+
+int quic_streams_on_reset(QuicStreamSet *ss, uint64_t id, uint64_t final_size) {
+    QuicStream *s;
+    uint64_t delta = 0;
+    int local_bit;
+
+    if (!ss || final_size > QUIC_MAX_STREAM_OFFSET) return -1;
+    local_bit = ss->is_server ? 1 : 0;
+    if (quic_streams_is_uni(id) && (int)(id & 1) == local_bit) return -1;
+    s = stream_get(ss, id);
+    if (!s) return -1;
+    if (s->has_rx_final && s->rx_final != final_size) return -1;
+    if (final_size < s->rx_offset) return -1;
+    if (final_size > s->rx_max) return -1;
+    if (final_size > s->rx_offset) delta = final_size - s->rx_offset;
+    if (ss->rx_data + delta > ss->rx_max_data) return -1;
+
+    if (final_size > s->rx_offset) s->rx_offset = final_size;
+    s->has_rx_final = 1;
+    s->rx_final = final_size;
+    s->fin_recv = 1;
+    ss->rx_data += delta;
+    return 0;
+}
+
+/* --- Anti-amplification limit (RFC 9000 §8.1) --- */
+
+void quic_aa_init(QuicAntiAmplification *aa) {
+    memset(aa, 0, sizeof(*aa));
+}
+
+int quic_aa_can_send(const QuicAntiAmplification *aa, uint64_t len) {
+    uint64_t limit;
+    if (!aa) return 0;
+    if (aa->address_validated) return 1;
+    if (aa->bytes_received > UINT64_MAX / 3) return 1;
+    limit = aa->bytes_received * 3;
+    if (aa->bytes_sent > limit) return 0;
+    return len <= limit - aa->bytes_sent;
+}
+
+void quic_aa_on_received(QuicAntiAmplification *aa, uint64_t len) {
+    if (aa) aa->bytes_received += len;
+}
+
+void quic_aa_on_sent(QuicAntiAmplification *aa, uint64_t len) {
+    if (aa) aa->bytes_sent += len;
+}
+
+/* --- Aggregate connection state --- */
+
+void quic_conn_state_init(QuicConnState *cs, int is_server,
+                          uint64_t tx_max_data, uint64_t rx_max_data,
+                          uint64_t tx_max_stream, uint64_t rx_max_stream) {
+    int i;
+    memset(cs, 0, sizeof(*cs));
+    cs->is_server = is_server ? 1 : 0;
+    for (i = 0; i < QUIC_PN_SPACE_COUNT; i++) {
+        quic_ack_init(&cs->ack[i]);
+        quic_crypto_init(&cs->crypto[i]);
+        cs->next_pn[i] = 0;
+    }
+    quic_streams_init(&cs->streams, is_server, tx_max_data, rx_max_data,
+                      tx_max_stream, rx_max_stream);
+    quic_aa_init(&cs->aa);
+}
