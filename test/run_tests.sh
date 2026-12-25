@@ -82,6 +82,11 @@ check "static missing 404"    404 "$(curl -s -o /dev/null -w '%{http_code}' "$BA
 check "traversal blocked"     403 "$(curl -s --path-as-is -o /dev/null -w '%{http_code}' "$BASE/../../etc/passwd")"
 check "HEAD status"           200 "$(curl -s -o /dev/null -w '%{http_code}' -I "$BASE/about.html")"
 check "HEAD no body"          0   "$(curl -s -o /dev/null -w '%{size_download}' -I "$BASE/about.html")"
+if curl -sI "$BASE/about.html" | tr -d '\r' | grep -qE '^Date: .* GMT$'; then
+    ok "response includes Date header"
+else
+    bad "response includes Date header"
+fi
 
 ETAG=$(curl -sI "$BASE/about.html" | tr -d '\r' | awk -F': ' 'tolower($1)=="etag"{print $2}')
 if [ -n "$ETAG" ]; then
@@ -2388,13 +2393,14 @@ admin_listen $RELOAD_ADMIN_SOCK
 listen 127.0.0.1:18087
 root $RELOAD_A
 index index.html
+cache_max_age 0
 EOF
 setsid nohup "$WS" "$RELOAD_CONF" >$TMP/reload_ws.log 2>&1 </dev/null &
 RELOAD_PID=$!
 for i in 1 2 3 4 5 6 7 8 9 10; do curl -s -o /dev/null -m 1 http://127.0.0.1:18087/ && break; sleep 0.2; done
 RELOAD_OUT=$(curl -s -m 2 http://127.0.0.1:18087/)
 check "reload initial root A" "A" "$RELOAD_OUT"
-sed "s|$RELOAD_A|$RELOAD_B|" "$RELOAD_CONF" > "$TMP/reload2.conf"
+sed "s|$RELOAD_A|$RELOAD_B|; s|cache_max_age 0|cache_max_age 60|" "$RELOAD_CONF" > "$TMP/reload2.conf"
 RELOAD_REPLY=$(admin_send "$RELOAD_ADMIN_SOCK" "reload $TMP/reload2.conf")
 case "$RELOAD_REPLY" in
     *"OK config reloaded"*) ok "reload command reply" ;;
@@ -2414,6 +2420,8 @@ while [ "$i" -lt 20 ] && [ "$RELOAD_OUT3" != "B" ]; do
     [ "$RELOAD_OUT3" = "B" ] || sleep 0.05
 done
 check "reload new root B (after propagation)" "B" "$RELOAD_OUT3"
+RELOAD_CC=$(curl -sI -m 2 http://127.0.0.1:18087/ | tr -d '\r' | awk -F': ' 'tolower($1)=="cache-control"{print $2}')
+check "reload updates cache_max_age on cached entries" "public, max-age=60" "$RELOAD_CC"
 sed "s|18087|18088|" "$RELOAD_CONF" > "$TMP/reload3.conf"
 RELOAD_REPLY2=$(admin_send "$RELOAD_ADMIN_SOCK" "reload $TMP/reload3.conf")
 case "$RELOAD_REPLY2" in
