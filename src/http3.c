@@ -419,22 +419,50 @@ static H3Stream *h3_find_stream(H3Conn *h3, uint64_t id) {
     return NULL;
 }
 
+static void h3_stream_clear(H3Stream *st) {
+    size_t j;
+    if (!st) return;
+    if (st->req_headers) {
+        hpack_headers_free(st->req_headers, st->req_header_count);
+        free(st->req_headers);
+    }
+    buffer_free(&st->in);
+    buffer_free(&st->req_body);
+    buffer_free(&st->capsule_buf);
+    for (j = 0; j < st->ooo_count; j++) free(st->ooo[j].data);
+    free(st->ooo);
+    memset(st, 0, sizeof(*st));
+}
+
 static H3Stream *h3_get_stream(H3Conn *h3, uint64_t id, int is_uni) {
     H3Stream *st = h3_find_stream(h3, id);
-    size_t i;
+    size_t i, victim = SIZE_MAX;
     if (st) return st;
     for (i = 0; i < H3_MAX_STREAMS; i++) {
         if (!h3->streams[i].in_use) {
-            st = &h3->streams[i];
-            memset(st, 0, sizeof(*st));
-            st->in_use = 1;
-            st->id = id;
-            st->is_uni = is_uni;
-            st->kind = is_uni ? H3_KIND_UNI_UNKNOWN : H3_KIND_REQUEST;
-            return st;
+            victim = i;
+            break;
+        }
+        if (victim == SIZE_MAX && h3->streams[i].finished) victim = i;
+    }
+    if (victim == SIZE_MAX) {
+        /* Reclaim a stream that already completed its request/response so
+         * a long-lived HTTP/3 connection is not capped at 64 streams. */
+        for (i = 0; i < H3_MAX_STREAMS; i++) {
+            if (h3->streams[i].in_use && h3->streams[i].finished) {
+                victim = i;
+                break;
+            }
         }
     }
-    return NULL;
+    if (victim == SIZE_MAX) return NULL;
+    st = &h3->streams[victim];
+    h3_stream_clear(st);
+    st->in_use = 1;
+    st->id = id;
+    st->is_uni = is_uni;
+    st->kind = is_uni ? H3_KIND_UNI_UNKNOWN : H3_KIND_REQUEST;
+    return st;
 }
 
 static void h3_stream_consume(H3Stream *st, size_t n) {
