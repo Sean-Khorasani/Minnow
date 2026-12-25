@@ -5840,13 +5840,11 @@ static int quic_h3_send_stream(void *arg, uint64_t stream_id,
     return 0;
 }
 
-static const Site *quic_h3_pick_site(const QuicListener *ql,
-                                     const char *auth, size_t auth_len) {
-    char host[MF_NAME_LEN];
+static int quic_h3_host_of(const char *auth, size_t auth_len,
+                           char *host, size_t cap, Slice *out) {
     const char *p = auth;
     size_t n = auth_len, i;
-    const Site *def = NULL;
-    if (!p || n == 0) return &cfg.sites[ql->first_site];
+    if (!p || n == 0) return 0;
     if (p[0] == '[') {
         const char *e = memchr(p, ']', n);
         if (e) { p++; n = (size_t)(e - p); }
@@ -5854,13 +5852,22 @@ static const Site *quic_h3_pick_site(const QuicListener *ql,
         const char *c = memchr(p, ':', n);
         if (c) n = (size_t)(c - p);
     }
-    if (n >= sizeof(host)) n = sizeof(host) - 1;
+    if (n >= cap) n = cap - 1;
     for (i = 0; i < n; i++) {
         char ch = p[i];
         if (ch >= 'A' && ch <= 'Z') ch = (char)(ch + 32);
         host[i] = ch;
     }
     host[n] = 0;
+    if (out) { out->p = host; out->n = n; }
+    return 1;
+}
+
+static const Site *quic_h3_pick_site(const QuicListener *ql,
+                                     const char *auth, size_t auth_len,
+                                     const char *host, size_t host_len) {
+    size_t i;
+    const Site *def = NULL;
     for (i = 0; i < cfg.site_count && i < MF_MAX_SITES; i++) {
         const Site *site;
         unsigned k;
@@ -5869,18 +5876,20 @@ static const Site *quic_h3_pick_site(const QuicListener *ql,
         for (k = 0; k < site->name_count && k < MF_MAX_NAMES; k++) {
             const SiteName *nm = &site->names[k];
             size_t nl = strlen(nm->name);
-            if (!nl) continue;
             if (nm->is_default && !def) def = site;
+            if (!nl) continue;
             if (nm->is_wildcard) {
-                if (nl > 2 && n > nl - 2 &&
-                    memcmp(host + n - (nl - 2), nm->name + 2, nl - 2) == 0)
+                if (nl > 2 && host_len > nl - 2 &&
+                    memcmp(host + host_len - (nl - 2), nm->name + 2,
+                           nl - 2) == 0)
                     return site;
-            } else if (nl == n && memcmp(host, nm->name, n) == 0) {
+            } else if (nl == host_len && memcmp(host, nm->name, host_len) == 0) {
                 return site;
             }
         }
     }
     if (def) return def;
+    (void)auth; (void)auth_len;
     return &cfg.sites[ql->first_site];
 }
 
@@ -5902,7 +5911,12 @@ static int quic_h3_serve_bridge(void *arg, const H3Request *req,
                                 H3Response *resp) {
     QuicH3Ctx *ctx = (QuicH3Ctx *)arg;
     const QuicListener *ql = &quic_listeners[ctx->li];
-    const Site *site = quic_h3_pick_site(ql, req->authority, req->authority_len);
+    char hostbuf[MF_NAME_LEN];
+    Slice host = { NULL, 0 };
+    int has_host = quic_h3_host_of(req->authority, req->authority_len,
+                                    hostbuf, sizeof(hostbuf), &host);
+    const Site *site = quic_h3_pick_site(ql, req->authority, req->authority_len,
+                                          hostbuf, has_host ? host.n : 0);
     Conn fc;
     size_t i, rawlen, hdrlen = 0, clen = 0, pos;
     char *raw, *hdr_end = NULL;
@@ -5915,6 +5929,10 @@ static int quic_h3_serve_bridge(void *arg, const H3Request *req,
 
     memset(resp, 0, sizeof(*resp));
     resp->body_fd = -1;
+    if (site->strict_host && has_host && site_rejects_host(site, host)) {
+        resp->status = 421;
+        return 0;
+    }
     if (req->is_connect) {
         if (req->protocol && req->protocol_len == 15 &&
             memcmp(req->protocol, "webtransport-h3", 15) == 0) {
