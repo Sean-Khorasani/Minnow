@@ -995,32 +995,40 @@ static int huffman_encode_bytes(Buffer *out, const char *s, size_t n) {
     return 0;
 }
 
-int hpack_encode_str(Buffer *out, const char *s, size_t n, int use_huffman) {
+int hpack_encode_str_nbits(Buffer *out, uint8_t high_bits, unsigned nbits,
+                           const char *s, size_t n, int use_huffman) {
     uint8_t hdr[16];
+    uint8_t hb = high_bits;
+    size_t enc_len;
     int hl;
+    if (!out || (!s && n) || nbits < 2 || nbits > 8) return -1;
     if (!s) n = 0;
     if (use_huffman) {
         size_t hlen = huffman_encoded_len(s, n);
         if (hlen < n) {
-            hl = hpack_encode_int(hdr, sizeof(hdr), 0x80u, 7, hlen);
+            hb |= (uint8_t)(1u << (nbits - 1));
+            hl = hpack_encode_int(hdr, sizeof(hdr), hb, nbits - 1, hlen);
             if (hl < 0 || buffer_append(out, hdr, (size_t)hl)) return -1;
             return huffman_encode_bytes(out, s, n);
         }
     }
-    hl = hpack_encode_int(hdr, sizeof(hdr), 0x00u, 7, n);
+    enc_len = n;
+    hl = hpack_encode_int(hdr, sizeof(hdr), hb, nbits - 1, enc_len);
     if (hl < 0 || buffer_append(out, hdr, (size_t)hl)) return -1;
     return n ? buffer_append(out, s, n) : 0;
 }
 
-int hpack_decode_str(const uint8_t *data, size_t len, size_t *pos,
-                     char **out, size_t *out_len, size_t max_bytes) {
+int hpack_decode_str_nbits(const uint8_t *data, size_t len, size_t *pos,
+                           unsigned nbits, char **out, size_t *out_len,
+                           size_t max_bytes) {
     size_t p, n;
     int huff;
     char *buf;
-    if (!data || !pos || !out || !out_len || *pos >= len) return -1;
+    if (!data || !pos || !out || !out_len || nbits < 2 || nbits > 8 ||
+        *pos >= len) return -1;
     p = *pos;
-    huff = (data[p] & 0x80u) != 0;
-    if (hpack_decode_int(data, len, &p, 7, &n)) return -1;
+    huff = (data[p] >> (nbits - 1)) & 1u;
+    if (hpack_decode_int(data, len, &p, nbits - 1, &n)) return -1;
     if (n > len - p) return -1;
     if (max_bytes && !huff && n > max_bytes) return -1;
     if (max_bytes && huff && (n * 8) / 5 > max_bytes) return -1;
@@ -1035,6 +1043,15 @@ int hpack_decode_str(const uint8_t *data, size_t len, size_t *pos,
     *out = buf;
     *pos = p + n;
     return 0;
+}
+
+int hpack_encode_str(Buffer *out, const char *s, size_t n, int use_huffman) {
+    return hpack_encode_str_nbits(out, 0, 8, s, n, use_huffman);
+}
+
+int hpack_decode_str(const uint8_t *data, size_t len, size_t *pos,
+                     char **out, size_t *out_len, size_t max_bytes) {
+    return hpack_decode_str_nbits(data, len, pos, 8, out, out_len, max_bytes);
 }
 
 int hpack_encode_table_size(Buffer *out, size_t new_size) {
