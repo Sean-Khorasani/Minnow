@@ -703,6 +703,7 @@ int quic_frame_decode(const uint8_t *buf, size_t len, QuicFrame *out,
     }
     if (type == QUIC_FRAME_ACK || type == QUIC_FRAME_ACK_ECN) {
         uint64_t range_count;
+        uint64_t largest, cur_hi, cur_lo;
         if (qf_varint(buf, len, &off, &out->stream_id) != 0 || /* largest_acked */
             qf_varint(buf, len, &off, &out->ack_delay) != 0 ||
             qf_varint(buf, len, &off, &range_count) != 0 ||
@@ -710,11 +711,29 @@ int quic_frame_decode(const uint8_t *buf, size_t len, QuicFrame *out,
             return -1;
         if (range_count > 4096) return -1;
         out->ack_range_count = range_count;
+        largest = out->stream_id;
+        if (out->ack_first_range > largest) return -1;
+        cur_hi = largest;
+        cur_lo = largest - out->ack_first_range;
+        out->ack_lo[0] = cur_lo;
+        out->ack_hi[0] = cur_hi;
+        out->ack_nranges = 1;
         for (i = 0; i < (int)range_count; i++) {
-            uint64_t gap, rlen;
+            uint64_t gap, rlen, next_hi, next_lo;
             if (qf_varint(buf, len, &off, &gap) != 0 ||
                 qf_varint(buf, len, &off, &rlen) != 0)
                 return -1;
+            if (cur_lo < gap + 2) return -1;
+            next_hi = cur_lo - gap - 2;
+            if (rlen > next_hi) return -1;
+            next_lo = next_hi - rlen;
+            cur_hi = next_hi;
+            cur_lo = next_lo;
+            if (out->ack_nranges < sizeof(out->ack_lo) / sizeof(out->ack_lo[0])) {
+                out->ack_lo[out->ack_nranges] = cur_lo;
+                out->ack_hi[out->ack_nranges] = cur_hi;
+                out->ack_nranges++;
+            }
         }
         if (type == QUIC_FRAME_ACK_ECN) {
             uint64_t ect0, ect1, ce;
