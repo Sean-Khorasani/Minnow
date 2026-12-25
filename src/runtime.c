@@ -590,7 +590,10 @@ int mf_admin_command(const char *line, int argc, char **argv, Buffer *out) {
         char err[256];
         if (!path) {
             buffer_printf(out, "ERR no config path (pass one)\n");
-        } else if (mf_cfg_reload(path, err, sizeof(err)) == 0) {
+        } else if (mf_cfg_validate(path, err, sizeof(err)) == 0) {
+            /* Publish only; each worker's data thread applies the swap
+             * under mf_cfg_lock() so live connections are never mutated
+             * from this admin thread. */
             mf_ctl_set_config(path);
             buffer_printf(out, "OK config reloaded (path=%s)\n", path);
         } else {
@@ -666,7 +669,9 @@ static void admin_event(AdminConn *a) {
         line[len] = 0;
         {
             Buffer reply = {0};
+            mf_cfg_lock();
             mf_admin_command(line, 0, NULL, &reply);
+            mf_cfg_unlock();
             buffer_append(&a->out, reply.data ? reply.data : "", reply.len);
             buffer_free(&reply);
         }
