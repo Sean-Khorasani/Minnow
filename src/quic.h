@@ -228,6 +228,10 @@ typedef struct {
     uint8_t reset_token[16];
     int has_reset_token;
     int fin;
+    /* Decoded ACK frame ranges (inclusive, descending; up to 16 stored). */
+    size_t ack_nranges;
+    uint64_t ack_lo[16];
+    uint64_t ack_hi[16];
 } QuicFrame;
 
 /* Decode one frame. Returns 0 and sets *consumed, or -1 on malformed input. */
