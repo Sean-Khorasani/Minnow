@@ -59,7 +59,7 @@ static-gallery/
 │   └── assets/             # gallery.css, mandel.wasm, pwa icons, worker
 ├── wasm/                  # mandel.c + build.sh (clang --target=wasm32)
 ├── icons/make-icons.js    # dependency-free PNG icon generator
-├── webserver.conf         # C server config (:8085, static root public/)
+├── minnow.conf         # C server config (:8085, static root public/)
 ├── start.sh               # start C server on :8085
 └── README.md
 ```
