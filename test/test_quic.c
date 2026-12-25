@@ -176,6 +176,225 @@ static void test_pn_len_from_first_byte(void) {
     check(ok, "quic-pn-len-from-first-byte");
 }
 
+
+static void test_transport_params(void) {
+    QuicTransportParams tp, out;
+    uint8_t buf[512];
+    size_t len = 0;
+    int ok = 1;
+    static const uint8_t dcid[8] = {0x83,0x94,0xc8,0xf0,0x3e,0x51,0x57,0x08};
+
+    quic_transport_params_defaults(&tp);
+    if (tp.max_udp_payload_size != 65527 || tp.ack_delay_exponent != 3 ||
+        tp.max_ack_delay != 25 || tp.active_connection_id_limit != 2)
+        ok = 0;
+
+    tp.max_idle_timeout = 30000;
+    tp.initial_max_data = 1048576;
+    tp.initial_max_stream_data_bidi_local = 65536;
+    tp.initial_max_streams_bidi = 100;
+    tp.disable_active_migration = 1;
+    tp.has_original_dcid = 1;
+    memcpy(tp.original_dcid, dcid, sizeof(dcid));
+    tp.original_dcid_len = sizeof(dcid);
+    tp.has_initial_scid = 1;
+    memcpy(tp.initial_scid, dcid, sizeof(dcid));
+    tp.initial_scid_len = sizeof(dcid);
+    tp.max_datagram_frame_size = 1200;
+
+    if (quic_transport_params_encode(&tp, buf, sizeof(buf), &len) != 0 || len == 0)
+        ok = 0;
+    if (quic_transport_params_decode(buf, len, &out) != 0)
+        ok = 0;
+    if (out.max_idle_timeout != 30000 ||
+        out.initial_max_data != 1048576 ||
+        out.initial_max_stream_data_bidi_local != 65536 ||
+        out.initial_max_streams_bidi != 100 ||
+        !out.disable_active_migration ||
+        !out.has_original_dcid || out.original_dcid_len != 8 ||
+        memcmp(out.original_dcid, dcid, 8) != 0 ||
+        !out.has_initial_scid || out.initial_scid_len != 8 ||
+        memcmp(out.initial_scid, dcid, 8) != 0 ||
+        out.max_datagram_frame_size != 1200)
+        ok = 0;
+    check(ok, "quic-transport-params-roundtrip");
+
+    /* Duplicate parameter rejected */
+    {
+        uint8_t bad[16];
+        size_t n = 0;
+        int b = 1;
+        /* id=0x04 (initial_max_data) encoded as 1-byte varint 0x04, len=1, val=1; twice */
+        bad[n++] = 0x04; bad[n++] = 0x01; bad[n++] = 0x01;
+        bad[n++] = 0x04; bad[n++] = 0x01; bad[n++] = 0x02;
+        if (quic_transport_params_decode(bad, n, &out) == 0) b = 0;
+        /* ack_delay_exponent = 21 -> invalid (>20) */
+        bad[0] = 0x0a; bad[1] = 0x01; bad[2] = 21;
+        if (quic_transport_params_decode(bad, 3, &out) == 0) b = 0;
+        /* max_udp_payload_size = 1199 -> invalid (<1200) */
+        bad[0] = 0x03; bad[1] = 0x02; bad[2] = 0x44; bad[3] = 0xaf; /* 0x44af = 1199 */
+        if (quic_transport_params_decode(bad, 4, &out) == 0) b = 0;
+        /* truncated value length */
+        bad[0] = 0x04; bad[1] = 0x05; bad[2] = 0x01;
+        if (quic_transport_params_decode(bad, 3, &out) == 0) b = 0;
+        check(b, "quic-transport-params-invalid-rejected");
+    }
+
+    /* Unknown param ignored, and roundtrip of default-only encoding (0 bytes) */
+    {
+        uint8_t u[8] = {0x1f, 0x01, 0x2a}; /* unknown id 0x3f? no: varint 0x1f=31 (unknown), len 1, val 0x2a */
+        QuicTransportParams uout;
+        int b = 1;
+        if (quic_transport_params_decode(u, 3, &uout) != 0) b = 0;
+        if (uout.max_udp_payload_size != 65527) b = 0;
+        check(b, "quic-transport-params-unknown-ignored");
+        {
+            size_t dlen = 99;
+            int b2 = 1;
+            QuicTransportParams d;
+            quic_transport_params_defaults(&d);
+            if (quic_transport_params_encode(&d, buf, sizeof(buf), &dlen) != 0) b2 = 0;
+            if (dlen != 0) b2 = 0; /* defaults emit nothing */
+            check(b2, "quic-transport-params-defaults-encode-empty");
+        }
+    }
+}
+
+static void test_frames(void) {
+    uint8_t buf[256];
+    QuicFrame f;
+    size_t consumed = 0;
+    int n, ok = 1;
+
+    /* PING */
+    n = quic_frame_encode_ping(buf, sizeof(buf));
+    if (n != 1 || quic_frame_decode(buf, (size_t)n, &f, &consumed) != 0 ||
+        f.type != QUIC_FRAME_PING || consumed != 1) ok = 0;
+
+    /* PADDING */
+    {
+        uint8_t pad[5];
+        n = quic_frame_encode_padding(pad, sizeof(pad), 5);
+        if (n != 5) ok = 0;
+    }
+
+    /* CRYPTO */
+    {
+        static const uint8_t data[3] = {0xaa, 0xbb, 0xcc};
+        n = quic_frame_encode_crypto(buf, sizeof(buf), 100, data, sizeof(data));
+        if (n < 0 || quic_frame_decode(buf, (size_t)n, &f, &consumed) != 0 ||
+            f.type != QUIC_FRAME_CRYPTO || f.offset != 100 ||
+            f.data_len != 3 || memcmp(f.data, data, 3) != 0 ||
+            consumed != (size_t)n)
+            ok = 0;
+    }
+
+    /* STREAM with offset + len + fin */
+    {
+        static const uint8_t data[4] = {1, 2, 3, 4};
+        n = quic_frame_encode_stream(buf, sizeof(buf), 4, 16, data, sizeof(data),
+                                     1, 1, 1);
+        if (n < 0 || quic_frame_decode(buf, (size_t)n, &f, &consumed) != 0 ||
+            f.type != (QUIC_FRAME_STREAM | QUIC_FRAME_STREAM_FIN |
+                       QUIC_FRAME_STREAM_LEN | QUIC_FRAME_STREAM_OFF) ||
+            f.stream_id != 4 || f.offset != 16 || f.data_len != 4 ||
+            memcmp(f.data, data, 4) != 0 || !f.fin)
+            ok = 0;
+
+        /* STREAM without offset: implied offset 0; without len: rest of packet */
+        n = quic_frame_encode_stream(buf, sizeof(buf), 0, 0, data, 4, 0, 0, 0);
+        if (n < 0 || quic_frame_decode(buf, (size_t)n, &f, &consumed) != 0 ||
+            f.stream_id != 0 || f.offset != 0 || f.data_len != 4 || f.fin)
+            ok = 0;
+    }
+
+    /* ACK */
+    n = quic_frame_encode_ack(buf, sizeof(buf), 10, 5, 0, 3);
+    if (n < 0 || quic_frame_decode(buf, (size_t)n, &f, &consumed) != 0 ||
+        f.type != QUIC_FRAME_ACK || f.stream_id != 10 || f.ack_delay != 5 ||
+        f.ack_range_count != 0 || f.ack_first_range != 3)
+        ok = 0;
+
+    /* MAX_DATA / MAX_STREAM_DATA */
+    n = quic_frame_encode_max_data(buf, sizeof(buf), 123456);
+    if (n < 0 || quic_frame_decode(buf, (size_t)n, &f, &consumed) != 0 ||
+        f.type != QUIC_FRAME_MAX_DATA || f.limit != 123456) ok = 0;
+    n = quic_frame_encode_max_stream_data(buf, sizeof(buf), 8, 9000);
+    if (n < 0 || quic_frame_decode(buf, (size_t)n, &f, &consumed) != 0 ||
+        f.type != QUIC_FRAME_MAX_STREAM_DATA || f.stream_id != 8 ||
+        f.limit != 9000) ok = 0;
+
+    /* CONNECTION_CLOSE with reason */
+    {
+        static const uint8_t reason[4] = "bye";
+        n = quic_frame_encode_connection_close(buf, sizeof(buf), 0x0a, 0x08,
+                                               reason, 3);
+        if (n < 0 || quic_frame_decode(buf, (size_t)n, &f, &consumed) != 0 ||
+            f.type != QUIC_FRAME_CONNECTION_CLOSE || f.error_code != 0x0a ||
+            f.final_size != 0x08 || f.data_len != 3 ||
+            memcmp(f.data, "bye", 3) != 0) ok = 0;
+    }
+
+    /* NEW_CONNECTION_ID / PATH_CHALLENGE / RESET_STREAM / STOP_SENDING / HANDSHAKE_DONE */
+    {
+        /* type 0x18, seq=2, retire=1, cid_len=4, cid=1234, token=16 bytes */
+        uint8_t nc[40];
+        size_t o = 0;
+        int i;
+        nc[o++] = QUIC_FRAME_NEW_CONNECTION_ID;
+        nc[o++] = 2; nc[o++] = 1; nc[o++] = 4;
+        nc[o++] = 0x11; nc[o++] = 0x22; nc[o++] = 0x33; nc[o++] = 0x44;
+        for (i = 0; i < 16; i++) nc[o++] = (uint8_t)i;
+        if (quic_frame_decode(nc, o, &f, &consumed) != 0 ||
+            f.type != QUIC_FRAME_NEW_CONNECTION_ID || f.seq != 2 ||
+            f.retire_prior_to != 1 || f.data_len != 4 ||
+            f.data[0] != 0x11 || !f.has_reset_token ||
+            f.reset_token[15] != 15) ok = 0;
+
+        /* PATH_CHALLENGE */
+        uint8_t pc[9];
+        pc[0] = QUIC_FRAME_PATH_CHALLENGE;
+        for (i = 0; i < 8; i++) pc[1 + i] = (uint8_t)(i + 1);
+        if (quic_frame_decode(pc, 9, &f, &consumed) != 0 ||
+            f.type != QUIC_FRAME_PATH_CHALLENGE || f.data_len != 8 ||
+            f.data[7] != 8) ok = 0;
+
+        /* RESET_STREAM: type 4, stream 1, err 7, final 99 */
+        uint8_t rs[] = {0x04, 0x01, 0x07, 0x40, 0x63};
+        if (quic_frame_decode(rs, sizeof(rs), &f, &consumed) != 0 ||
+            f.type != QUIC_FRAME_RESET_STREAM || f.stream_id != 1 ||
+            f.error_code != 7 || f.final_size != 99) ok = 0;
+
+        /* STOP_SENDING: type 5, stream 2, err 9 */
+        uint8_t ss[] = {0x05, 0x02, 0x09};
+        if (quic_frame_decode(ss, sizeof(ss), &f, &consumed) != 0 ||
+            f.type != QUIC_FRAME_STOP_SENDING || f.stream_id != 2 ||
+            f.error_code != 9) ok = 0;
+
+        /* HANDSHAKE_DONE */
+        uint8_t hd[] = {0x1e};
+        if (quic_frame_decode(hd, 1, &f, &consumed) != 0 ||
+            f.type != QUIC_FRAME_HANDSHAKE_DONE) ok = 0;
+    }
+    check(ok, "quic-frames-roundtrip");
+
+    /* Malformed frames rejected */
+    {
+        uint8_t bad1[] = {0x06, 0x00, 0x05, 0x01}; /* CRYPTO claims 5 bytes, has 1 */
+        uint8_t bad2[] = {0x1f, 0x00};             /* unknown frame type */
+        uint8_t bad3[] = {0x07, 0x00};             /* NEW_TOKEN empty */
+        uint8_t bad4[] = {0x18, 0x01, 0x02, 0x04, 0,0,0,0, 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0}; /* retire > seq */
+        uint8_t bad5[] = {0x0a, 0x00};             /* STREAM len=0? actually 0x0a = STREAM|LEN, stream 0 then missing len */
+        int b = 1;
+        if (quic_frame_decode(bad1, sizeof(bad1), &f, &consumed) == 0) b = 0;
+        if (quic_frame_decode(bad2, sizeof(bad2), &f, &consumed) == 0) b = 0;
+        if (quic_frame_decode(bad3, sizeof(bad3), &f, &consumed) == 0) b = 0;
+        if (quic_frame_decode(bad4, sizeof(bad4), &f, &consumed) == 0) b = 0;
+        if (quic_frame_decode(bad5, sizeof(bad5), &f, &consumed) == 0) b = 0;
+        check(b, "quic-frames-invalid-rejected");
+    }
+}
+
 int main(void) {
     test_varint_rfc_examples();
     test_hp_rfc9001();
@@ -185,6 +404,8 @@ int main(void) {
     test_pn_decode_rfc9000_appendix_a();
     test_pn_encode_roundtrip();
     test_long_header_helpers();
+    test_transport_params();
+    test_frames();
     if (failures) {
         fprintf(stderr, "%d QUIC test(s) failed\n", failures);
         return 1;
