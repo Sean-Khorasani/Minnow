@@ -685,9 +685,16 @@ static int gateway_apply_request(Conn *c, const char *raw, size_t raw_len) {
         snprintf(c->api_key_id, sizeof(c->api_key_id), "%s", res.api_key_id);
     }
     if (c->site->rate_limit_count) {
-        if (mf_gateway_rate_limit(&g_gateway, c->site,
-                                  (unsigned)(c->site - cfg.sites),
-                                  c->client, c->api_key_id, now_ms(), &res)) {
+        int shared = (mf_ctl && cfg.workers > 1);
+        MfGateway *gw = shared ? &mf_ctl->gateway : &g_gateway;
+        int limited;
+        if (shared) mf_ctl_gateway_lock();
+        limited = mf_gateway_rate_limit(gw, c->site,
+                                        (unsigned)(c->site - cfg.sites),
+                                        c->client, c->api_key_id, now_ms(),
+                                        &res);
+        if (shared) mf_ctl_gateway_unlock();
+        if (limited) {
             send_gateway_error(c, &res, NULL);
             return -1;
         }
@@ -7931,6 +7938,16 @@ static void worker_loop(void) {
             if (path[0]) {
                 if (mf_cfg_reload(path, err, sizeof(err))) {
                     mf_log(MF_LOG_ERROR, "reload: %s", err);
+                } else if (mf_ctl && cfg.workers > 1) {
+                    /* Shared rate table: reset once per config generation. */
+                    uint64_t gen = __atomic_load_n(&mf_ctl->config_gen,
+                                                    __ATOMIC_ACQUIRE);
+                    mf_ctl_gateway_lock();
+                    if (mf_ctl->gateway_reset_gen != gen) {
+                        mf_gateway_init(&mf_ctl->gateway);
+                        mf_ctl->gateway_reset_gen = gen;
+                    }
+                    mf_ctl_gateway_unlock();
                 } else {
                     mf_gateway_init(&g_gateway);
                 }
