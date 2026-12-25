@@ -1834,7 +1834,7 @@ static void ensure_req_id(Conn *c) {
     if (!c->req_id[0]) req_id_from_request_headers(c);
     if (!c->req_id[0]) {
         mf_req_id(c->req_id);
-        {
+        if (mf_log_get_level() >= MF_LOG_DEBUG) {
             char mbuf[64], tbuf[1024];
             const char *method = req_slice_cstr(mbuf, sizeof mbuf,
                                                  &c->req.method);
@@ -1861,16 +1861,24 @@ static void dispatch_request(Conn *c) {
 
     /* Name-based vhost routing: resolve the server block from
      * the Host header. HTTP/1.0 requests may omit Host, which is fine:
-     * pick_site falls back to the default_server / first site. */
+     * pick_site falls back to the default_server / first site.
+     * Single-site listeners can skip Host normalization unless strict_host
+     * is enabled. */
     {
         char buf[MF_NAME_LEN];
         Slice host = c->req.host;
-        const char *colon = memchr(host.p, ':', host.n);
-        size_t n = colon ? (size_t)(colon - host.p) : host.n;
-        Slice norm;
-        const Site *picked;
-        /* Lower-case into a stack buffer: config stores names lower-cased. */
-        {
+        const Listener *ln = &listeners[c->listener];
+        const Site *picked = NULL;
+        Slice norm = {NULL, 0};
+        int single = ln->site_mask && !(ln->site_mask & (ln->site_mask - 1));
+        if (single) {
+            unsigned idx = ln->default_site;
+            if (!(ln->site_mask & ((uint64_t)1 << idx))) idx = ln->first_site;
+            picked = &cfg.sites[idx];
+        }
+        if (!single || (picked && picked->strict_host)) {
+            const char *colon = memchr(host.p, ':', host.n);
+            size_t n = colon ? (size_t)(colon - host.p) : host.n;
             size_t cap = sizeof(buf) - 1, i;
             if (n > cap) n = cap;
             for (i = 0; i < n; i++) {
@@ -1879,11 +1887,11 @@ static void dispatch_request(Conn *c) {
                 buf[i] = ch;
             }
             buf[n] = 0;
+            norm.p = buf;
+            norm.n = n;
+            if (!single)
+                picked = pick_site(ln, norm, c->tls ? c->site : NULL);
         }
-        norm.p = buf;
-        norm.n = n;
-        picked = pick_site(&listeners[c->listener], norm,
-                           c->tls ? c->site : NULL);
         if (!picked || site_rejects_host(picked, norm)) {
             send_error(c, 421);
             conn_update(c);
@@ -4198,14 +4206,22 @@ static void finish_request(Conn *c) {
      * mf_log_request). This must run before the stats block below clears
      * ctl_status/ctl_bytes. */
     if (c->req_id[0]) {
-        const char *proto = c->req.minor ? "HTTP/1.1" : "HTTP/1.0";
-        mf_log_request(c->req_id, c->client,
-                       c->req.method, c->req.target, proto,
-                       c->ctl_status, c->ctl_bytes,
-                       c->req.referer, c->req.user_agent,
-                       c->site ? c->site->log_level : (unsigned)MF_LOG_INFO,
-                       c->site ? c->site->log_format
-                               : (unsigned)MF_LOG_FORMAT_COMMON);
+        unsigned sl = c->site ? c->site->log_level : (unsigned)MF_LOG_INFO;
+        int want = sl >= MF_LOG_INFO;
+        if (!want && mf_ctl &&
+            (__atomic_load_n(&mf_ctl->log_override, __ATOMIC_ACQUIRE) &
+             MF_LOG_OVERRIDE_LEVEL) &&
+            mf_log_get_level() >= MF_LOG_INFO)
+            want = 1;
+        if (want) {
+            const char *proto = c->req.minor ? "HTTP/1.1" : "HTTP/1.0";
+            mf_log_request(c->req_id, c->client,
+                           c->req.method, c->req.target, proto,
+                           c->ctl_status, c->ctl_bytes,
+                           c->req.referer, c->req.user_agent,
+                           sl, c->site ? c->site->log_format
+                                       : (unsigned)MF_LOG_FORMAT_COMMON);
+        }
         c->req_id[0] = 0; /* request is complete; a new one gets a new ID */
     }
     c->sent_100_continue = 0;
