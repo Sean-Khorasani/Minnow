@@ -939,6 +939,13 @@ static int validate(Parser *ps) {
                       "quic_listen requires both tls_cert and tls_key");
             return -1;
         }
+        if (site->quic_listen_count && site->tls_min_minor == 2 &&
+            site->tls_min_line) {
+            set_error(ps->error, ps->error_len, ps->path,
+                      site->tls_min_line,
+                      "quic_listen requires TLS 1.3 (tls_min_version 1.3)");
+            return -1;
+        }
         {
             unsigned k;
             for (k = 0; k < site->name_count; k++) {
