@@ -1,6 +1,8 @@
 #ifndef MF_UTIL_H
 #define MF_UTIL_H
 
+#include "common.h"
+
 #include <stddef.h>
 
 /* Cache-line aligned zeroed allocation; free with free(). */
