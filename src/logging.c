@@ -15,6 +15,9 @@
 #include "runtime.h"
 
 #include <errno.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <signal.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -33,6 +36,25 @@
 volatile MfLogLevel mf_log_level = MF_LOG_INFO;
 volatile MfLogFormat mf_log_format = MF_LOG_FORMAT_COMMON;
 int mf_log_fd = STDERR_FILENO;
+
+/* Set by the SIGHUP handler (sig_atomic_t, signal-safe assignment only). */
+volatile sig_atomic_t mf_log_reopen_requested;
+
+/* Bounded asynchronous log queue. Each process enables it after fork; the
+ * worker's event loop only formats/enqueues a line and never blocks on the
+ * log destination. A dedicated thread owns writes and log-file reopens. */
+#define MF_LOG_QUEUE_BYTES (256u * 1024u)
+#define MF_LOG_MAX_RECORD 4096u
+static char log_path[MF_PATH_LEN];
+static int log_async_allowed;
+static int log_async_started;
+static int log_busy;
+static char *logq;
+static size_t logq_rd, logq_wr, logq_used;
+static uint64_t logq_dropped;
+static volatile int log_async_reopen;
+static pthread_mutex_t log_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t log_cv = PTHREAD_COND_INITIALIZER;
 
 /* Monotonic request-ID counter (atomic, shared by all threads in a
  * worker; unique across workers because each has a different PID and
@@ -204,40 +226,72 @@ static void logb_clf_field(LogBuf *b, const char *s, size_t n, size_t max) {
     if (s && n) logb_clf_escape(b, s, n, max);
 }
 
-/* JSON-escape s[0..n) into the bounded line buffer. */
+/* Append s[0..n) escaped for a JSON string. Controls, quotes and backslashes
+ * are escaped; valid UTF-8 sequences are copied intact while invalid bytes
+ * become U+FFFD (\\ufffd), guaranteeing one valid JSON value even for hostile
+ * header bytes. Output is bounded to max bytes with an ellipsis marker. */
 static void logb_json_escape(LogBuf *b, const char *s, size_t n, size_t max) {
-    size_t out = 0, i;
+    static const char hex[] = "0123456789abcdef";
+    size_t out = 0, i = 0;
     if (!s) n = 0;
-    for (i = 0; i < n; i++) {
+    while (i < n) {
         unsigned char c = (unsigned char)s[i];
-        char esc[8];
-        size_t elen;
-        switch (c) {
-        case '"':  esc[0] = '\\'; esc[1] = '"';  elen = 2; break;
-        case '\\': esc[0] = '\\'; esc[1] = '\\'; elen = 2; break;
-        case '\n': esc[0] = '\\'; esc[1] = 'n';  elen = 2; break;
-        case '\r': esc[0] = '\\'; esc[1] = 'r';  elen = 2; break;
-        case '\t': esc[0] = '\\'; esc[1] = 't';  elen = 2; break;
-        case '\b': esc[0] = '\\'; esc[1] = 'b';  elen = 2; break;
-        case '\f': esc[0] = '\\'; esc[1] = 'f';  elen = 2; break;
-        default:
-            if (c < 0x20) {
-                esc[0] = '\\'; esc[1] = 'u'; esc[2] = '0'; esc[3] = '0';
-                esc[4] = log_hex[c >> 4];
-                esc[5] = log_hex[c & 0x0f];
-                elen = 6;
-            } else {
-                esc[0] = (char)c;
-                elen = 1;
+        const char *tok;
+        size_t tlen, adv = 1;
+        char ubuf[8];
+        if (c == '"') { tok = "\\\""; tlen = 2; }
+        else if (c == '\\') { tok = "\\\\"; tlen = 2; }
+        else if (c == '\n') { tok = "\\n"; tlen = 2; }
+        else if (c == '\r') { tok = "\\r"; tlen = 2; }
+        else if (c == '\t') { tok = "\\t"; tlen = 2; }
+        else if (c == '\b') { tok = "\\b"; tlen = 2; }
+        else if (c == '\f') { tok = "\\f"; tlen = 2; }
+        else if (c < 0x20 || c == 0x7f) {
+            ubuf[0] = '\\'; ubuf[1] = 'u'; ubuf[2] = '0'; ubuf[3] = '0';
+            ubuf[4] = hex[c >> 4]; ubuf[5] = hex[c & 0x0f];
+            tok = ubuf; tlen = 6;
+        } else if (c < 0x80) {
+            tok = s + i; tlen = 1;
+        } else {
+            size_t seq = 0;
+            if (c >= 0xc2 && c <= 0xdf) {
+                if (i + 1 < n && ((unsigned char)s[i + 1] & 0xc0) == 0x80)
+                    seq = 2;
+            } else if (c >= 0xe0 && c <= 0xef) {
+                if (i + 2 < n) {
+                    unsigned char c1 = (unsigned char)s[i + 1];
+                    unsigned char c2 = (unsigned char)s[i + 2];
+                    int ok1 = (c1 & 0xc0) == 0x80 && (c2 & 0xc0) == 0x80;
+                    if (c == 0xe0 && c1 < 0xa0) ok1 = 0;
+                    if (c == 0xed && c1 >= 0xa0) ok1 = 0; /* surrogates */
+                    if (ok1) seq = 3;
+                }
+            } else if (c >= 0xf0 && c <= 0xf4) {
+                if (i + 3 < n) {
+                    unsigned char c1 = (unsigned char)s[i + 1];
+                    unsigned char c2 = (unsigned char)s[i + 2];
+                    unsigned char c3 = (unsigned char)s[i + 3];
+                    int ok1 = (c1 & 0xc0) == 0x80 &&
+                              (c2 & 0xc0) == 0x80 &&
+                              (c3 & 0xc0) == 0x80;
+                    if (c == 0xf0 && c1 < 0x90) ok1 = 0;
+                    if (c == 0xf4 && c1 >= 0x90) ok1 = 0;
+                    if (ok1) seq = 4;
+                }
             }
-            break;
+            if (seq) {
+                tok = s + i; tlen = seq; adv = seq;
+            } else {
+                tok = "\\ufffd"; tlen = 6;
+            }
         }
-        if (out + elen > max) {
+        if (out + tlen > max) {
             if (out + 3 <= max) logb_raw(b, "...", 3);
             return;
         }
-        logb_raw(b, esc, elen);
-        out += elen;
+        logb_raw(b, tok, tlen);
+        out += tlen;
+        i += adv;
     }
 }
 
@@ -246,18 +300,213 @@ static void logb_json_field(LogBuf *b, const char *s, size_t n, size_t max) {
     if (s && n) logb_json_escape(b, s, n, max);
 }
 
-/* Write a single complete line to mf_log_fd. One write() call so lines
- * from concurrent workers cannot interleave (writes < PIPE_BUF are atomic
- * to regular files/terminals). */
-static void log_write(const char *line, size_t len) {
-    if (mf_log_fd < 0) return;
+/* Write a complete line directly to fd (used by the logger thread and by
+ * processes that have not enabled the async queue). */
+static void log_write_all(int fd, const char *line, size_t len) {
+    if (fd < 0) return;
     size_t off = 0;
     while (off < len) {
-        ssize_t n = write(mf_log_fd, line + off, len - off);
+        ssize_t n = write(fd, line + off, len - off);
         if (n > 0) off += (size_t)n;
         else if (n < 0 && errno == EINTR) continue;
         else break;
     }
+}
+
+/* Reopen log_path (for SIGHUP rotation). Called either by the logger thread
+ * or synchronously in the single-threaded master before/without async. */
+static void log_reopen_direct(void) {
+    int fd;
+    if (!log_path[0]) return;
+    fd = open(log_path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+    if (fd < 0) return; /* keep the old destination on failure */
+    if (mf_log_fd > 2) close(mf_log_fd);
+    mf_log_fd = fd;
+}
+
+int mf_log_set_file(const char *path) {
+    int fd;
+    if (!path || !path[0]) {
+        log_path[0] = 0;
+        return 0;
+    }
+    if (strlen(path) >= sizeof(log_path)) {
+        errno = ENAMETOOLONG;
+        return -1;
+    }
+    fd = open(path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+    if (fd < 0) return -1;
+    if (mf_log_fd > 2) close(mf_log_fd);
+    mf_log_fd = fd;
+    snprintf(log_path, sizeof(log_path), "%s", path);
+    return 0;
+}
+
+/* Ring buffer helpers (caller holds log_mu). */
+static void logq_put(const char *data, size_t len) {
+    size_t first = MF_LOG_QUEUE_BYTES - logq_wr;
+    if (first > len) first = len;
+    memcpy(logq + logq_wr, data, first);
+    if (len > first) memcpy(logq, data + first, len - first);
+    logq_wr = (logq_wr + len) % MF_LOG_QUEUE_BYTES;
+    logq_used += len;
+}
+
+static void logq_get(char *out, size_t len) {
+    size_t first = MF_LOG_QUEUE_BYTES - logq_rd;
+    if (first > len) first = len;
+    memcpy(out, logq + logq_rd, first);
+    if (len > first) memcpy(out + first, logq, len - first);
+    logq_rd = (logq_rd + len) % MF_LOG_QUEUE_BYTES;
+    logq_used -= len;
+}
+
+static void *log_thread_main(void *arg) {
+    (void)arg;
+    for (;;) {
+        char line[MF_LOG_MAX_RECORD];
+        size_t len = 0;
+        uint64_t dropped = 0;
+        uint32_t rl;
+        uint8_t hdr[4];
+        int reopen_now = 0;
+
+        if (__atomic_exchange_n(&log_async_reopen, 0, __ATOMIC_ACQ_REL)) {
+            log_reopen_direct();
+            continue;
+        }
+        pthread_mutex_lock(&log_mu);
+        for (;;) {
+            if (__atomic_load_n(&log_async_reopen, 0)) {
+                reopen_now = 1;
+                break;
+            }
+            if (logq_used >= 4) break;
+            pthread_cond_wait(&log_cv, &log_mu);
+        }
+        if (reopen_now) {
+            pthread_mutex_unlock(&log_mu);
+            continue;
+        }
+        logq_get((char *)hdr, 4);
+        rl = ((uint32_t)hdr[0] << 24) | ((uint32_t)hdr[1] << 16) |
+             ((uint32_t)hdr[2] << 8) | (uint32_t)hdr[3];
+        if (rl == 0 || rl > MF_LOG_MAX_RECORD || logq_used < rl) {
+            logq_rd = logq_wr = logq_used = 0;
+            pthread_mutex_unlock(&log_mu);
+            continue;
+        }
+        logq_get(line, rl);
+        len = rl;
+        dropped = logq_dropped;
+        logq_dropped = 0;
+        log_busy = 1;
+        pthread_mutex_unlock(&log_mu);
+
+        if (dropped) {
+            char msg[128];
+            int n = snprintf(msg, sizeof(msg),
+                             "minnow: log queue full, dropped %llu line(s)\n",
+                             (unsigned long long)dropped);
+            if (n > 0) log_write_all(mf_log_fd, msg, (size_t)n);
+        }
+        if (len) log_write_all(mf_log_fd, line, len);
+
+        pthread_mutex_lock(&log_mu);
+        log_busy = 0;
+        if (logq_used == 0) pthread_cond_broadcast(&log_cv);
+        pthread_mutex_unlock(&log_mu);
+    }
+    return NULL;
+}
+
+static int log_enqueue(const char *line, size_t len) {
+    uint8_t hdr[4];
+    int was_empty;
+    if (len > MF_LOG_MAX_RECORD) return -1;
+    pthread_mutex_lock(&log_mu);
+    if (!log_async_started) {
+        if (!logq) logq = malloc(MF_LOG_QUEUE_BYTES);
+        if (!logq) {
+            pthread_mutex_unlock(&log_mu);
+            return -1;
+        }
+        {
+            pthread_t tid;
+            if (pthread_create(&tid, NULL, log_thread_main, NULL) != 0) {
+                free(logq);
+                logq = NULL;
+                pthread_mutex_unlock(&log_mu);
+                return -1;
+            }
+            pthread_detach(tid);
+        }
+        log_async_started = 1;
+    }
+    if (len + 4 > MF_LOG_QUEUE_BYTES - logq_used) {
+        logq_dropped++;
+        pthread_mutex_unlock(&log_mu);
+        return 0; /* dropped, never block the caller */
+    }
+    hdr[0] = (uint8_t)(len >> 24);
+    hdr[1] = (uint8_t)(len >> 16);
+    hdr[2] = (uint8_t)(len >> 8);
+    hdr[3] = (uint8_t)len;
+    was_empty = (logq_used == 0 && !log_busy);
+    logq_put((const char *)hdr, 4);
+    logq_put(line, len);
+    if (was_empty) pthread_cond_signal(&log_cv);
+    pthread_mutex_unlock(&log_mu);
+    return 0;
+}
+
+static void log_emit(const char *line, size_t len) {
+    if (log_async_allowed && log_enqueue(line, len) == 0) return;
+    log_write_all(mf_log_fd, line, len);
+}
+
+void mf_log_enable_async(void) {
+    log_async_allowed = 1;
+    log_async_started = 0;
+    log_async_reopen = 0;
+    log_busy = 0;
+    logq_rd = logq_wr = logq_used = 0;
+    logq_dropped = 0;
+}
+
+void mf_log_handle_reopen(void) {
+    if (!mf_log_reopen_requested) return;
+    mf_log_reopen_requested = 0;
+    if (log_async_allowed) {
+        __atomic_store_n(&log_async_reopen, 1, __ATOMIC_RELEASE);
+        pthread_mutex_lock(&log_mu);
+        pthread_cond_signal(&log_cv);
+        pthread_mutex_unlock(&log_mu);
+    } else {
+        log_reopen_direct();
+    }
+}
+
+void mf_log_flush(int timeout_ms) {
+    struct timespec ts;
+    if (timeout_ms < 0) timeout_ms = 0;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    ts.tv_sec += timeout_ms / 1000;
+    ts.tv_nsec += (long)(timeout_ms % 1000) * 1000000L;
+    if (ts.tv_nsec >= 1000000000L) {
+        ts.tv_sec++;
+        ts.tv_nsec -= 1000000000L;
+    }
+    pthread_mutex_lock(&log_mu);
+    if (!log_async_started) {
+        pthread_mutex_unlock(&log_mu);
+        return;
+    }
+    while (logq_used > 0 || log_busy) {
+        if (pthread_cond_timedwait(&log_cv, &log_mu, &ts) == ETIMEDOUT)
+            break;
+    }
+    pthread_mutex_unlock(&log_mu);
 }
 
 /* ---------- public API ---------- */
@@ -335,14 +584,15 @@ void mf_log(MfLogLevel level, const char *fmt, ...) {
     if (n < 0) return;
     if ((size_t)n >= sizeof(buf)) n = (int)sizeof(buf) - 1;
     buf[n++] = '\n';
-    log_write(buf, (size_t)n);
+    log_emit(buf, (size_t)n);
 }
 
 void mf_log_request(const char *req_id, const char *client,
                     Slice method, Slice target, const char *proto,
                     int status, uint64_t bytes,
                     Slice referer, Slice user_agent,
-                    unsigned site_level, unsigned site_format) {
+                    unsigned site_level, unsigned site_format,
+                    uint64_t latency_us) {
     MfLogLevel cur;
     MfLogFormat fmt;
     uint32_t override;
@@ -391,9 +641,22 @@ void mf_log_request(const char *req_id, const char *client,
         logb_json_field(&b, referer.p, referer.n, 512);
         logb_str(&b, "\",\"ua\":\"");
         logb_json_field(&b, user_agent.p, user_agent.n, 512);
-        logb_str(&b, "\"}");
+        logb_str(&b, "\",\"latency_us\":");
+        logb_num(&b, (unsigned long long)latency_us);
+        logb_str(&b, ",\"latency_ms\":");
+        logb_num(&b, (unsigned long long)(latency_us / 1000u));
+        {
+            unsigned frac = (unsigned)(latency_us % 1000u);
+            char fb[4];
+            fb[0] = '.';
+            fb[1] = (char)('0' + frac / 100);
+            fb[2] = (char)('0' + (frac / 10) % 10);
+            fb[3] = (char)('0' + frac % 10);
+            logb_raw(&b, fb, 4);
+        }
+        logb_str(&b, "}");
         b.data[b.len++] = '\n';
-        log_write(b.data, b.len);
+        log_emit(b.data, b.len);
         return;
     }
 
@@ -421,5 +684,5 @@ void mf_log_request(const char *req_id, const char *client,
     logb_str(&b, "\" req_id=");
     logb_clf_field(&b, req_id, req_id ? strlen(req_id) : 0, 64);
     b.data[b.len++] = '\n';
-    log_write(b.data, b.len);
+    log_emit(b.data, b.len);
 }
