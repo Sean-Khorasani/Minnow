@@ -102,6 +102,7 @@ admin control socket: /tmp/mfws-admin-1000.sock
 | `make perf` | Multi-scenario performance suite with syscall profile |
 | `make bench-matrix` | Broad benchmark matrix with wrk tails and nginx/Caddy comparison |
 | `make compare` | Quick nginx/Caddy static comparison |
+| `make release` | Build, strip, smoke-test and zip release variants and example bundles |
 | `make test-qa` | Full QA gate suite |
 | `make clean` | Remove build and test artifacts |
 
@@ -476,6 +477,44 @@ Additional Minnow measurements:
 `wrk` and `ab` are closed-loop load generators; tail numbers are observed
 percentiles, not coordinated-omission-corrected latency. Results vary with
 host load, kernel and client tooling.
+
+## Releases and Example Bundles
+
+`make release` (or `scripts/build_releases.sh`) builds every release available
+on the current host, strips each binary, runs a live HTTP/HTTPS/HTTP2/admin
+smoke test, creates self-contained example bundles and writes zip archives:
+
+```text
+release/
+├── linux-x86_64/
+│   ├── minnow-0.1-linux-x86_64-mbedtls-3.6.5-static/
+│   │   ├── minnow        # stripped, fully static executable
+│   │   ├── minnow.conf
+│   │   ├── README.md
+│   │   └── SHA256SUMS
+│   ├── minnow-0.1-linux-x86_64-openssl-3.0.13-dynamic/
+│   ├── minnow-0.1-linux-x86_64-openssl-4.1.1-dynamic/
+│   └── minnow-0.1-linux-x86_64-openssl-4.1.1-zlib-dynamic/
+├── bundles/
+│   ├── minnow-0.1-static-site-linux-x86_64/
+│   ├── minnow-0.1-web-app-linux-x86_64/
+│   ├── minnow-0.1-api-gateway-linux-x86_64/
+│   └── minnow-0.1-reverse-proxy-linux-x86_64/
+├── *.zip                  # one archive per variant and per bundle
+├── SHA256SUMS
+└── README.md
+```
+
+- The mbedTLS variant is a fully static ELF executable with no shared-library
+  dependencies; OpenSSL variants use the system or installed OpenSSL shared
+  libraries discovered on the host.
+- Each example bundle includes its own `minnow` binary, preconfigured
+  `minnow.conf`, `start.sh`, `stop.sh`, README and required application files.
+- The example bundles cover a **static website**, a **web app** (React UI +
+  Node.js backend), an **API gateway** (TLS SNI + API keys/rate limits/header
+  transforms) and a **reverse proxy** with live SSE streaming.
+- Set `RELEASE_DIR=/path`, `EXTRA_OPENSSL_PREFIXES="/opt/ssl ..."`, `JOBS=N`,
+  `SKIP_BUNDLES=1` or `SKIP_SMOKE=1` to customize a release build.
 
 ## Testing and Quality
 
