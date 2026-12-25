@@ -275,6 +275,8 @@ def main():
     ap.add_argument('binary', nargs='?', default='./webserver')
     ap.add_argument('--seconds', type=float, default=6.0)
     ap.add_argument('--workers', type=int, default=2)
+    ap.add_argument('--asan', action='store_true',
+                    help='relax RSS ceiling for ASan/UBSan quarantine overhead')
     args = ap.parse_args()
     ws = os.path.abspath(args.binary)
     if not os.path.isfile(ws):
@@ -300,14 +302,15 @@ def main():
     admin = os.path.join(tmp, 'admin.sock')
     conf = os.path.join(tmp, 'server.conf')
     make_config(conf, args.workers, admin, p1, p2, p3, root, backend_port)
-    log = open(os.path.join(tmp, 'server.log'), 'wb')
+    logpath = os.path.join(tmp, 'server.log')
+    log = open(logpath, 'wb')
     proc = subprocess.Popen([ws, conf], stdout=log, stderr=log,
                             start_new_session=True)
     ports = (p1, p2, p3)
     try:
         started = (wait_tcp(p1) and wait_tcp(p2) and wait_tcp(p3))
         check('server-started', started,
-              open(os.path.join(tmp, 'server.log')).read()[-200:])
+              open(logpath, errors='replace').read()[-200:])
         if not started:
             return 1
         time.sleep(0.15)
@@ -909,13 +912,14 @@ def main():
         # Sustained RSS may grow by <8 MiB across the soak (allocator
         # arenas/page-cache metadata); a mid-soak reload may transiently
         # map a temporary Config copy, so the peak window gets extra room.
-        rss_limit = steady_rss + 8192
-        peak_rss_limit = steady_rss + 16384
+        rss_slack = 65536 if args.asan else 8192
+        rss_limit = steady_rss + rss_slack
+        peak_rss_limit = steady_rss + 2 * rss_slack
         check('soak-rss-bounded',
               after_rss <= rss_limit and max_rss <= peak_rss_limit,
               'steady=%d after=%d max=%d limits=%d/%d KiB' %
               (steady_rss, after_rss, max_rss, rss_limit, peak_rss_limit))
-        # Steady-state fd count includes cached static file fds and io_uring.
+        # Steady-state fd count includes cached static file fds.
         # Peak includes transient client/backend/proxy connections.
         fd_limit = steady_fds + 12
         peak_fd_limit = steady_fds + 48
@@ -966,6 +970,15 @@ def main():
             rc = proc.returncode
         check('graceful-sigterm-exit', exited,
               'rc=%s' % rc)
+        try:
+            logtxt = open(logpath, errors='replace').read()
+        except OSError:
+            logtxt = ''
+        marks = [m for m in ('AddressSanitizer', 'LeakSanitizer',
+                             'runtime error:', 'UndefinedBehaviorSanitizer')
+                 if m in logtxt]
+        check('server-log-clean', not marks,
+              'markers=%s tail=%r' % (marks, logtxt[-160:]))
     finally:
         if proc.poll() is None:
             try:
