@@ -890,17 +890,20 @@ int hpack_decode_int(const uint8_t *data, size_t len, size_t *pos,
                      unsigned prefix_bits, size_t *value) {
     size_t p, result, max_prefix;
     unsigned m = 0;
-    if (!data || !pos || !value || prefix_bits < 1 || prefix_bits > 8) return -1;
+    if (MF_UNLIKELY(!data || !pos || !value || prefix_bits < 1 || prefix_bits > 8))
+        return -1;
     p = *pos;
-    if (p >= len) return -1;
+    if (MF_UNLIKELY(p >= len)) return -1;
     max_prefix = ((size_t)1 << prefix_bits) - 1;
     result = data[p] & max_prefix;
     p++;
-    if (result < max_prefix) { *pos = p; *value = result; return 0; }
+    if (MF_LIKELY(result < max_prefix)) {
+        *pos = p; *value = result; return 0;
+    }
     for (;;) {
         uint8_t b;
         size_t add;
-        if (p >= len || m > (sizeof(size_t) * 8 - 7)) return -1;
+        if (MF_UNLIKELY(p >= len || m > (sizeof(size_t) * 8 - 7))) return -1;
         b = data[p++];
         add = (size_t)(b & 0x7fu);
         if ((add << m) >> m != add) return -1; /* left-shift overflow */
@@ -1125,9 +1128,9 @@ static int push_owned(HHeader *out, size_t outcap, size_t *count,
                       char *name, size_t name_len,
                       char *value, size_t value_len) {
     size_t add = name_len + value_len + 32;
-    if (*count >= outcap ||
+    if (MF_UNLIKELY(*count >= outcap ||
         (max_list_size &&
-         (add > max_list_size || *list_bytes > max_list_size - add))) {
+         (add > max_list_size || *list_bytes > max_list_size - add)))) {
         free(name);
         free(value);
         return -1;
@@ -1146,9 +1149,9 @@ int hpack_decode(Hpack *h, const uint8_t *data, size_t len,
                  size_t max_list_size) {
     size_t pos = 0, count = 0, list_bytes = 0;
     int seen_header = 0;
-    if (!h || !data || !out || !outcount) return -1;
+    if (MF_UNLIKELY(!h || !data || !out || !outcount)) return -1;
     *outcount = 0;
-    while (pos < len) {
+    while (MF_LIKELY(pos < len)) {
         uint8_t b = data[pos];
         if (b & 0x80u) {
             size_t idx;
