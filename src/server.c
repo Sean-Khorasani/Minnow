@@ -7678,16 +7678,16 @@ static void default_config_path(char *out, size_t cap) {
     ssize_t n = readlink("/proc/self/exe", out, cap - 1);
     char *slash;
     if (n <= 0) {
-        snprintf(out, cap, "webserver.conf");
+        snprintf(out, cap, "minnow.conf");
         return;
     }
     out[n] = 0;
     slash = strrchr(out, '/');
-    if (slash) snprintf(slash + 1, (size_t)(out + n - slash), "webserver.conf");
-    else snprintf(out, cap, "webserver.conf");
+    if (slash) snprintf(slash + 1, (size_t)(out + n - slash), "minnow.conf");
+    else snprintf(out, cap, "minnow.conf");
 }
 
-/* CLI control verbs (the `webserver list|pause|...` shell experience).
+/* CLI control verbs (the `minnow list|pause|...` shell experience).
  * Anything else that is not an existing readable file still falls through
  * to server mode, so a config file named like a verb keeps working. */
 static int is_admin_verb(const char *s) {
@@ -7756,7 +7756,7 @@ static void print_usage(FILE *out, const char *prog) {
         "  %s [options] [config-file]\n"
         "  %s [options] --admin <socket> <command> [arg]\n"
         "\n"
-        "With no config file, Minnow reads webserver.conf in the current\n"
+        "With no config file, Minnow reads minnow.conf in the current\n"
         "directory, then looks beside the executable. Server control commands\n"
         "may also be invoked directly (for example: %s stats).\n"
         "\n"
@@ -8165,8 +8165,8 @@ int main(int argc, char **argv) {
         }
     }
     if (!conf) {
-        if (access("webserver.conf", R_OK) == 0) {
-            conf = "webserver.conf";
+        if (access("minnow.conf", R_OK) == 0) {
+            conf = "minnow.conf";
         } else {
             default_config_path(conf_path, sizeof(conf_path));
             if (access(conf_path, R_OK) == 0) conf = conf_path;
