@@ -10,6 +10,7 @@
 #include "deflate.h"
 #include "http.h"
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
@@ -17,6 +18,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <time.h>
 #include <unistd.h>
 
 /* ---------- low-level file helpers ---------- */
@@ -310,6 +312,100 @@ int cache_init(Cache *cache, const Site *site) {
         cache->free_count = capacity;
     }
     return 0;
+}
+
+static uint64_t cache_now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)(ts.tv_nsec / 1000000);
+}
+
+typedef struct {
+    Cache *cache;
+    const Site *site;
+    size_t visited;
+    size_t visit_limit;
+    size_t loaded;
+} CachePreload;
+
+static void cache_preload_full(CachePreload *pl, const char *full,
+                               uint64_t size) {
+    CacheEntry *entry = NULL;
+    Cache *cache = pl->cache;
+    if (cache->used >= cache->capacity) return;
+    if (size > cache->max_file) return;
+    if (cache->max_bytes) {
+        if (size > cache->max_bytes) return;
+        if (cache->bytes + size > cache->max_bytes) return;
+    }
+    if (cache_lookup(cache, full, cache_now_ms(), &entry) == 0 && entry) {
+        cache_release(cache, entry);
+        pl->loaded++;
+    }
+}
+
+static void cache_preload_dir(CachePreload *pl, const char *rel, int depth) {
+    char dir[MF_PATH_LEN * 2 + MF_NAME_LEN + 2];
+    DIR *d;
+    struct dirent *de;
+    if (!pl || depth > 8 || pl->cache->used >= pl->cache->capacity) return;
+    if (rel && rel[0]) {
+        int n = snprintf(dir, sizeof(dir), "%s/%s", pl->site->root, rel);
+        if (n <= 0 || (size_t)n >= sizeof(dir)) return;
+    } else {
+        int n = snprintf(dir, sizeof(dir), "%s", pl->site->root);
+        if (n <= 0 || (size_t)n >= sizeof(dir)) return;
+    }
+    d = opendir(dir);
+    if (!d) return;
+    while ((de = readdir(d)) != NULL) {
+        char relc[MF_PATH_LEN * 2 + MF_NAME_LEN + 2];
+        char full[MF_PATH_LEN * 2 + MF_NAME_LEN + 2];
+        struct stat st;
+        int n;
+        if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
+        if (pl->visited++ >= pl->visit_limit) break;
+        if (pl->cache->used >= pl->cache->capacity) break;
+        if (rel && rel[0])
+            n = snprintf(relc, sizeof(relc), "%s/%s", rel, de->d_name);
+        else
+            n = snprintf(relc, sizeof(relc), "%s", de->d_name);
+        if (n <= 0 || (size_t)n >= sizeof(relc)) continue;
+        n = snprintf(full, sizeof(full), "%s/%s", pl->site->root, relc);
+        if (n <= 0 || (size_t)n >= sizeof(full)) continue;
+        if (lstat(full, &st) != 0) continue;
+        if (S_ISDIR(st.st_mode)) {
+            cache_preload_dir(pl, relc, depth + 1);
+        } else if (S_ISREG(st.st_mode)) {
+            cache_preload_full(pl, full, (uint64_t)st.st_size);
+        }
+    }
+    closedir(d);
+}
+
+size_t cache_preload(Cache *cache, const Site *site) {
+    CachePreload pl;
+    if (!cache || !site || !site->root[0]) return 0;
+    memset(&pl, 0, sizeof(pl));
+    pl.cache = cache;
+    pl.site = site;
+    pl.visit_limit = (size_t)cache->capacity * 8u + 64u;
+    if (pl.visit_limit > 8192) pl.visit_limit = 8192;
+    if (site->index[0]) {
+        const char *idx = site->index;
+        char full[MF_PATH_LEN * 2 + MF_NAME_LEN + 2];
+        struct stat st;
+        int n;
+        while (*idx == '/') idx++;
+        if (*idx) {
+            n = snprintf(full, sizeof(full), "%s/%s", site->root, idx);
+            if (n > 0 && (size_t)n < sizeof(full) &&
+                lstat(full, &st) == 0 && S_ISREG(st.st_mode))
+                cache_preload_full(&pl, full, (uint64_t)st.st_size);
+        }
+    }
+    cache_preload_dir(&pl, "", 0);
+    return pl.loaded;
 }
 
 void cache_destroy(Cache *cache) {
