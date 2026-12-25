@@ -23,7 +23,7 @@ ifeq ($(TLS_BACKEND),openssl)
 # OpenSSL (libssl/libcrypto, dynamically linked). By default the system
 # libraries are used; set OPENSSL_PREFIX to link a non-system install with an
 # rpath (OpenSSL >= 3.5 adds native ML-KEM/ML-DSA; 4.x adds ECH/QUIC).
-TLS_SRC   := src/tls/tls_openssl.c
+TLS_SRC   := src/tls/tls_openssl.c src/tls/quic_tls_openssl.c
 ifneq ($(strip $(OPENSSL_PREFIX)),)
 TLS_CFLAGS := -I$(OPENSSL_PREFIX)/include
 TLS_LIBS  := -L$(OPENSSL_PREFIX)/lib -Wl,-rpath,$(OPENSSL_PREFIX)/lib -lssl -lcrypto
@@ -35,7 +35,7 @@ else ifeq ($(TLS_BACKEND),mbedtls)
 # Vendored Mbed TLS 3.6.5 (minimal server profile): third-party/mbedTLS
 MBEDTLS_A   := $(MBEDTLS_DIR)/libmbed.a
 CFLAGS      += -I$(MBEDTLS_DIR)/include
-TLS_SRC   := src/tls/tls_mbedtls.c
+TLS_SRC   := src/tls/tls_mbedtls.c src/tls/quic_tls_mbedtls.c
 TLS_LIBS  := $(MBEDTLS_A)
 TLS_DEPS  := $(MBEDTLS_A)
 else
@@ -91,10 +91,11 @@ test: $(TARGET)
 	@sh test/run_tests.sh ./$(TARGET) ./$(CONF)
 
 # Standalone RFC 7541 HPACK + RFC 9113 frame codec unit tests (no TLS needed).
-test-codecs: test/test_hpack_h2 test/test_deflate test/test_quic
+test-codecs: test/test_hpack_h2 test/test_deflate test/test_quic test/test_quic_crypto
 	./test/test_hpack_h2
 	./test/test_deflate
 	./test/test_quic
+	./test/test_quic_crypto
 
 test/test_hpack_h2: test/test_hpack_h2.c test/hpack_vectors.h src/hpack.c src/hpack.h src/http2.c src/http2.h src/util.c src/util.h
 	$(CC) $(CFLAGS) -Isrc -o $@ test/test_hpack_h2.c src/hpack.c src/http2.c src/util.c
@@ -104,6 +105,9 @@ test/test_deflate: test/test_deflate.c src/deflate.c src/deflate.h src/util.c sr
 
 test/test_quic: test/test_quic.c src/quic.c src/quic.h
 	$(CC) $(CFLAGS) -Isrc -o $@ test/test_quic.c src/quic.c
+
+test/test_quic_crypto: test/test_quic_crypto.c src/tls/quic_tls.h $(TLS_SRC) $(MBEDTLS_A)
+	$(CC) $(CFLAGS) $(TLS_CFLAGS) -Isrc -Isrc/tls -o $@ test/test_quic_crypto.c $(filter src/tls/quic_tls_%.c,$(TLS_SRC)) $(TLS_LIBS) $(LDFLAGS)
 
 # ML-KEM known-answer test against the reduced NIST ACVP vector subset.
 test-pq: test/pq/test_pq
@@ -132,5 +136,5 @@ install: $(TARGET)
 	install -m 644 $(CONF) $(DESTDIR)$(PREFIX)/etc/$(TARGET)/$(CONF)
 
 clean:
-	rm -f $(OBJS) src/tls/tls_mbedtls.o src/tls/tls_openssl.o src/header_end_x86_64.o test/pq/test_pq test/pq/test_dsa test/test_hpack_h2 test/test_deflate test/test_quic $(TARGET) $(TLS_STAMP)
+	rm -f $(OBJS) src/tls/tls_mbedtls.o src/tls/tls_openssl.o src/header_end_x86_64.o test/pq/test_pq test/pq/test_dsa test/test_hpack_h2 test/test_deflate test/test_quic test/test_quic_crypto $(TARGET) $(TLS_STAMP)
 	$(MAKE) -C $(MBEDTLS_DIR) clean
