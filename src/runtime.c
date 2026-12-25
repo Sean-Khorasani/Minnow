@@ -400,7 +400,6 @@ int mf_admin_request(const char *socket_path, const char *line, Buffer *out) {
             close(sfd);
             return -1;
         }
-        if (memchr(buf, '\n', (size_t)n)) break; /* single-line protocol */
     }
     close(sfd);
     return 0;
@@ -462,7 +461,7 @@ int mf_admin_command(const char *line, int argc, char **argv, Buffer *out) {
         for (i = 0; i < cfg.site_count; i++) {
             const Site *site = &cfg.sites[i];
             char addrs[512], names[512];
-            size_t off = 0;
+            size_t off = 0, noff = 0;
             unsigned k;
             addrs[0] = names[0] = 0;
             for (k = 0; k < site->listen_count && off < sizeof(addrs) - 2; k++) {
@@ -471,11 +470,11 @@ int mf_admin_command(const char *line, int argc, char **argv, Buffer *out) {
                 off += (size_t)snprintf(addrs + off, sizeof(addrs) - off,
                                         off ? ",%s" : "%s", tmp);
             }
-            for (k = 0; k < site->name_count && off < sizeof(names) - 2; k++)
+            for (k = 0; k < site->name_count && noff < sizeof(names) - 2; k++)
                 if (site->names[k].name[0])
-                    off += (size_t)snprintf(names + off, sizeof(names) - off,
-                                            off ? ",%s" : "%s",
-                                            site->names[k].name);
+                    noff += (size_t)snprintf(names + noff, sizeof(names) - noff,
+                                             noff ? ",%s" : "%s",
+                                             site->names[k].name);
             if (!addrs[0]) snprintf(addrs, sizeof(addrs), "-");
             if (!names[0]) snprintf(names, sizeof(names), "-");
             buffer_printf(out,
@@ -529,6 +528,16 @@ int mf_admin_command(const char *line, int argc, char **argv, Buffer *out) {
                 char tmp[80];
                 fmt_addr(&site->listen[k], tmp, sizeof(tmp));
                 buffer_printf(out, "listen[%u]=%s\n", k, tmp);
+            }
+            for (k = 0; k < site->tls_listen_count; k++) {
+                char tmp[80];
+                fmt_addr(&site->tls_listen[k], tmp, sizeof(tmp));
+                buffer_printf(out, "tls_listen[%u]=%s\n", k, tmp);
+            }
+            for (k = 0; k < site->quic_listen_count; k++) {
+                char tmp[80];
+                fmt_addr(&site->quic_listen[k], tmp, sizeof(tmp));
+                buffer_printf(out, "quic_listen[%u]=%s\n", k, tmp);
             }
             for (k = 0; k < site->name_count; k++)
                 if (site->names[k].name[0])
@@ -592,11 +601,18 @@ int mf_admin_command(const char *line, int argc, char **argv, Buffer *out) {
             memcpy(client, row->client, sizeof(client));
             client[sizeof(client) - 1] = 0;
             ctl_conn_unlock(mf_ctl);
-            buffer_printf(out, "%u %u %s %u %llu %s %s\n", i,
-                          (unsigned)fd, site < cfg.site_count ? "" : "?",
-                          (unsigned)state,
-                          (unsigned long long)(now - opened),
-                          dl ? "set" : "-", client);
+            {
+                char sitebuf[16];
+                if (site < cfg.site_count)
+                    snprintf(sitebuf, sizeof(sitebuf), "%u", site);
+                else
+                    snprintf(sitebuf, sizeof(sitebuf), "?");
+                buffer_printf(out, "%u %u %s %u %llu %s %s\n", i,
+                              (unsigned)fd, sitebuf,
+                              (unsigned)state,
+                              (unsigned long long)(now - opened),
+                              dl ? "set" : "-", client);
+            }
         }
     } else if (!strcmp(word, "pause") || !strcmp(word, "resume") ||
                !strcmp(word, "enable") || !strcmp(word, "drain") ||
