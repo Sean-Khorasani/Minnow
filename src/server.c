@@ -6907,12 +6907,8 @@ static QuicH3Req *quic_h3_req_find(QuicHs *hs, uint64_t stream_id) {
     return NULL;
 }
 
-static void quic_h3_req_unlink_free(QuicH3Req *r) {
-    QuicHs *hs;
-    QuicH3Req **pp;
-    if (!r || r->freeing) return;
-    r->freeing = 1;
-    hs = r->hs;
+static void quic_h3_req_destroy(QuicH3Req *r) {
+    if (!r) return;
     if (r->ep_done && r->fd >= 0) epoll_ctl(ep_fd, EPOLL_CTL_DEL, r->fd, NULL);
     r->ep_done = 0;
     if (r->backend) {
@@ -6932,22 +6928,44 @@ static void quic_h3_req_unlink_free(QuicH3Req *r) {
     buffer_free(&r->outbuf);
     buffer_free(&r->inbuf);
     free(r->req_arena);
-    if (hs) {
-        pp = &hs->h3_reqs;
-        while (*pp) {
-            if (*pp == r) {
-                *pp = r->next;
-                break;
-            }
-            pp = &(*pp)->next;
-        }
-    }
     free(r);
 }
 
+static void quic_h3_req_unlink_free(QuicH3Req *r) {
+    QuicHs *hs;
+    QuicH3Req **pp;
+    int found = 0;
+    if (!r || r->freeing) return;
+    r->freeing = 1;
+    hs = r->hs;
+    if (!hs) return;
+    pp = &hs->h3_reqs;
+    while (*pp) {
+        if (*pp == r) {
+            *pp = r->next;
+            found = 1;
+            break;
+        }
+        pp = &(*pp)->next;
+    }
+    if (!found) return;
+    r->hs = NULL;
+    quic_h3_req_destroy(r);
+}
+
 static void quic_h3_req_free_all(QuicHs *hs) {
-    while (hs && hs->h3_reqs)
-        quic_h3_req_unlink_free(hs->h3_reqs);
+    QuicH3Req *r;
+    if (!hs) return;
+    r = hs->h3_reqs;
+    hs->h3_reqs = NULL;
+    while (r) {
+        QuicH3Req *next = r->next;
+        r->next = NULL;
+        r->freeing = 1;
+        r->hs = NULL;
+        quic_h3_req_destroy(r);
+        r = next;
+    }
 }
 
 static void quic_h3_req_ep_update(QuicH3Req *r) {
