@@ -251,6 +251,7 @@ static void build_huffman(const uint32_t *freq_in, int n, int max_bits,
     uint32_t weight[576];
     int i, heap_size, max_depth = 0, nonzero = 0, first_nz = -1, second_nz = -1;
 
+    if (n < 2) { *n_codes = 0; return; }
     for (i = 0; i < n; i++) {
         freq[i] = freq_in[i];
         lens[i] = 0;
