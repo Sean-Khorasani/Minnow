@@ -14,7 +14,7 @@ Unlike a single best-case throughput number, this matrix exercises:
 
 Requires `ab` for the matrix; nginx/Caddy/wrk sections skip cleanly when the
 binary is absent. Usage:
-  python3 test/bench_matrix.py ./webserver [--requests N] [--rounds R]
+  python3 test/bench_matrix.py ./minnow [--requests N] [--rounds R]
       [--workers-sweep 1,2] [--wrk-duration D] [--json FILE] [--quick]
 """
 import argparse
@@ -776,7 +776,7 @@ def run_compare(ws, root, tmp, args):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument('binary', nargs='?', default='./webserver')
+    ap.add_argument('binary', nargs='?', default='./minnow')
     ap.add_argument('--requests', type=int, default=15000)
     ap.add_argument('--rounds', type=int, default=3)
     ap.add_argument('--compare-rounds', type=int, default=2)
@@ -795,7 +795,7 @@ def main():
         args.wrk_duration = min(args.wrk_duration, 1.0)
     ws = os.path.abspath(args.binary)
     if not os.path.isfile(ws):
-        print('missing webserver: ' + args.binary)
+        print('missing minnow: ' + args.binary)
         return 2
     if not shutil.which('ab'):
         print('MATRIX-SKIP ab is not installed')
