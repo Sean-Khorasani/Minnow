@@ -567,19 +567,19 @@ and writes zip archives:
 ```text
 release/
 ├── linux-x86_64/
-│   ├── minnow-0.1-linux-x86_64-mbedtls-3.6.5-static/
+│   ├── minnow-0.2-linux-x86_64-mbedtls-3.6.5-static/
 │   │   ├── minnow        # stripped, fully static executable
 │   │   ├── minnow.conf
 │   │   ├── README.md
 │   │   └── SHA256SUMS
-│   ├── minnow-0.1-linux-x86_64-openssl-3.0.13-dynamic/
-│   ├── minnow-0.1-linux-x86_64-openssl-4.1.1-dynamic/
-│   └── minnow-0.1-linux-x86_64-openssl-4.1.1-zlib-dynamic/
+│   ├── minnow-0.2-linux-x86_64-openssl-3.0.13-dynamic/
+│   ├── minnow-0.2-linux-x86_64-openssl-4.1.1-dynamic/
+│   └── minnow-0.2-linux-x86_64-openssl-4.1.1-zlib-dynamic/
 ├── bundles/
-│   ├── minnow-0.1-static-site-linux-x86_64/
-│   ├── minnow-0.1-web-app-linux-x86_64/
-│   ├── minnow-0.1-api-gateway-linux-x86_64/
-│   └── minnow-0.1-reverse-proxy-linux-x86_64/
+│   ├── minnow-0.2-static-site-linux-x86_64/
+│   ├── minnow-0.2-web-app-linux-x86_64/
+│   ├── minnow-0.2-api-gateway-linux-x86_64/
+│   └── minnow-0.2-reverse-proxy-linux-x86_64/
 ├── *.zip                  # one archive per variant and per bundle
 ├── SHA256SUMS
 └── README.md
