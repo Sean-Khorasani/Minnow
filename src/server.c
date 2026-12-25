@@ -41,6 +41,7 @@
 #include <sys/epoll.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/uio.h>
 #include <time.h>
 #ifdef __linux__
 #include <sys/sendfile.h>
@@ -120,6 +121,9 @@ struct Conn {
     int be_ep_done;        /* be_fd registered with epoll? */
     uint64_t file_off;     /* file offset for streamed entries */
     uint64_t file_rem;     /* file body octets still to stream */
+    const unsigned char *mem_body; /* zero-copy cached body for writev */
+    size_t mem_body_len;
+    size_t mem_body_off;
     int sent_100_continue; /* interim 100 Continue already sent for request */
     uint64_t deadline;      /* ms, 0 = none */
     Conn *dl_next;
@@ -817,6 +821,10 @@ static void conn_update(Conn *c) {
     struct epoll_event ev;
     uint32_t events = EPOLLERR | EPOLLHUP;
     if (c->closing || c->fake) return;
+    /* Apply configured response transforms before any eager flush; this also
+     * covers static responses queued inside serve_static() (which calls us
+     * before dispatch_request returns). */
+    if (c->state == 2 && !c->gw_resp_filtered) gateway_filter_response(c);
     if (c->is_h2) { h2_conn_update(c); return; }
     /* Eager write pump: try the nonblocking flush immediately from the event
      * that produced the response. Only fall back to EPOLLOUT when the socket
@@ -880,6 +888,7 @@ static void conn_update(Conn *c) {
                 events |= EPOLLOUT;
         } else {
             int pending = c->out.len != 0 || c->sp_pending > 0 ||
+                          (c->mem_body && c->mem_body_off < c->mem_body_len) ||
                           (c->entry && !c->entry->data && c->file_rem > 0 &&
                            !c->uring_inflight);
             events = pending ? EPOLLOUT : EPOLLIN;
@@ -1716,10 +1725,18 @@ static int serve_static(Conn *c) {
         buffer_puts(&c->out, c->req.keep_alive ? "Connection: keep-alive\r\n\r\n"
                                                : "Connection: close\r\n\r\n");
         if (entry->data) {
-            if (!is_head)
-                buffer_append(&c->out, entry->data, entry->stat.size);
-            else
+            if (is_head) {
                 c->file_off = entry->stat.size;
+            } else if (!c->is_h2 && !c->tls && entry->stat.size >= 4096 &&
+                       c->site->resp_body_replace_count == 0) {
+                /* Keep the cached body in place and send it with writev()
+                 * alongside the small header buffer (no per-request copy). */
+                c->mem_body = entry->data;
+                c->mem_body_len = (size_t)entry->stat.size;
+                c->mem_body_off = 0;
+            } else {
+                buffer_append(&c->out, entry->data, entry->stat.size);
+            }
         } else {
             if (is_head) {
                 c->file_off = entry->stat.size;
@@ -2498,6 +2515,9 @@ static void h2_reset_conn_request(Conn *c, int log_and_stat) {
     c->ctl_bytes = 0;
     c->file_off = 0;
     c->file_rem = 0;
+    c->mem_body = NULL;
+    c->mem_body_len = 0;
+    c->mem_body_off = 0;
     c->early.len = 0;
     c->in.len = 0;
     memset(&c->req, 0, sizeof(c->req));
@@ -4203,7 +4223,9 @@ static void finish_request(Conn *c) {
     memset(&c->req, 0, sizeof(c->req));
     c->file_off = 0;
     c->file_rem = 0;
-    c->file_rem = 0;
+    c->mem_body = NULL;
+    c->mem_body_len = 0;
+    c->mem_body_off = 0;
 
     /* Drop the served request from the input buffer, keeping any pipelined
      * remainder for the next parse. */
@@ -4730,6 +4752,57 @@ static void handle_write_body(Conn *c) {
                 conn_update(c);
                 return;
             }
+            finish_request(c);
+            return;
+        }
+        if (c->state == 2 && !c->tls && c->mem_body) {
+            /* Header + cached body via writev, avoiding a 1 KiB+ memcpy. */
+            for (;;) {
+                struct iovec iov[2];
+                int iovcnt = 0;
+                ssize_t w;
+                if (!c->out.len && c->mem_body_off >= c->mem_body_len)
+                    break;
+                if (c->out.len) {
+                    iov[iovcnt].iov_base = c->out.data;
+                    iov[iovcnt].iov_len = c->out.len;
+                    iovcnt++;
+                }
+                if (c->mem_body_off < c->mem_body_len) {
+                    iov[iovcnt].iov_base =
+                        (void *)(c->mem_body + c->mem_body_off);
+                    iov[iovcnt].iov_len = c->mem_body_len - c->mem_body_off;
+                    iovcnt++;
+                }
+                w = writev(c->fd, iov, iovcnt);
+                if (w > 0) {
+                    size_t uw = (size_t)w;
+                    if (c->out.len) {
+                        if (uw < c->out.len) {
+                            memmove(c->out.data, c->out.data + uw,
+                                    c->out.len - uw);
+                            c->out.len -= uw;
+                            uw = 0;
+                        } else {
+                            uw -= c->out.len;
+                            c->out.len = 0;
+                            if (c->out.data) c->out.data[0] = 0;
+                        }
+                    }
+                    if (uw) c->mem_body_off += uw;
+                    continue;
+                }
+                if (w < 0 && errno == EINTR) continue;
+                if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                    conn_update(c);
+                    return;
+                }
+                conn_close(c);
+                return;
+            }
+            c->mem_body = NULL;
+            c->mem_body_len = 0;
+            c->mem_body_off = 0;
             finish_request(c);
             return;
         }
