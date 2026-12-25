@@ -1393,6 +1393,21 @@ if "$WS" --version >"$TMP/cli_version.out" 2>&1 && grep -q '^minnow .*TLS:' "$TM
 else
     bad "CLI --version reports version and TLS backend"
 fi
+if "$WS" -t -c "$DIR/minnow.conf" >"$TMP/cli_testcfg.out" 2>&1 && grep -q 'test is successful' "$TMP/cli_testcfg.out"; then
+    ok "CLI -t validates configuration and TLS material"
+else
+    bad "CLI -t validates configuration and TLS material ($(cat "$TMP/cli_testcfg.out" 2>/dev/null | head -1))"
+fi
+if "$WS" -t -c /nonexistent-minnow.conf >/dev/null 2>&1; then
+    bad "CLI -t rejects invalid configuration"
+else
+    ok "CLI -t rejects invalid configuration"
+fi
+if "$WS" -T -c "$DIR/minnow.conf" >"$TMP/cli_dumpcfg.out" 2>&1 && grep -q '^workers ' "$TMP/cli_dumpcfg.out" && grep -q '^server {' "$TMP/cli_dumpcfg.out"; then
+    ok "CLI -T dumps effective configuration"
+else
+    bad "CLI -T dumps effective configuration"
+fi
 if "$WS" --no-such-option >/dev/null 2>"$TMP/cli_bad.err"; then
     bad "CLI unknown option rejected"
 else
