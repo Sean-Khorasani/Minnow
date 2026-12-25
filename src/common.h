@@ -245,6 +245,11 @@ typedef struct {
     int admin_listen;              /* runtime control: 1 enabled (default) */
     char admin_path[MF_PATH_LEN]; /* "" = default /tmp/mfws-admin-<uid>.sock */
     char log_file[MF_PATH_LEN];   /* "" = stderr; O_APPEND log destination */
+    char run_user[MF_NAME_LEN];   /* optional worker uid/name */
+    char run_group[MF_NAME_LEN];  /* optional worker gid/name */
+    char chroot_dir[MF_PATH_LEN]; /* optional worker chroot jail */
+    char pid_file[MF_PATH_LEN];   /* optional master pid file */
+    int run_user_line, run_group_line, chroot_line, pid_file_line;
     Site sites[MF_MAX_SITES];
     unsigned site_count;
     unsigned site_implicit;      /* flat file: sites[] is one implicit site */
@@ -252,6 +257,9 @@ typedef struct {
 
 void config_defaults(Config *cfg);
 int config_load(const char *path, Config *cfg, char *error, size_t error_len);
+/* Best-effort systemd sd_notify() datagram ("READY=1", "STOPPING=1", ...)
+ * to $NOTIFY_SOCKET (no-op when unset; handles @abstract sockets). */
+void mf_notify(const char *state);
 Route *config_route(const Site *site, const char *path);
 int address_parse(const char *text, Address *address);
 int address_equal(const Address *a, const Address *b);
