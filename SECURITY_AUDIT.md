@@ -31,6 +31,15 @@ TLS/QUIC, config handling or request dispatch.
 - [x] Fuzz-lite harness (`test/fuzz_lite.c`, `make fuzz`) runs random and
       seed-mutated inputs through HTTP/1, HPACK, HTTP/2, QPACK, HTTP/3, QUIC
       codecs and recovery under ASan/UBSan.
+- [x] Performance fast paths keep safety boundaries: cache hinted lookup
+      validates cache non-null, hint within the cache entry array, `!orphan`,
+      exact path and revalidation deadline; response templates only hit when
+      entry/data/path-hash/etag match, keep-alive plaintext GET, no transform
+      or early-hints, and patch only the 16-byte request ID; `fake` H3 Conn is
+      excluded from template/mem_body paths; write pump has a reentrancy guard
+      and fast-send offset path; gateway in-place response rewrite recomputes
+      body source after `buffer_reserve` (fuzz-lite caught/fixed a realloc
+      UAF).
 - [x] Performance code carries no new unbounded allocation: slab/pool
       allocators validate sizes/alignment and overflow, aligned calloc
       rejects non-power-of-two alignments, io_uring rings are bounded
@@ -170,6 +179,10 @@ TLS/QUIC, config handling or request dispatch.
 - [x] Property-based testing with Hypothesis (`test/test_properties.py`).
 - [x] HTTP/2 conformance via h2spec (`test/conformance_probe.py`:
       145/145 passed, 0 failed).
+- [x] Final QA run after performance changes: 13 passed, 0 failed, 0 skipped
+      (with AFL++ on PATH), including perf-suite, fuzz-lite/libFuzzer/AFL++,
+      Hypothesis, h2spec, Valgrind, ASan/UBSan, zero-warning Clang analyzer
+      and OSV dependency scan.
 - [x] Memory leak / benchmark regression gates: `test/bench_regression.py`
       against `test/bench_baseline.json`; comparison script against nginx and
       optional Caddy (`test/compare_probe.py`).
