@@ -1544,6 +1544,26 @@ else
     bad "io_uring wrapper unit test compiles warning-free ($(cat $TMP/test_uring_build.log | head -3))"
 fi
 
+# API gateway unit groups (SHA-256/HMAC, auth, rate limit, signing, transforms).
+if "${CC:-cc}" -O2 -Wall -Wextra -Isrc \
+    test/test_gateway.c src/gateway.c src/sha256.c src/util.c \
+    -o "$TMP/test_gateway" >$TMP/test_gateway_build.log 2>&1 && \
+   "$TMP/test_gateway" >$TMP/test_gateway.out 2>$TMP/test_gateway.err; then
+    ok "gateway unit test compiles warning-free"
+    for grp in gateway-sha256-hmac gateway-api-key-auth gateway-rate-limit \
+               gateway-request-signing gateway-request-transform \
+               gateway-response-transform; do
+        if grep -q "UNIT-PASS $grp" "$TMP/test_gateway.out"; then
+            ok "gateway unit group $grp"
+        else
+            bad "gateway unit group $grp"
+        fi
+    done
+else
+    bad "gateway unit test compiles/runs warning-free ($(head -3 $TMP/test_gateway_build.log $TMP/test_gateway.err 2>/dev/null))"
+    for grp in 1 2 3 4 5 6; do bad "gateway unit group #$grp (failed)"; done
+fi
+
 # QUIC RFC 9002 loss detection / recovery + CUBIC unit groups.
 if "${CC:-cc}" -O2 -Wall -Wextra -Isrc \
     test/test_quic_recovery.c src/quic_recovery.c \
@@ -2259,6 +2279,35 @@ if [ "$ECH_PASSES" -lt 2 ]; then
     bad "ech_probe emitted too few passing checks ($ECH_PASSES)"
 fi
 fuser -k 18184/tcp 18185/tcp >/dev/null 2>&1 || true
+
+# --- API gateway (auth, rate limit, signing, transformations) -------------
+echo
+echo "--- API gateway ---"
+GW_RC=0
+GW_OUT=$(python3 test/gateway_probe.py "$WS" 2>$TMP/gw.err) || GW_RC=$?
+GW_PASSES=0
+GW_FAILS=0
+while IFS= read -r qline; do
+    case "$qline" in
+        GW-PASS\ *)
+            ok "gateway: ${qline#GW-PASS }"
+            GW_PASSES=$((GW_PASSES + 1))
+            ;;
+        GW-FAIL\ *)
+            bad "gateway: ${qline#GW-FAIL }"
+            GW_FAILS=$((GW_FAILS + 1))
+            ;;
+    esac
+done <<EOF
+$GW_OUT
+EOF
+if [ "$GW_RC" -ne 0 ] && [ "$GW_FAILS" -eq 0 ]; then
+    bad "gateway_probe exited rc=$GW_RC ($(head -2 $TMP/gw.err))"
+fi
+if [ "$GW_PASSES" -lt 40 ]; then
+    bad "gateway_probe emitted too few passing checks ($GW_PASSES)"
+fi
+fuser -k 18190/tcp 18191/tcp 18192/tcp 18193/tcp 18194/tcp >/dev/null 2>&1 || true
 
 # --- HTTP->HTTPS redirect (config directive 'redirect') ------------------
 echo
