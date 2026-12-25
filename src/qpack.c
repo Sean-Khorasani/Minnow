@@ -665,7 +665,29 @@ int qpack_encode_insert_count_increment(Buffer *out, uint64_t increment) {
     return qp_append_int(out, 0x00u, 6, increment);
 }
 
-/* ---------- literal-only encoder ---------- */
+/* ---------- dynamic encoder ---------- */
+
+#define QPACK_ENC_MAX_CAPACITY  (64u * 1024u)
+#define QPACK_ENC_TABLE_LIMIT   4096u
+#define QPACK_ENC_BLOCKED_MAX   16u
+#define QPACK_ENC_PENDING_MAX   32u
+#define QPACK_ENC_PENDING_INS   32u
+
+enum { QPA_STATIC = 0, QPA_DYN_INDEX, QPA_LIT_SNAME, QPA_LIT_LNAME };
+
+typedef struct {
+    int kind;
+    uint64_t val;
+    int no_index;
+} QpackAction;
+
+typedef struct QpackPending {
+    struct QpackPending *next;
+    uint64_t stream_id;
+    uint64_t req_ic;
+    uint64_t *abs;
+    size_t nabs;
+} QpackPending;
 
 void qpack_encoder_init(QpackEncoder *enc) {
     if (!enc) return;
@@ -673,64 +695,467 @@ void qpack_encoder_init(QpackEncoder *enc) {
 }
 
 void qpack_encoder_destroy(QpackEncoder *enc) {
+    size_t i;
+    QpackPending *p;
     if (!enc) return;
+    for (i = 0; i < enc->count; i++) qp_entry_free(&enc->entries[i]);
+    free(enc->entries);
+    free(enc->refs);
+    p = (QpackPending *)enc->pending;
+    while (p) {
+        QpackPending *next = p->next;
+        free(p->abs);
+        free(p);
+        p = next;
+    }
     buffer_free(&enc->dec_pending);
+    buffer_free(&enc->stream);
     memset(enc, 0, sizeof(*enc));
 }
 
-int qpack_encode_section(QpackEncoder *enc, Buffer *out,
-                         const HpackField *fields, size_t count,
-                         int use_huffman) {
-    size_t i;
-    if (!enc || enc->failed || !out || (!fields && count)) return -1;
-    /* Required Insert Count = 0; Base = 0 (sign 0, delta 0). */
-    if (qp_append_int(out, 0, 8, 0) != 0) return -1;
-    if (qp_append_int(out, 0, 7, 0) != 0) return -1;
-    for (i = 0; i < count; i++) {
-        const HpackField *f = &fields[i];
-        size_t nl = f->name ? f->name_len : 0;
-        size_t vl = f->value ? f->value_len : 0;
-        int exact = qpack_static_find(f->name, nl, f->value, vl);
-        if (exact >= 0) {
-            /* Indexed Field Line, static table: 1 T Index(6+). */
-            if (qp_append_int(out, 0xc0u, 6, (uint64_t)exact) != 0)
-                return -1;
-            continue;
+static void qp_enc_evict_oldest(QpackEncoder *enc) {
+    if (!enc || enc->count == 0) return;
+    enc->size -= enc->entries[0].size;
+    qp_entry_free(&enc->entries[0]);
+    enc->count--;
+    if (enc->count) {
+        memmove(enc->entries, enc->entries + 1,
+                enc->count * sizeof(*enc->entries));
+        if (enc->refs)
+            memmove(enc->refs, enc->refs + 1,
+                    enc->count * sizeof(*enc->refs));
+    }
+    if (enc->refs) enc->refs[enc->count] = 0;
+}
+
+static uint64_t qp_enc_oldest_abs(const QpackEncoder *enc) {
+    return enc->insert_count - (uint64_t)enc->count;
+}
+
+static int qp_enc_stream_pending(const QpackEncoder *enc, uint64_t stream_id) {
+    const QpackPending *p = (const QpackPending *)enc->pending;
+    while (p) {
+        if (p->stream_id == stream_id) return 1;
+        p = p->next;
+    }
+    return 0;
+}
+
+static size_t qp_enc_blocked_streams(const QpackEncoder *enc) {
+    const QpackPending *p = (const QpackPending *)enc->pending;
+    uint64_t ids[QPACK_ENC_PENDING_MAX];
+    size_t nids = 0;
+    while (p) {
+        if (p->req_ic > enc->known_received) {
+            size_t j;
+            int seen = 0;
+            for (j = 0; j < nids; j++)
+                if (ids[j] == p->stream_id) { seen = 1; break; }
+            if (!seen && nids < QPACK_ENC_PENDING_MAX) ids[nids++] = p->stream_id;
         }
-        {
-            int nidx = qpack_static_find_name(f->name, nl);
-            if (nidx >= 0) {
-                /* Literal Field Line with Name Reference:
-                 * 01 N T NameIdx(4+) ValueString */
-                uint8_t hb = (uint8_t)(0x40u | 0x10u |
-                                       (f->no_index ? 0x20u : 0));
-                if (qp_append_int(out, hb, 4, (uint64_t)nidx) != 0)
-                    return -1;
-                if (hpack_encode_str_nbits(out, 0, 8, f->value, vl,
-                                           use_huffman) != 0)
-                    return -1;
-            } else {
-                /* Literal Field Line with Literal Name:
-                 * 001 N H NameLen(3+) Name ValueString */
-                uint8_t hb = (uint8_t)(0x20u | (f->no_index ? 0x10u : 0));
-                if (hpack_encode_str_nbits(out, hb, 4, f->name, nl,
-                                           use_huffman) != 0)
-                    return -1;
-                if (hpack_encode_str_nbits(out, 0, 8, f->value, vl,
-                                           use_huffman) != 0)
-                    return -1;
-            }
+        p = p->next;
+    }
+    return nids;
+}
+
+static int qp_enc_can_block(const QpackEncoder *enc, uint64_t stream_id) {
+    uint64_t limit;
+    if (!enc || stream_id == QPACK_NO_STREAM) return 0;
+    if (enc->peer_blocked_streams == 0) return 0;
+    if (enc->pending_count >= QPACK_ENC_PENDING_MAX) return 0;
+    if (qp_enc_stream_pending(enc, stream_id)) return 1;
+    limit = enc->peer_blocked_streams;
+    if (limit > QPACK_ENC_BLOCKED_MAX) limit = QPACK_ENC_BLOCKED_MAX;
+    return qp_enc_blocked_streams(enc) < limit;
+}
+
+static void qp_enc_ref_inc(QpackEncoder *enc, uint64_t abs) {
+    uint64_t first;
+    size_t idx;
+    if (!enc || enc->count == 0 || !enc->refs) return;
+    first = enc->insert_count - (uint64_t)enc->count;
+    if (abs < first || abs >= enc->insert_count) return;
+    idx = (size_t)(abs - first);
+    if (idx < enc->count && enc->refs[idx] != UINT16_MAX) enc->refs[idx]++;
+}
+
+static void qp_enc_ref_dec(QpackEncoder *enc, uint64_t abs) {
+    uint64_t first;
+    size_t idx;
+    if (!enc || enc->count == 0 || !enc->refs) return;
+    first = enc->insert_count - (uint64_t)enc->count;
+    if (abs < first || abs >= enc->insert_count) return;
+    idx = (size_t)(abs - first);
+    if (idx < enc->count && enc->refs[idx] > 0) enc->refs[idx]--;
+}
+
+static void qp_enc_drop_record(QpackEncoder *enc, QpackPending **link) {
+    QpackPending *rec = *link;
+    size_t i;
+    if (!rec) return;
+    *link = rec->next;
+    for (i = 0; i < rec->nabs; i++) qp_enc_ref_dec(enc, rec->abs[i]);
+    free(rec->abs);
+    free(rec);
+    if (enc->pending_count) enc->pending_count--;
+}
+
+static QpackPending *qp_enc_add_pending(QpackEncoder *enc,
+                                        uint64_t stream_id, uint64_t req_ic,
+                                        const uint64_t *abs, size_t nabs) {
+    QpackPending *rec = calloc(1, sizeof(*rec));
+    size_t i;
+    if (!rec) return NULL;
+    if (nabs) {
+        rec->abs = malloc(nabs * sizeof(*rec->abs));
+        if (!rec->abs) { free(rec); return NULL; }
+        memcpy(rec->abs, abs, nabs * sizeof(*rec->abs));
+    }
+    rec->stream_id = stream_id;
+    rec->req_ic = req_ic;
+    rec->nabs = nabs;
+    if (!enc->pending) {
+        enc->pending = rec;
+    } else {
+        QpackPending *p = (QpackPending *)enc->pending;
+        while (p->next) p = p->next;
+        p->next = rec;
+    }
+    enc->pending_count++;
+    for (i = 0; i < nabs; i++) qp_enc_ref_inc(enc, abs[i]);
+    return rec;
+}
+
+int qpack_encoder_set_peer_settings(QpackEncoder *enc, uint64_t max_capacity,
+                                    uint64_t blocked_streams) {
+    uint64_t maxc;
+    size_t target;
+    if (!enc || enc->failed) return -1;
+    maxc = max_capacity > QPACK_ENC_MAX_CAPACITY
+               ? QPACK_ENC_MAX_CAPACITY : max_capacity;
+    enc->max_capacity = maxc;
+    enc->peer_blocked_streams = blocked_streams > QPACK_ENC_BLOCKED_MAX
+                                    ? QPACK_ENC_BLOCKED_MAX : blocked_streams;
+    target = (size_t)maxc;
+    if (target > QPACK_ENC_TABLE_LIMIT) target = QPACK_ENC_TABLE_LIMIT;
+    if (target < 32) target = 0;
+    if (target != enc->capacity) {
+        uint8_t hdr[16];
+        int n;
+        while (enc->count && enc->size > target) {
+            if (enc->refs && enc->refs[0] > 0) break;
+            qp_enc_evict_oldest(enc);
+        }
+        if (enc->size > target) target = enc->size;
+        n = hpack_encode_int(hdr, sizeof(hdr), 0x20u, 5, target);
+        if (n < 0 || buffer_append(&enc->stream, hdr, (size_t)n) != 0) {
+            enc->failed = 1;
+            return -1;
+        }
+        enc->capacity = target;
+    }
+    return 0;
+}
+
+int qpack_encoder_take_stream(QpackEncoder *enc, Buffer *out) {
+    if (!enc || !out) return -1;
+    if (enc->stream.len) {
+        if (buffer_append(out, enc->stream.data ? enc->stream.data : "",
+                          enc->stream.len) != 0)
+            return -1;
+        enc->stream.len = 0;
+        if (enc->stream.data) enc->stream.data[0] = 0;
+    }
+    return 0;
+}
+
+static int qp_refs_contains(const uint64_t *refs, size_t n, uint64_t abs) {
+    size_t i;
+    for (i = 0; i < n; i++)
+        if (refs[i] == abs) return 1;
+    return 0;
+}
+
+/* Insert (name,value) into the encoder dynamic table if capacity and
+ * eviction rules allow. Emits the encoder-stream instruction. Returns 1 when
+ * inserted (*abs_out set), 0 when skipped, -1 on fatal failure. */
+static int qp_enc_insert(QpackEncoder *enc, const char *name, size_t nlen,
+                         const char *value, size_t vlen, int use_huffman,
+                         const uint64_t *cur_refs, size_t cur_nrefs,
+                         uint64_t *abs_out) {
+    size_t esize, need;
+    int sidx, n;
+    uint8_t hdr[16];
+    Buffer ins = {0};
+    char *nc, *vc;
+
+    if (!enc || enc->capacity < 32 || enc->failed) return 0;
+    if (!name || nlen == 0) return 0;
+    if (nlen > SIZE_MAX - vlen - 32) return 0;
+    esize = nlen + vlen + 32;
+    if (esize > enc->capacity) return 0;
+    if (enc->insert_count - enc->known_received >= QPACK_ENC_PENDING_INS)
+        return 0;
+    need = enc->size + esize;
+    while (need > enc->capacity) {
+        uint64_t oldest;
+        if (enc->count == 0) return 0;
+        oldest = qp_enc_oldest_abs(enc);
+        if (oldest >= enc->known_received) return 0;
+        if (enc->refs && enc->refs[0] != 0) return 0;
+        if (qp_refs_contains(cur_refs, cur_nrefs, oldest)) return 0;
+        need -= enc->entries[0].size;
+        qp_enc_evict_oldest(enc);
+    }
+    sidx = qpack_static_find_name(name, nlen);
+    if (sidx >= 0) {
+        n = hpack_encode_int(hdr, sizeof(hdr), 0xC0u, 6, (size_t)sidx);
+        if (n < 0 || buffer_append(&ins, hdr, (size_t)n) != 0 ||
+            hpack_encode_str_nbits(&ins, 0, 8, value, vlen,
+                                   use_huffman) != 0) {
+            buffer_free(&ins);
+            enc->failed = 1;
+            return -1;
+        }
+    } else {
+        if (hpack_encode_str_nbits(&ins, 0x40u, 6, name, nlen,
+                                   use_huffman) != 0 ||
+            hpack_encode_str_nbits(&ins, 0, 8, value, vlen,
+                                   use_huffman) != 0) {
+            buffer_free(&ins);
+            enc->failed = 1;
+            return -1;
+        }
+    }
+    nc = qp_dup(name, nlen);
+    vc = qp_dup(value ? value : "", vlen);
+    if (!nc || !vc) {
+        free(nc); free(vc); buffer_free(&ins);
+        enc->failed = 1;
+        return -1;
+    }
+    if (enc->count == enc->cap) {
+        size_t newcap = enc->cap ? enc->cap * 2 : 8;
+        QpackEntry *ne = realloc(enc->entries, newcap * sizeof(*ne));
+        uint16_t *nr;
+        if (!ne) {
+            free(nc); free(vc); buffer_free(&ins);
+            enc->failed = 1;
+            return -1;
+        }
+        enc->entries = ne;
+        nr = realloc(enc->refs, newcap * sizeof(*nr));
+        if (!nr) {
+            free(nc); free(vc); buffer_free(&ins);
+            enc->failed = 1;
+            return -1;
+        }
+        enc->refs = nr;
+        enc->cap = newcap;
+        enc->refs_cap = newcap;
+    }
+    if (ins.len && buffer_append(&enc->stream, ins.data ? ins.data : "",
+                                 ins.len) != 0) {
+        free(nc); free(vc); buffer_free(&ins);
+        enc->failed = 1;
+        return -1;
+    }
+    buffer_free(&ins);
+    enc->entries[enc->count].name = nc;
+    enc->entries[enc->count].name_len = nlen;
+    enc->entries[enc->count].value = vc;
+    enc->entries[enc->count].value_len = vlen;
+    enc->entries[enc->count].size = esize;
+    if (enc->refs) enc->refs[enc->count] = 0;
+    enc->count++;
+    enc->size += esize;
+    enc->insert_count++;
+    if (abs_out) *abs_out = enc->insert_count - 1;
+    return 1;
+}
+
+static int qp_enc_find_exact(const QpackEncoder *enc,
+                             const char *name, size_t nlen,
+                             const char *value, size_t vlen,
+                             uint64_t *abs_out) {
+    size_t i;
+    uint64_t first;
+    if (!enc || enc->count == 0) return 0;
+    first = enc->insert_count - (uint64_t)enc->count;
+    for (i = enc->count; i > 0; i--) {
+        const QpackEntry *e = &enc->entries[i - 1];
+        if (e->name_len == nlen && e->value_len == vlen &&
+            (nlen == 0 || memcmp(e->name, name, nlen) == 0) &&
+            (vlen == 0 || memcmp(e->value, value, vlen) == 0)) {
+            *abs_out = first + (uint64_t)(i - 1);
+            return 1;
         }
     }
     return 0;
 }
 
-/* Validate/drain decoder-stream instructions from the peer. */
+int qpack_encode_section_stream(QpackEncoder *enc, uint64_t stream_id,
+                                Buffer *out, const HpackField *fields,
+                                size_t count, int use_huffman) {
+    QpackAction *acts;
+    uint64_t *curr_refs = NULL;
+    size_t curr_nrefs = 0;
+    size_t i, max_entries;
+    uint64_t req_ic = 0;
+    int track_ok, block_ok, dyn_ok;
+    if (!enc || enc->failed || !out || (!fields && count)) return -1;
+    track_ok = enc->pending_count < QPACK_ENC_PENDING_MAX &&
+               stream_id != QPACK_NO_STREAM;
+    dyn_ok = track_ok && enc->capacity >= 32;
+    block_ok = track_ok && qp_enc_can_block(enc, stream_id);
+    acts = count ? calloc(count, sizeof(*acts)) : NULL;
+    if (count && !acts) return -1;
+    if (dyn_ok && count) {
+        curr_refs = malloc(count * sizeof(*curr_refs));
+        if (!curr_refs) { free(acts); return -1; }
+    }
+    for (i = 0; i < count; i++) {
+        const HpackField *f = &fields[i];
+        size_t nl = f->name ? f->name_len : 0;
+        size_t vl = f->value ? f->value_len : 0;
+        int exact, nidx;
+        uint64_t abs_idx = 0;
+        acts[i].no_index = f->no_index ? 1 : 0;
+        exact = qpack_static_find(f->name, nl, f->value, vl);
+        if (exact >= 0) {
+            acts[i].kind = QPA_STATIC;
+            acts[i].val = (uint64_t)exact;
+            continue;
+        }
+        nidx = qpack_static_find_name(f->name, nl);
+        if (dyn_ok && !f->no_index) {
+            if (qp_enc_find_exact(enc, f->name, nl, f->value ? f->value : "",
+                                  vl, &abs_idx)) {
+                if (abs_idx < enc->known_received || block_ok) {
+                    acts[i].kind = QPA_DYN_INDEX;
+                    acts[i].val = abs_idx;
+                    curr_refs[curr_nrefs++] = abs_idx;
+                    if (abs_idx + 1 > req_ic) req_ic = abs_idx + 1;
+                    continue;
+                }
+            } else if (nl && f->name) {
+                int ins = qp_enc_insert(enc, f->name, nl,
+                                        f->value ? f->value : "", vl,
+                                        use_huffman, curr_refs, curr_nrefs,
+                                        &abs_idx);
+                if (ins < 0) {
+                    free(curr_refs);
+                    free(acts);
+                    return -1;
+                }
+                if (ins > 0 &&
+                    (abs_idx < enc->known_received || block_ok)) {
+                    acts[i].kind = QPA_DYN_INDEX;
+                    acts[i].val = abs_idx;
+                    curr_refs[curr_nrefs++] = abs_idx;
+                    if (abs_idx + 1 > req_ic) req_ic = abs_idx + 1;
+                    continue;
+                }
+            }
+        }
+        if (nidx >= 0) {
+            acts[i].kind = QPA_LIT_SNAME;
+            acts[i].val = (uint64_t)nidx;
+        } else {
+            acts[i].kind = QPA_LIT_LNAME;
+        }
+    }
+    if (req_ic > 0) {
+        max_entries = (size_t)(enc->max_capacity / 32);
+        if (max_entries == 0) {
+            free(curr_refs); free(acts);
+            enc->failed = 1;
+            return -1;
+        }
+        {
+            uint64_t full_range = (uint64_t)max_entries * 2;
+            if (qp_append_int(out, 0, 8, (req_ic % full_range) + 1) != 0 ||
+                qp_append_int(out, 0, 7, 0) != 0) {
+                free(curr_refs); free(acts);
+                return -1;
+            }
+        }
+    } else if (qp_append_int(out, 0, 8, 0) != 0 ||
+               qp_append_int(out, 0, 7, 0) != 0) {
+        free(curr_refs); free(acts);
+        return -1;
+    }
+    for (i = 0; i < count; i++) {
+        const HpackField *f = &fields[i];
+        size_t nl = f->name ? f->name_len : 0;
+        size_t vl = f->value ? f->value_len : 0;
+        int r = -1;
+        switch (acts[i].kind) {
+        case QPA_STATIC:
+            r = qp_append_int(out, 0xC0u, 6, acts[i].val);
+            break;
+        case QPA_DYN_INDEX: {
+            uint64_t rel;
+            if (acts[i].val >= req_ic) { r = -1; break; }
+            rel = req_ic - 1 - acts[i].val;
+            r = qp_append_int(out, 0x80u, 6, rel);
+            break;
+        }
+        case QPA_LIT_SNAME: {
+            uint8_t hb = (uint8_t)(0x40u | 0x10u |
+                                   (acts[i].no_index ? 0x20u : 0));
+            if (qp_append_int(out, hb, 4, acts[i].val) == 0 &&
+                hpack_encode_str_nbits(out, 0, 8, f->value, vl,
+                                       use_huffman) == 0)
+                r = 0;
+            break;
+        }
+        case QPA_LIT_LNAME: {
+            uint8_t hb = (uint8_t)(0x20u |
+                                   (acts[i].no_index ? 0x10u : 0));
+            if (hpack_encode_str_nbits(out, hb, 4, f->name, nl,
+                                       use_huffman) == 0 &&
+                hpack_encode_str_nbits(out, 0, 8, f->value, vl,
+                                       use_huffman) == 0)
+                r = 0;
+            break;
+        }
+        }
+        if (r != 0) {
+            free(curr_refs); free(acts);
+            return -1;
+        }
+    }
+    if (curr_nrefs > 0) {
+        if (!qp_enc_add_pending(enc, stream_id, req_ic, curr_refs,
+                                curr_nrefs)) {
+            free(curr_refs); free(acts);
+            enc->failed = 1;
+            return -1;
+        }
+    }
+    free(curr_refs);
+    free(acts);
+    return 0;
+}
+
+int qpack_encode_section(QpackEncoder *enc, Buffer *out,
+                         const HpackField *fields, size_t count,
+                         int use_huffman) {
+    return qpack_encode_section_stream(enc, QPACK_NO_STREAM, out, fields,
+                                       count, use_huffman);
+}
+
+/* Validate/apply decoder-stream instructions from the peer. */
 int qpack_encoder_feed_decoder(QpackEncoder *enc,
                                const uint8_t *data, size_t len) {
     size_t pos = 0;
     if (!enc || (!data && len)) return -1;
     if (enc->failed) return -1;
+    if (len > 64u * 1024u || enc->dec_pending.len > 64u * 1024u - len) {
+        enc->failed = 1;
+        return -1;
+    }
     if (len && buffer_append(&enc->dec_pending, data, len)) {
         enc->failed = 1;
         return -1;
@@ -744,10 +1169,44 @@ int qpack_encoder_feed_decoder(QpackEncoder *enc,
                            enc->dec_pending.len, &p, prefix, &v);
         if (r == -2) break;
         if (r < 0) { enc->failed = 1; return -1; }
-        if ((b & 0xc0u) == 0x00u && v == 0) {
-            /* Insert Count Increment must be non-zero. */
-            enc->failed = 1;
-            return -1;
+        if ((b & 0x80u) != 0) {
+            QpackPending **pp = (QpackPending **)&enc->pending;
+            QpackPending *found = NULL;
+            QpackPending **found_link = NULL;
+            while (*pp) {
+                if ((*pp)->stream_id == v) {
+                    found = *pp;
+                    found_link = pp;
+                    break;
+                }
+                pp = &(*pp)->next;
+            }
+            if (!found) {
+                enc->failed = 1;
+                return -1;
+            }
+            if (found->req_ic > enc->known_received)
+                enc->known_received = found->req_ic;
+            qp_enc_drop_record(enc, found_link);
+            if (enc->known_received > enc->insert_count) {
+                enc->failed = 1;
+                return -1;
+            }
+        } else if ((b & 0xc0u) == 0x40u) {
+            QpackPending **pp = (QpackPending **)&enc->pending;
+            while (*pp) {
+                if ((*pp)->stream_id == v)
+                    qp_enc_drop_record(enc, pp);
+                else
+                    pp = &(*pp)->next;
+            }
+        } else {
+            if (v == 0 || enc->known_received > UINT64_MAX - v ||
+                enc->known_received + v > enc->insert_count) {
+                enc->failed = 1;
+                return -1;
+            }
+            enc->known_received += v;
         }
         pos = p;
     }
