@@ -76,6 +76,10 @@ TLS/QUIC, config handling or request dispatch.
       `src/tls_api.h`; no OpenSSL structs leak into protocol code.
 - [x] TLS 1.2/1.3 floors, cipher list, ALPN, SNI site selection and strict host
       checks enforced; unknown/mismatched SNI fails closed.
+- [x] QUIC TLS local transport parameters are owned by the TLS connection
+      object for the full handshake lifetime (OpenSSL retains the pointer);
+      stack-buffer lifetime bugs and ORIG_DCID mismatches are fixed and
+      covered by the QUIC TLS probe.
 - [x] RFC 8879 cert compression and ML-KEM/ML-DSA capabilities are probed at
       startup; unsupported directives fail closed (`--tls-features` reports
       capability flags).
