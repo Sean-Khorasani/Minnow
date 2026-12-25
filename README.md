@@ -7,14 +7,20 @@ FastCGI, Node/apps via HTTP reverse proxy or WebSocket tunnel, SSE streaming
 passthrough). Linux-first (epoll + sendfile), with `_WIN32` guards kept for a
 future Windows build.
 
-**Current Status**: Phases 1–7 complete. HTTP/1.1, HTTP/2 (static, byte ranges,
-conditional requests, proxy, FastCGI, SSE, large-file streaming, flow control,
-HPACK, RFC 8441 WebSocket tunnels), compression/dictionaries (Phase 5), QUIC v1
-+ HTTP/3 + QPACK + QUIC DATAGRAM + WebTransport draft-17 (Phase 6) and
-ECH/HPKE, fuzz-lite hardening, security audit and performance optimizations
-(Phase 7) are implemented with TLS 1.2/1.3, post-quantum cryptography and
-backend offloading. Capability-gated features require an OpenSSL backend with
-the corresponding native support (see `--tls-features` and the sections below).
+**Current Status**: Phases 1–7 complete plus API gateway and QA hardening.
+HTTP/1.1, HTTP/2 (static, byte ranges, conditional requests, proxy, FastCGI,
+SSE, large-file streaming, flow control, HPACK, RFC 8441 WebSocket tunnels),
+compression/dictionaries (Phase 5), QUIC v1 + HTTP/3 + QPACK + QUIC DATAGRAM +
+WebTransport draft-17 (Phase 6), ECH/HPKE, security audit and performance
+optimizations (Phase 7), API gateway features (API key auth, per-IP/API-key/
+client rate limiting, HMAC-SHA256 request signing, request/response
+transformations) and a comprehensive QA suite (libFuzzer/AFL++ targets,
+Hypothesis property tests, h2spec conformance, Valgrind/ASan, Clang Static
+Analyzer/Coverity hook, OSV dependency scan, benchmark regression and
+nginx/Caddy comparison) are implemented with TLS 1.2/1.3, post-quantum
+cryptography and backend offloading. Capability-gated features require an
+OpenSSL backend with the corresponding native support (see `--tls-features`
+and the sections below).
 
 ## Build
 
@@ -25,21 +31,28 @@ the corresponding native support (see `--tls-features` and the sections below).
     make test                   # full suite (needs node + python3 + openssl CLI)
     make test-pq                # ML-KEM known-answer tests (NIST ACVP subset)
     make test-dsa               # ML-DSA known-answer tests (NIST ACVP subset)
-    make test-codecs            # codec/allocator/io_uring/SIMD unit tests
+    make test-codecs            # codec/allocator/SIMD/gateway unit tests
     make fuzz                   # deterministic ASan/UBSan fuzz-lite harness
+    make fuzz-libfuzzer         # clang libFuzzer target (FUZZ_SECONDS=10)
+    make fuzz-afl               # AFL++ target (needs afl-clang-fast)
+    make analyze                # Clang Static Analyzer (+ Coverity hook)
+    make bench                  # bench_probe metrics (size/RSS/throughput)
+    make compare                # nginx/Caddy comparison via ab
+    make test-qa                # full QA suite (fuzz/property/h2spec/ASan/...)
     make run                    # build and run with ./webserver.conf
     make clean
 
 The default build vendors mbedTLS with a minimal server-only profile (TLS 1.2
 + 1.3, AEAD suites, classical + patched ML-KEM groups) and links it statically
-(945,112 B unstripped / 825,520 B stripped after Phase 7, no shared TLS
-libraries). `TLS_BACKEND=openssl` drops the vendored archive and links OpenSSL
-dynamically (measured with OpenSSL 4.1.1 after Phase 7: 383,672 B unstripped /
-346,272 B stripped; single-worker idle RSS ~14.8 MiB) plus `libssl`/`libcrypto`;
-verified against system OpenSSL 3.0.13 and OpenSSL 4.1.1 via `OPENSSL_PREFIX`.
-Both builds implement the same `src/tls_api.h` contract and pass the same test
-suite (capability-gated QUIC/ECH/0-RTT features fail closed on older backends).
-`--tls-features` prints the backend capability string, for example
+(979,488 B unstripped / 858,288 B stripped after the API gateway work, no
+shared TLS libraries). `TLS_BACKEND=openssl` drops the vendored archive and
+links OpenSSL dynamically (measured with OpenSSL 4.1.1: 413,992 B unstripped /
+374,944 B stripped; single-worker idle RSS ~15.2 MiB / 15,512 KiB) plus
+`libssl`/`libcrypto`; verified against system OpenSSL 3.0.13 and OpenSSL 4.1.1
+via `OPENSSL_PREFIX`. Both builds implement the same `src/tls_api.h` contract
+and pass the same test suite (capability-gated QUIC/ECH/0-RTT features fail
+closed on older backends). `--tls-features` prints the backend capability
+string, for example
 `backend=OpenSSL cert_compression_zlib=0 mldsa=1 quic_tls=1 early_data=1 ech=1`.
 Switching `TLS_BACKEND` (or `OPENSSL_PREFIX`) always rebuilds/relinks
 (`make TLS_BACKEND=...`).
@@ -727,6 +740,131 @@ and OpenSSL 3.0.13 fail closed.
     host falls back to AVX2/SSE2 (AVX-512 execution is pending AVX-512
     hardware).
 
+### QA suite: fuzzing, conformance, property tests, leaks & comparison
+
+`make test-qa` runs `test/run_qa.sh` (or invoke each target separately):
+
+- **Unit/codec suite**: `make test-codecs` — 99 `UNIT-PASS` checks including
+  gateway SHA-256/HMAC vectors, API auth, token-bucket rate limits, signature
+  validation and request/response transforms (`test/test_gateway.c`).
+- **Fuzzing**: `make fuzz` (deterministic seed-mutating fuzz-lite across HTTP/1,
+  HPACK, HTTP/2, QPACK, HTTP/3, QUIC, recovery and gateway, ASan/UBSan),
+  `make fuzz-libfuzzer` (real clang libFuzzer target `test/fuzz_target.c`),
+  and `make fuzz-afl` (AFL++ `afl-clang-fast` target with persistent stdin
+  loop; auto-skipped by `run_qa.sh` when AFL++ is not installed).
+- **Property-based testing**: `test/test_properties.py` uses Hypothesis to
+  generate percent-encoded paths/files, traversal patterns, HTTP methods/
+  header combinations and HMAC-signing requests, asserting round-trip
+  serving, path safety, response framing and signature tamper rejection.
+- **Conformance**: `test/conformance_probe.py` runs `h2spec` against an h2c
+  prior-knowledge listener (latest run: **145/145 passed, 0 skipped, 0
+  failed**; `MF_H2SPEC_STRICT=1` enables strict cases).
+- **Benchmark regression**: `test/bench_regression.py` compares
+  `test/bench_probe.py` metrics against `test/bench_baseline.json`
+  (`--update-baseline` refreshes it), failing on throughput drop, latency
+  growth, binary size/RSS growth or QUIC handshake failure.
+- **Server comparison**: `test/compare_probe.py` benchmarks Minnow, nginx and
+  Caddy (when installed) with the same 1 KiB static file and `ab -k`; the
+  latest local run measured **Minnow 104,888 rps vs nginx 129,668 rps
+  (0.809x) vs Caddy 52,826 rps (1.986x)** (WSL2 loopback, 1 worker, `ab -n
+  1000 -c 20`; numbers vary by host/tool versions; Caddy optional via
+  `CADDY=/path/to/caddy`).
+- **Memory checks**: `test/leak_probe.py` runs the live server under Valgrind
+  with gateway/static/signing/malformed traffic and checks for definite/
+  indirect leaks and memory errors (**0 errors, 0 definite+indirect bytes**
+  locally); `test/asan_probe.sh` compiles an ASan+UBSan server and checks live
+  requests for sanitizer reports (**0 reports** locally).
+- **Static analysis**: `test/static_analysis.sh` (`make analyze`) runs Clang
+  Static Analyzer over all C sources (**0 warnings across 32 files** locally;
+  this work also fixed analyzer-found null/dead-store/padding/TE-validation
+  issues) and includes a `cov-build` hook for Coverity when installed
+  (Coverity not installed locally — skipped automatically).
+- **Dependency scanning**: `test/dependency_scan.py` reports vendored mbedTLS
+  3.6.5, detected OpenSSL, and pinned example Python requirements, and queries
+  the OSV API for advisories (**0 known advisories** for mbedTLS 3.6.5,
+  OpenSSL 4.1.1, fastapi 0.168.3, uvicorn 0.58.0 in the latest run; `--offline`
+  performs version reporting only).
+- **Tool installation**: `test/install_qa_tools.sh` installs Hypothesis and
+  h2spec; Caddy, AFL++ and Coverity are optional (scripts detect them and skip
+  with an explicit `SKIP` line). See `QA.md` for the latest command evidence.
+
+### API gateway (API keys, rate limiting, request signing, transformations)
+
+Gateway directives are configured per `server { }` block (a flat config uses
+the implicit site; block-local like routes). All limits/keys are validated
+fail-closed at startup with line-numbered errors:
+
+    api_auth 1                       # require an API key (default 0)
+    api_key client-one secret-one    # repeatable, max 16; id + secret (no spaces)
+    api_key_header X-API-Key         # default; Authorization: Bearer/ApiKey also accepted
+    rate_limit 100 60 ip             # max 3 rules per site; scopes ip|api_key|client
+    rate_limit 1000 60 api_key
+    rate_limit 50 60 client
+    request_signing 1                # require X-MF-* HMAC-SHA256 signature
+    signing_key signer1 sign-secret  # repeatable, max 16
+    signing_max_skew 300             # seconds (default 300)
+    request_header_remove X-API-Key
+    request_header_set X-Gateway-Key $api_key_id
+    response_header_set X-Gateway-Key $api_key_id
+    response_header_remove X-Request-Id
+    response_body_replace hello world
+
+Processing order on every request (HTTP/1.1, HTTP/2, and the HTTP/3 static
+bridge): API key auth -> rate limits -> request signature validation ->
+request header transformation -> route/static dispatch -> response
+transformations.
+
+- **API key auth**: `X-API-Key` (or configured header), `Authorization: Bearer
+  <key>` and `Authorization: ApiKey <key>` are supported. Secrets are compared
+  in constant time over all configured keys; duplicate/oversized credential
+  headers are rejected. Failures return `401` JSON
+  (`{"error":"missing_api_key"|"invalid_api_key",...}`) with
+  `WWW-Authenticate: ApiKey`; matched identity is available as
+  `$api_key_id`. `api_auth 1` without `api_key` is a config error.
+- **Rate limiting**: in-memory integer milli-token buckets per worker process
+  (capacity = `limit`, refill = `limit` tokens per `window` seconds; table of
+  256 entries per worker with oldest-entry eviction). Scopes: `ip` (client
+  address), `api_key` (matched key id, falling back to IP when unauthenticated)
+  and `client` (IP + key id). Duplicate scope rules are rejected. Denials
+  return `429` JSON (`rate_limited`) with `Retry-After`, `X-RateLimit-Limit`
+  and `X-RateLimit-Remaining: 0`. State is per worker, resets on restart; the
+  same limits apply separately per site index.
+- **Request signing (`v1`)**: require `X-MF-Key-Id`, `X-MF-Timestamp` (Unix
+  seconds, decimal) and `X-MF-Signature: v1=<64 hex>`. The canonical string
+  (UTF-8/raw bytes, no trailing newline) is:
+
+        METHOD + "\n" + TARGET + "\n" + TIMESTAMP + "\n" +
+        lowercase_hex(SHA-256(body)) + "\n" + KEY_ID
+
+  The signature is `HMAC-SHA256(signing_key.secret, canonical_string)` (the
+  body is the decoded request body, so chunked requests sign the payload).
+  Timestamps outside `signing_max_skew` are rejected (`stale_timestamp`);
+  malformed/missing/duplicate headers, unknown key ids and HMAC mismatches
+  return `401` JSON (`missing_signature`, `unknown_signing_key`,
+  `invalid_signature`) with `WWW-Authenticate: Minnow-Signature`. Signatures
+  are checked in constant time. There is no replay cache inside the skew window
+  (documented limitation — combine with rate limits/idempotent routes).
+- **Request transformation**: `request_header_set <Name> <Value>` and
+  `request_header_remove <Name>` rewrite/purge headers forwarded to proxy,
+  FastCGI and WebSocket upstreams (and HTTP/2/HTTP/3 synthetic paths). Values
+  expand `$api_key_id`, `$client_ip`, `$request_id`, `$method`, `$path` and
+  `${...}` forms; runtime CR/LF/NUL injection is rejected fail-closed.
+- **Response transformation**: `response_header_set`/`response_header_remove`
+  rewrite buffered responses (static, errors, redirects, buffered
+  proxy/FastCGI and HTTP/2/HTTP/3 static bridge) and support the same variables;
+  `response_body_replace <match> <replacement>` performs literal replacement
+  on buffered bodies with a `Content-Length` and no `Transfer-Encoding`,
+  updating `Content-Length` automatically (capped at 32 MiB; chunked or
+  streaming SSE bodies are left untouched). Header values with control
+  characters, set/remove conflicts and removing `Content-Length` with body
+  replacement are rejected at config load.
+- **Errors and limits**: gateway failures return compact JSON bodies and
+  still pass through configured response header transforms. Keys, secrets and
+  signature inputs are never logged. Request/response transforms are bounded
+  and malformed upstream header lines are ignored safely. See `QA.md` and
+  `test/gateway_probe.py` for the 46-check end-to-end matrix and
+  `test/test_gateway.c` for SHA-256/HMAC RFC vectors and unit properties.
+
 ### Offloading routes (longest prefix match wins)
 
     proxy   <prefix> <address>            # HTTP reverse proxy
@@ -959,9 +1097,9 @@ against a server on `127.0.0.1:18091`.
 
 ## Testing
 
-`make test` runs `test/run_tests.sh` (439 checks with the default mbedTLS
-backend, 428 with `TLS_BACKEND=openssl` on OpenSSL 3.0.13, 495 on OpenSSL
-4.1.1 built without zlib, and 505 when linked against an OpenSSL ≥ 4.0 built
+`make test` runs `test/run_tests.sh` (492 checks with the default mbedTLS
+backend, 481 with `TLS_BACKEND=openssl` on OpenSSL 3.0.13, 548 on OpenSSL
+4.1.1 built without zlib, and 558 when linked against an OpenSSL ≥ 4.0 built
 with `zlib`/`zlib-dynamic` that enables live RFC 8879 wire compression checks
 instead of startup-rejection checks; check counts are backend-aware): it starts a Node proxy backend, a
 Python FastCGI responder, the Node WebSocket chat backend and a Python SSE
@@ -1087,18 +1225,25 @@ TLS 1.2 rejection of PQ-only groups, dual-cert ML-DSA vs classical selection
 with and without SNI plus SNI isolation, relative PQ path resolution, and fail-closed wrong-type/
 mismatched/encrypted/malformed PQ material.
 
-**Phase 6/7 testing**: `make test-codecs` runs standalone unit suites for
-HPACK/HTTP/2, QPACK (8 groups), HTTP/3 (11 groups), DEFLATE, SIMD
+**Phase 6/7 + gateway testing**: `make test-codecs` runs standalone unit
+suites for HPACK/HTTP/2, QPACK (8 groups), HTTP/3 (11 groups), DEFLATE, SIMD
 dispatch/URL/header-end equivalence, slab/pool/aligned allocation, io_uring
-(async read/write/splice), QUIC codecs/DATAGRAM/RESET_STREAM_AT, QUIC
+(async read/write/splice), API gateway (SHA-256/HMAC, auth, rate limit,
+signing, transforms; 6 groups), QUIC codecs/DATAGRAM/RESET_STREAM_AT, QUIC
 recovery/CUBIC and RFC 9001 packet protection. Integration coverage is in
 `test/quic_udp_probe.py` (UDP listener/version/Retry/amplification probes),
 `test/quic_tls_probe.py` (real OpenSSL 4.1.1 `s_client -quic -alpn h3`
 handshake), `test/http3_probe.py` (30 HTTP/3 GET/HEAD/Range/404/POST/concurrent/
-malformed/WebTransport/datagram checks via `test/h3_client.c`) and
-`test/ech_probe.py` (14 ECH/HPKE checks). `make fuzz` runs the ASan/UBSan
-fuzz-lite harness. The suites are capability-aware, so non-QUIC/ECH backends
-still verify fail-closed behavior instead of skipping silently.
+malformed/WebTransport/datagram checks via `test/h3_client.c`),
+`test/ech_probe.py` (14 ECH/HPKE checks) and `test/gateway_probe.py` (46
+gateway checks covering HTTP/1.1, HTTP/2 prior-knowledge, proxy request
+transforms, response transforms, per-IP/per-API-key limits, signing/tamper/
+stale/unknown/malformed cases and config fail-closed validation). `make fuzz`
+runs the ASan/UBSan fuzz-lite harness; `make test-qa` adds Hypothesis,
+h2spec, libFuzzer, Valgrind, ASan/UBSan, Clang analyzer, OSV and benchmark
+regression/comparison gates. The suites are capability-aware, so
+non-QUIC/ECH backends still verify fail-closed behavior instead of skipping
+silently.
 
 `make test-pq` and
 `make test-dsa` run the reduced NIST ACVP KAT subsets (42 ML-KEM and 79
@@ -1186,17 +1331,19 @@ FastCGI and proxy paths add no measurable overhead over a raw echo server
 at these rates. Idle keep-alive connections are reaped after
 `header_timeout` seconds (verified: closed at ~15 s).
 
-Optimization probe (`python3 test/bench_probe.py ./webserver 1200`, OpenSSL
+Optimization probe (`python3 test/bench_probe.py ./webserver 800`, OpenSSL
 4.1.1, 1 worker, 4 client threads, 1 KiB static file, WSL2 x86_64 loopback;
 client is Python and therefore the throughput figures are client-bound):
 
 | metric | value |
 |---|---|
-| binary size (unstripped / stripped) | 383,672 B / 346,272 B |
-| single-worker idle RSS | ~14.8 MiB (14,848 KiB) |
-| HTTP/1.1 keep-alive | ~19,500 req/s (~20.5 MiB/s) |
-| TLS 1.3 keep-alive | ~16,000 req/s (~16.8 MiB/s) |
-| QUIC handshake via `openssl s_client -quic` | 85.6 ms avg over 10/10 successful handshakes (includes spawning the CLI) |
+| binary size (unstripped / stripped) | 413,992 B / 374,944 B |
+| single-worker idle RSS | ~15.2 MiB (15,512 KiB) |
+| HTTP/1.1 keep-alive | ~19,000 req/s (~20.0 MiB/s) |
+| TLS 1.3 keep-alive | ~16,400 req/s (~17.2 MiB/s) |
+| QUIC handshake via `openssl s_client -quic` | 86.2 ms avg over 10/10 successful handshakes (includes spawning the CLI) |
+| vs nginx 1.24.0 (`ab -k -n 1000 -c 20`) | 104,888 vs 129,668 rps (0.809x) |
+| vs Caddy 2.11.9 (`ab -k -n 1000 -c 20`) | 104,888 vs 52,826 rps (1.986x) |
 
 The probe prints `BENCH name=value` lines for repeatable before/after
 comparisons across optimization changes.
@@ -1241,6 +1388,21 @@ comparisons across optimization changes.
   OpenSSL ≥ 3.5 backend; mbedTLS and older OpenSSL fail closed at startup.
   Raw ML-KEM groups follow a working-group draft (values isolated in
   `src/crypto/kem_ml.h`). SLH-DSA is deferred.
+- API gateway rate limits are per worker process (not shared across forked
+  workers or nodes), stored in a bounded 256-entry table; restart/reload resets
+  counters. Request signing validates HMAC/timestamp skew but has no replay
+  cache within the skew window. Response header/body transformations apply to
+  buffered responses (static, errors, buffered proxy/FastCGI, HTTP/2 and the
+  HTTP/3 static bridge); streaming SSE responses and chunked bodies are not
+  body-rewritten. API key/signing secrets live in the config file (plaintext)
+  and are never logged. Gateway request transformation feeds upstream
+  proxy/FastCGI/WebSocket backends; HTTP/3 proxy/FastCGI/WS routes remain 501.
+- QA automation detections are explicit: AFL++ and Coverity hooks exist in
+  `Makefile`/`test/run_qa.sh`/`test/static_analysis.sh` but those proprietary/
+  external tools are optional; libFuzzer, Clang Static Analyzer, Valgrind,
+  ASan/UBSan, Hypothesis, h2spec, OSV and nginx/Caddy comparison were run
+  locally. h2spec strict mode (`MF_H2SPEC_STRICT=1`) is opt-in; the default
+  standard suite passes 145/145.
 - ECH requires OpenSSL >= 4.0 with both `tls_ech_config` and `tls_ech_key`;
   mbedTLS and older OpenSSL fail closed. The ECH context is shared across
   sites (including SNI selection); HPKE/EVP internals are the TLS backend's
