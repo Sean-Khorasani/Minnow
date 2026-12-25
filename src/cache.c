@@ -170,7 +170,7 @@ static void entry_retire(Cache *cache, CacheEntry *entry) {
 
 static void evict_lru(Cache *cache, size_t need) {
     CacheEntry *entry = cache->tail;
-    while ((cache->used >= cache->capacity ||
+    while ((cache->used > cache->capacity ||
             cache->bytes + need > cache->max_bytes) && entry) {
         CacheEntry *next = entry->prev;
         if (!entry->refs) {
@@ -226,6 +226,7 @@ static void build_header(Cache *cache, CacheEntry *entry) {
 static int entry_refresh(Cache *cache, CacheEntry *entry) {
     MfStat next;
     MfFile file;
+    size_t old_data_bytes = entry->data ? (size_t)entry->stat.size : 0;
     if (mf_stat_path(entry->path, &next)) return 0; /* path gone */
     if (next.inode == entry->stat.inode &&
         next.size == entry->stat.size &&
@@ -242,16 +243,43 @@ static int entry_refresh(Cache *cache, CacheEntry *entry) {
     entry->gz_valid = 0;
     file = mf_open_read(entry->path);
     if (file == MF_FILE_INVALID) return 0;
+    if (!entry->orphan) {
+        if (old_data_bytes <= cache->bytes) cache->bytes -= old_data_bytes;
+        else cache->bytes = 0;
+    }
     mf_close_file(entry->file);
     entry->file = file;
     entry->stat = next;
     build_etag(entry->etag, &next);
     build_header(cache, entry);
     if (entry->data) {
-        unsigned char *data = realloc(entry->data, next.size ? next.size : 1);
-        if (!data) return 1; /* keep old buffer; header already updated */
-        entry->data = data;
-        if (pread((int)entry->file, data, next.size, 0) < 0) return 1;
+        if (next.size > cache->max_file || next.size > SIZE_MAX - 1) {
+            /* File grew beyond the in-memory cache limit: stream it instead. */
+            free(entry->data);
+            entry->data = NULL;
+        } else {
+            unsigned char *data = realloc(entry->data, next.size ? next.size : 1);
+            size_t done = 0;
+            int read_ok = 1;
+            if (!data) return 1; /* keep old buffer; header already updated */
+            entry->data = data;
+            while (done < next.size) {
+                ssize_t n = pread((int)entry->file, data + done,
+                                  next.size - done, (off_t)done);
+                if (n > 0) done += (size_t)n;
+                else if (n < 0 && errno == EINTR) continue;
+                else { read_ok = 0; break; }
+            }
+            if (!read_ok) {
+                free(entry->data);
+                entry->data = NULL;
+            }
+        }
+    }
+    if (!entry->orphan && entry->data) {
+        cache->bytes += next.size;
+        if (cache->max_bytes && cache->bytes > cache->max_bytes)
+            evict_lru(cache, 0);
     }
     return 1;
 }
@@ -339,16 +367,17 @@ int cache_lookup_ex(Cache *cache, const char *path, uint64_t now,
         if (errno == EACCES || errno == EPERM) return 403;
         return 500;
     }
-    if (mf_stat_file(file, &st)) {
-        mf_close_file(file);
-        return 500;
-    }
     {
         struct stat probe;
-        if (fstat((int)file, &probe) || !S_ISREG(probe.st_mode)) {
+        if (fstat((int)file, &probe)) {
+            mf_close_file(file);
+            return 500;
+        }
+        if (!S_ISREG(probe.st_mode)) {
             mf_close_file(file);
             return 403;
         }
+        stat_to_mfstat(&probe, &st);
     }
 
     entry = entry_alloc(cache);
@@ -390,7 +419,7 @@ int cache_lookup_ex(Cache *cache, const char *path, uint64_t now,
     }
     if (entry->data) cache->bytes += st.size;
     cache->used++;
-    evict_lru(cache, entry->data ? st.size : 0);
+    evict_lru(cache, 0);
     entry->hnext = cache->buckets[bucket];
     cache->buckets[bucket] = entry;
     lru_push_head(cache, entry);
@@ -454,6 +483,10 @@ int cache_gzip_variant(Cache *cache, CacheEntry *entry, const Site *site,
     const unsigned char *src;
 
     if (!entry || !site || !out_data || !out_len) return -1;
+    /* Never recompress uncached/streamed files per request: orphan entries are
+     * released at request end, so caching the variant would not help and a
+     * large file would burn CPU on every hit. Use a .gz sidecar instead. */
+    if (entry->orphan) return 1;
     if (entry->gz_valid && entry->gz_level == site->gzip_level) {
         if (!entry->gz_data) return 1; /* known non-beneficial encoding */
         *out_data = entry->gz_data;
