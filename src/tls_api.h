@@ -52,6 +52,7 @@ typedef struct {
     int alpn;                     /* ALPN negotiation */
     int resumption;               /* resumption supported (tickets or cache) */
     int cert_compression;         /* RFC 8879 TLS 1.3 zlib cert compression */
+    int mtls;                     /* client-certificate verification / CRL */
     int quic_tls;                 /* RFC 9001 QUIC TLS callbacks supported */
     int early_data;               /* QUIC 0-RTT / TLS early data supported */
     int ech;                      /* RFC 9849 Encrypted ClientHello */
@@ -72,6 +73,9 @@ typedef struct {
     unsigned min_minor;           /* 2 or 3 */
     unsigned cert_compression;    /* RFC 8879 zlib certificate compression */
     unsigned cert_comp_line;      /* config line for fail-closed errors */
+    char client_ca_path[MF_PATH_LEN]; /* optional client CA bundle (mTLS) */
+    char crl_path[MF_PATH_LEN];       /* optional CRL for client certs */
+    unsigned verify_client;       /* 0 off, 1 optional, 2 required */
     const char *alpn;            /* per-site ALPN list (comma-separated) */
 } MfTlsCertSource;
 
