@@ -65,32 +65,32 @@ immediately). Use `--admin` (or export `MFWS_ADMIN` in the same shell):
 
     export MFWS_ADMIN=/tmp/minnow-gateway-admin.sock   # or use --admin on each call
 
-    ./webserver --admin /tmp/minnow-gateway-admin.sock log_level debug
-    ./webserver log_level                 # show current runtime level
-    ./webserver log_level silent          # suppress request logs on all workers
-    ./webserver log_level info            # restore request logs
-    ./webserver log_format                # show current runtime format
-    ./webserver log_format json           # override all sites to JSON lines
-    ./webserver log_format common         # override all sites to common format
-    ./webserver status stable.local       # resolved config (incl. log_level/format)
+    ./minnow --admin /tmp/minnow-gateway-admin.sock log_level debug
+    ./minnow log_level                 # show current runtime level
+    ./minnow log_level silent          # suppress request logs on all workers
+    ./minnow log_level info            # restore request logs
+    ./minnow log_format                # show current runtime format
+    ./minnow log_format json           # override all sites to JSON lines
+    ./minnow log_format common         # override all sites to common format
+    ./minnow status stable.local       # resolved config (incl. log_level/format)
 
 To change logging in the **config**, edit `log_level` / `log_format` (global
-or inside a `server { }` block) in `webserver.conf` and restart, or apply a
+or inside a `server { }` block) in `minnow.conf` and restart, or apply a
 config-only change with `reload`:
 
-    ./webserver --admin /tmp/minnow-gateway-admin.sock reload "$PWD/examples/microservices_gateway/webserver.conf"
+    ./minnow --admin /tmp/minnow-gateway-admin.sock reload "$PWD/examples/microservices_gateway/minnow.conf"
 
 Runtime admin values take precedence for request logs until the server is
 restarted; removing the runtime override is done by restarting.
 
 ## Zero-downtime canary promotion (reload)
 
-`webserver-reloaded.conf` keeps the same listeners, TLS policy, site count
+`minnow-reloaded.conf` keeps the same listeners, TLS policy, site count
 and cache/timing settings, but changes the canary vhost's `root` to
 `canary-v2/` and drops its per-site `log_format` override. Reload it while
 serving (use `--admin` when you do not export `MFWS_ADMIN`):
 
-    ./webserver --admin /tmp/minnow-gateway-admin.sock reload "$PWD/examples/microservices_gateway/webserver-reloaded.conf"
+    ./minnow --admin /tmp/minnow-gateway-admin.sock reload "$PWD/examples/microservices_gateway/minnow-reloaded.conf"
 
 Then:
 
