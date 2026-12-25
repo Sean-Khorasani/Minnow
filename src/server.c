@@ -273,6 +273,11 @@ static void dl_remove(Conn *c) {
     c->dl_prev = NULL;
 }
 
+static void ctl_sync_conn(Conn *c) {
+    if (c && c->ctl_slot != UINT32_MAX)
+        mf_conn_update(c->ctl_slot, (uint32_t)c->state, c->deadline);
+}
+
 static void dl_set(Conn *c, uint64_t deadline) {
     if (c->deadline == deadline) return;
     /* Fast path: the tail holds the latest deadline, and backend activity
@@ -280,17 +285,20 @@ static void dl_set(Conn *c, uint64_t deadline) {
      * without any list surgery. */
     if (c == dl_tail && deadline > c->deadline) {
         c->deadline = deadline;
+        ctl_sync_conn(c);
         return;
     }
     dl_remove(c);
     c->deadline = deadline;
     dl_add(c);
+    ctl_sync_conn(c);
 }
 
 static void dl_clear(Conn *c) {
     if (c->deadline) {
         dl_remove(c);
         c->deadline = 0;
+        ctl_sync_conn(c);
     }
 }
 
@@ -819,6 +827,7 @@ static void conn_update(Conn *c) {
     struct epoll_event ev;
     uint32_t events = EPOLLERR | EPOLLHUP;
     if (c->closing || c->fake) return;
+    ctl_sync_conn(c);
     /* Apply configured response transforms before any eager flush; this also
      * covers static responses queued inside serve_static() (which calls us
      * before dispatch_request returns). */
@@ -5779,6 +5788,7 @@ static int quic_h3_serve_bridge(void *arg, const H3Request *req,
     memset(&fc, 0, sizeof(fc));
     fc.closing = 1;
     fc.fake = 1;                /* conn_update()/dl_clear() become no-ops */
+    fc.ctl_slot = UINT32_MAX;
     fc.site = site;
     fc.cache = &caches[site - cfg.sites];
     if (ctx->c) addr_to_str(&ctx->c->peer, fc.client, sizeof(fc.client));
