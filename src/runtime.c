@@ -38,6 +38,20 @@
 extern Config cfg;
 
 MfCtl *mf_ctl; /* the shared control block; NULL = runtime control off */
+static char ctl_shm_name[80];
+
+/* Defined in server.c: the active config path (namespaces multiple
+ * instances' SHM control blocks). */
+extern const char *mf_config_path();
+
+static uint64_t ctl_hash(const char *s) {
+    uint64_t h = 1469598103934665603ULL; /* FNV-1a */
+    while (s && *s) {
+        h ^= (unsigned char)*s++;
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
 
 static uint64_t mono_ms(void) {
     struct timespec ts;
@@ -48,12 +62,23 @@ static uint64_t mono_ms(void) {
 /* ---------- SHM control block ---------- */
 
 int mf_ctl_init(void) {
-    char name[64];
+    char name[80];
+    char resolved[4096];
+    const char *key = mf_config_path();
+    uint64_t hash;
     int fd;
     MfCtl *ctl;
     size_t len = sizeof(MfCtl);
     uint32_t i;
-    snprintf(name, sizeof(name), "/mfws-ctl-%ld", (long)getuid());
+    if (!key || !key[0]) key = "/default";
+    if (realpath(key, resolved)) key = resolved;
+    hash = ctl_hash(key);
+    /* Instance-scoped namespace: distinct configs never share/unlink each
+     * other's control block; a restart with the same config reuses the name
+     * so stale blocks are cleaned. */
+    snprintf(name, sizeof(name), "/mfws-ctl-%ld-%016llx", (long)getuid(),
+             (unsigned long long)hash);
+    snprintf(ctl_shm_name, sizeof(ctl_shm_name), "%s", name);
     shm_unlink(name); /* start clean: a stale block must not confuse clients */
     fd = shm_open(name, O_CREAT | O_RDWR | O_EXCL, 0600);
     if (fd < 0) return -1;
@@ -87,6 +112,14 @@ int mf_ctl_init(void) {
     __atomic_store_n(&ctl->log_format, (uint32_t)mf_log_format, __ATOMIC_RELAXED);
     mf_ctl = ctl;
     return 0;
+}
+
+void mf_ctl_destroy(void) {
+    MfCtl *ctl = mf_ctl;
+    if (!ctl) return;
+    mf_ctl = NULL;
+    munmap(ctl, sizeof(MfCtl));
+    if (ctl_shm_name[0]) shm_unlink(ctl_shm_name);
 }
 
 void mf_ctl_register_worker(MfCtl *ctl, pid_t pid) {
