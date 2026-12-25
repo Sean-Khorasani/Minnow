@@ -1344,21 +1344,38 @@ static int serve_static(Conn *c) {
     is_head = slice_ieq(c->req.method, "HEAD");
 
     root_len = strlen(site->root);
-    if (root_len + strlen(c->path) + 1 > sizeof(fs)) {
-        send_error(c, 404);
-        conn_update(c);
-        return 1;
-    }
-    memcpy(fs, site->root, root_len);
-    strcpy(fs + root_len, c->path);
-
-    r = cache_lookup_ex(c->cache, fs, now_ms(), c->req.cache_no_cache, &entry);
-    if (r == 403 && site->index[0]) {
-        size_t len = strlen(fs);
-        if (len + 1 + strlen(site->index) < sizeof(fs)) {
-            fs[len] = '/';
-            memcpy(fs + len + 1, site->index, strlen(site->index) + 1);
-            r = cache_lookup_ex(c->cache, fs, now_ms(), c->req.cache_no_cache, &entry);
+    {
+        size_t path_len = strlen(c->path);
+        size_t idx_len = site->index[0] ? strlen(site->index) : 0;
+        if (root_len + path_len + 1 > sizeof(fs)) {
+            send_error(c, 404);
+            conn_update(c);
+            return 1;
+        }
+        memcpy(fs, site->root, root_len);
+        memcpy(fs + root_len, c->path, path_len + 1);
+        /* Fast path for directory URLs ending in '/': append the index file
+         * before the cache lookup instead of opening the directory (403)
+         * and falling back on every request. */
+        if (idx_len && path_len && c->path[path_len - 1] == '/') {
+            if (root_len + path_len + idx_len + 1 > sizeof(fs)) {
+                send_error(c, 403);
+                conn_update(c);
+                return 1;
+            }
+            memcpy(fs + root_len + path_len, site->index, idx_len + 1);
+        }
+        r = cache_lookup_ex(c->cache, fs, now_ms(), c->req.cache_no_cache,
+                            &entry);
+        if (r == 403 && idx_len &&
+            !(path_len && c->path[path_len - 1] == '/')) {
+            size_t len = strlen(fs);
+            if (len + 1 + idx_len < sizeof(fs)) {
+                fs[len] = '/';
+                memcpy(fs + len + 1, site->index, idx_len + 1);
+                r = cache_lookup_ex(c->cache, fs, now_ms(),
+                                    c->req.cache_no_cache, &entry);
+            }
         }
     }
     if (r) {
