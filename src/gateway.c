@@ -1,0 +1,752 @@
+#include "gateway.h"
+#include "sha256.h"
+
+#include <ctype.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* ---------- helpers ---------- */
+
+int mf_gateway_ct_equal(const void *a, size_t alen, const void *b,
+                        size_t blen) {
+    const unsigned char *pa = (const unsigned char *)a;
+    const unsigned char *pb = (const unsigned char *)b;
+    size_t n = alen < blen ? alen : blen, i;
+    unsigned diff = (unsigned)(alen ^ blen);
+    for (i = 0; i < n; i++) diff |= (unsigned)(pa[i] ^ pb[i]);
+    return diff == 0;
+}
+
+const char *mf_gateway_scope_name(unsigned scope) {
+    switch (scope) {
+    case MF_RATE_IP: return "ip";
+    case MF_RATE_API_KEY: return "api_key";
+    case MF_RATE_CLIENT: return "client";
+    default: return "unknown";
+    }
+}
+
+static int name_ieq(const char *p, size_t n, const char *lit) {
+    size_t i, ln = strlen(lit);
+    if (n != ln) return 0;
+    for (i = 0; i < n; i++) {
+        unsigned char a = (unsigned char)p[i];
+        unsigned char b = (unsigned char)lit[i];
+        if (a >= 'A' && a <= 'Z') a = (unsigned char)(a + 32);
+        if (b >= 'A' && b <= 'Z') b = (unsigned char)(b + 32);
+        if (a != b) return 0;
+    }
+    return 1;
+}
+
+/* Safe header line iterator over a complete HTTP/1 header block (request line
+ * or status line first, ending in CRLFCRLF). Rejects lines without a colon
+ * instead of dereferencing NULL, unlike the raw parser helper. */
+typedef struct {
+    const char *p;
+    const char *end;
+} GwHdrIter;
+
+static int gw_hdr_iter_init(GwHdrIter *it, const char *raw, size_t raw_len) {
+    const char *nl;
+    if (!raw || raw_len < 4 || raw[raw_len - 4] != '\r' ||
+        raw[raw_len - 3] != '\n' || raw[raw_len - 2] != '\r' ||
+        raw[raw_len - 1] != '\n')
+        return -1;
+    nl = memchr(raw, '\n', raw_len);
+    if (!nl) return -1;
+    it->p = nl + 1;
+    it->end = raw + raw_len - 2;
+    return 0;
+}
+
+static int gw_hdr_next(GwHdrIter *it, const char **name, size_t *name_len,
+                       const char **value, size_t *value_len) {
+    const char *nl, *colon, *v;
+    size_t vlen;
+    if (it->p >= it->end) return 0;
+    nl = memchr(it->p, '\n', (size_t)(it->end - it->p));
+    if (!nl) return 0;
+    colon = memchr(it->p, ':', (size_t)(nl - it->p));
+    if (!colon) {
+        it->p = it->end;
+        return 0;
+    }
+    *name = it->p;
+    *name_len = (size_t)(colon - it->p);
+    v = colon + 1;
+    vlen = (size_t)(nl - v);
+    if (vlen && v[vlen - 1] == '\r') vlen--;
+    while (vlen && (*v == ' ' || *v == '\t')) { v++; vlen--; }
+    while (vlen && (v[vlen - 1] == ' ' || v[vlen - 1] == '\t')) vlen--;
+    *value = v;
+    *value_len = vlen;
+    it->p = nl + 1;
+    return 1;
+}
+
+static int header_name_valid(const char *s) {
+    size_t i, n = strlen(s);
+    if (!n || n >= MF_GW_NAME_LEN) return 0;
+    for (i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+              (c >= '0' && c <= '9') || c == '-' || c == '_'))
+            return 0;
+    }
+    return 1;
+}
+
+int mf_gateway_header_get(const char *raw, size_t raw_len, const char *name,
+                          char *out, size_t cap) {
+    GwHdrIter it;
+    const char *nm, *val;
+    size_t nl, vl;
+    int found = 0, bad = 0;
+    if (!name || !out || cap == 0) return -1;
+    if (gw_hdr_iter_init(&it, raw, raw_len) != 0) return -1;
+    while (gw_hdr_next(&it, &nm, &nl, &val, &vl)) {
+        if (!name_ieq(nm, nl, name)) continue;
+        found++;
+        if (found > 1) { bad = 1; break; }
+        if (vl + 1 > cap) { bad = 1; break; }
+        if (vl) memcpy(out, val, vl);
+        out[vl] = 0;
+    }
+    if (bad) return -1;
+    return found == 1 ? 1 : 0;
+}
+
+/* ---------- API key auth ---------- */
+
+int mf_gateway_authenticate(const Site *site, const char *raw, size_t raw_len,
+                            MfGatewayResult *res) {
+    char val[MF_GW_SECRET_LEN + 64];
+    char auth[MF_GW_SECRET_LEN + 64];
+    const char *key = NULL;
+    size_t key_len = 0;
+    unsigned i, matched = 0;
+    int r;
+    if (!site || !site->api_auth) return 0;
+    if (res) { res->status = 0; res->error = NULL; res->reason = NULL; }
+    if (!raw || raw_len < 4) {
+        if (res) { res->status = 401; res->error = "missing_api_key";
+                   res->reason = "request headers unavailable"; }
+        return 1;
+    }
+    {
+        const char *hname = site->api_key_header[0] ? site->api_key_header
+                                                     : "X-API-Key";
+        r = mf_gateway_header_get(raw, raw_len, hname, val, sizeof(val));
+        if (r < 0) {
+            if (res) { res->status = 401; res->error = "invalid_api_key";
+                       res->reason = "duplicate or oversized API key header"; }
+            return 1;
+        }
+        if (r == 1) {
+            key = val;
+            key_len = strlen(val);
+        } else {
+            r = mf_gateway_header_get(raw, raw_len, "Authorization", auth,
+                                      sizeof(auth));
+            if (r < 0) {
+                if (res) { res->status = 401; res->error = "invalid_api_key";
+                           res->reason = "duplicate Authorization header"; }
+                return 1;
+            }
+            if (r == 1) {
+                if (strncasecmp(auth, "Bearer ", 7) == 0) {
+                    key = auth + 7;
+                    key_len = strlen(key);
+                } else if (strncasecmp(auth, "ApiKey ", 7) == 0) {
+                    key = auth + 7;
+                    key_len = strlen(key);
+                }
+            }
+        }
+    }
+    if (!key || key_len == 0) {
+        if (res) { res->status = 401; res->error = "missing_api_key";
+                   res->reason = "no API key presented"; }
+        return 1;
+    }
+    for (i = 0; i < site->api_key_count; i++) {
+        const MfApiKey *k = &site->api_keys[i];
+        size_t sl = strlen(k->secret);
+        if (mf_gateway_ct_equal(key, key_len, k->secret, sl)) {
+            matched = 1;
+            if (res)
+                snprintf(res->api_key_id, sizeof(res->api_key_id), "%s", k->id);
+        }
+    }
+    if (!matched) {
+        if (res) { res->status = 401; res->error = "invalid_api_key";
+                   res->reason = "API key not recognised"; }
+        return 1;
+    }
+    return 0;
+}
+
+/* ---------- rate limiting ---------- */
+
+void mf_gateway_init(MfGateway *gw) {
+    if (gw) memset(gw, 0, sizeof(*gw));
+}
+
+static int rate_key_for(unsigned scope, const char *client_ip,
+                        const char *api_key_id, char *out, size_t cap) {
+    const char *ip = (client_ip && client_ip[0]) ? client_ip : "unknown";
+    const char *kid = (api_key_id && api_key_id[0]) ? api_key_id : "";
+    int n;
+    if (scope == MF_RATE_IP)
+        n = snprintf(out, cap, "ip:%s", ip);
+    else if (scope == MF_RATE_API_KEY) {
+        if (kid[0]) n = snprintf(out, cap, "key:%s", kid);
+        else n = snprintf(out, cap, "ip:%s", ip);
+    } else
+        n = snprintf(out, cap, "client:%s:%s", ip, kid[0] ? kid : "-");
+    return (n > 0 && (size_t)n < cap) ? 0 : -1;
+}
+
+int mf_gateway_rate_limit(MfGateway *gw, const Site *site,
+                          unsigned site_index, const char *client_ip,
+                          const char *api_key_id, uint64_t now_ms,
+                          MfGatewayResult *res) {
+    unsigned r;
+    if (!gw || !site || site->rate_limit_count == 0) return 0;
+    for (r = 0; r < site->rate_limit_count; r++) {
+        const MfRateLimitRule *rule = &site->rate_limits[r];
+        char keybuf[192];
+        MfGwRateEntry *e = NULL;
+        uint64_t cap_milli, elapsed, add;
+        unsigned i;
+        if (rule->limit == 0 || rule->window == 0) continue;
+        if (rate_key_for(rule->scope, client_ip, api_key_id, keybuf,
+                         sizeof(keybuf)) != 0) {
+            if (res) { res->status = 500; res->error = "rate_key_too_long";
+                       res->reason = "rate limit identity is too long"; }
+            return 1;
+        }
+        for (i = 0; i < MF_GW_RATE_ENTRIES; i++) {
+            MfGwRateEntry *cand = &gw->entries[i];
+            if (cand->used && cand->site == site_index &&
+                cand->scope == rule->scope &&
+                strcmp(cand->key, keybuf) == 0) {
+                e = cand;
+                break;
+            }
+        }
+        if (!e) {
+            for (i = 0; i < MF_GW_RATE_ENTRIES; i++) {
+                if (!gw->entries[i].used) { e = &gw->entries[i]; break; }
+            }
+            if (!e) {
+                uint64_t oldest = UINT64_MAX;
+                for (i = 0; i < MF_GW_RATE_ENTRIES; i++) {
+                    if (gw->entries[i].last_ms < oldest) {
+                        oldest = gw->entries[i].last_ms;
+                        e = &gw->entries[i];
+                    }
+                }
+            }
+            e->used = 1;
+            e->site = site_index;
+            e->scope = rule->scope;
+            snprintf(e->key, sizeof(e->key), "%s", keybuf);
+            e->tokens_milli = (uint64_t)rule->limit * 1000u;
+            e->last_ms = now_ms;
+        }
+        cap_milli = (uint64_t)rule->limit * 1000u;
+        elapsed = now_ms >= e->last_ms ? now_ms - e->last_ms : 0;
+        if (elapsed > (uint64_t)rule->window * 1000u)
+            elapsed = (uint64_t)rule->window * 1000u;
+        add = elapsed * (uint64_t)rule->limit / (uint64_t)rule->window;
+        if (add > 0) {
+            if (e->tokens_milli >= cap_milli ||
+                add >= cap_milli - e->tokens_milli)
+                e->tokens_milli = cap_milli;
+            else
+                e->tokens_milli += add;
+            e->last_ms = now_ms;
+        }
+        if (e->tokens_milli >= 1000u) {
+            e->tokens_milli -= 1000u;
+            if (res) {
+                res->limit = rule->limit;
+                res->remaining = (unsigned)(e->tokens_milli / 1000u);
+            }
+            continue;
+        }
+        {
+            uint64_t deficit = 1000u - e->tokens_milli;
+            uint64_t need_ms = (deficit * (uint64_t)rule->window +
+                                rule->limit - 1) / rule->limit;
+            unsigned retry = (unsigned)((need_ms + 999u) / 1000u);
+            if (retry == 0) retry = 1;
+            if (res) {
+                res->status = 429;
+                res->error = "rate_limited";
+                res->reason = mf_gateway_scope_name(rule->scope);
+                res->retry_after = retry;
+                res->limit = rule->limit;
+                res->remaining = 0;
+            }
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* ---------- request signing ---------- */
+
+int mf_gateway_canonical(const char *method, size_t method_len,
+                         const char *target, size_t target_len,
+                         const char *timestamp, size_t timestamp_len,
+                         const char *body, size_t body_len,
+                         const char *key_id, size_t key_id_len,
+                         char *out, size_t out_cap) {
+    unsigned char digest[32];
+    char hex[65];
+    size_t need, off = 0;
+    if (!out || !out_cap) return -1;
+    sha256_buf(body ? body : "", body_len, digest);
+    sha256_hex(digest, sizeof(digest), hex);
+    need = method_len + target_len + timestamp_len + strlen(hex) +
+           key_id_len + 4 + 1;
+    if (need > out_cap) return -1;
+#define APPEND(ptr_, len_) do { \
+        if ((len_)) memcpy(out + off, (ptr_), (len_)); \
+        off += (len_); \
+    } while (0)
+    APPEND(method, method_len);
+    out[off++] = '\n';
+    APPEND(target, target_len);
+    out[off++] = '\n';
+    APPEND(timestamp, timestamp_len);
+    out[off++] = '\n';
+    APPEND(hex, 64);
+    out[off++] = '\n';
+    APPEND(key_id, key_id_len);
+    out[off] = 0;
+#undef APPEND
+    return (int)off;
+}
+
+static int parse_timestamp(const char *s, uint64_t *out) {
+    uint64_t v = 0;
+    size_t i, n = strlen(s);
+    if (n == 0 || n > 20) return -1;
+    for (i = 0; i < n; i++) {
+        unsigned d;
+        if (s[i] < '0' || s[i] > '9') return -1;
+        d = (unsigned)(s[i] - '0');
+        if (v > (UINT64_MAX - d) / 10) return -1;
+        v = v * 10 + d;
+    }
+    *out = v;
+    return 0;
+}
+
+int mf_gateway_check_signature(const Site *site, const char *raw,
+                               size_t raw_len, const char *method,
+                               size_t method_len, const char *target,
+                               size_t target_len, const char *body,
+                               size_t body_len, uint64_t now_sec,
+                               MfGatewayResult *res) {
+    char keyid[MF_GW_NAME_LEN], ts[32], sig[160];
+    unsigned char provided[32], mac[32];
+    size_t sig_bytes = 0;
+    uint64_t tsval;
+    int r;
+    const MfSigningKey *key = NULL;
+    unsigned i;
+    char *canon = NULL;
+    int clen;
+    if (!site || !site->request_signing) return 0;
+    if (res) { res->status = 0; res->error = NULL; res->reason = NULL; }
+    if (!raw || raw_len < 4) {
+        if (res) { res->status = 401; res->error = "missing_signature";
+                   res->reason = "request headers unavailable"; }
+        return 1;
+    }
+    r = mf_gateway_header_get(raw, raw_len, "X-MF-Key-Id", keyid,
+                              sizeof(keyid));
+    if (r <= 0) {
+        if (res) { res->status = 401; res->error = "missing_signature";
+                   res->reason = r < 0 ? "duplicate key-id header"
+                                       : "missing X-MF-Key-Id"; }
+        return 1;
+    }
+    r = mf_gateway_header_get(raw, raw_len, "X-MF-Timestamp", ts, sizeof(ts));
+    if (r <= 0) {
+        if (res) { res->status = 401; res->error = "missing_signature";
+                   res->reason = r < 0 ? "duplicate timestamp header"
+                                       : "missing X-MF-Timestamp"; }
+        return 1;
+    }
+    r = mf_gateway_header_get(raw, raw_len, "X-MF-Signature", sig, sizeof(sig));
+    if (r <= 0) {
+        if (res) { res->status = 401; res->error = "missing_signature";
+                   res->reason = r < 0 ? "duplicate signature header"
+                                       : "missing X-MF-Signature"; }
+        return 1;
+    }
+    if (strncmp(sig, "v1=", 3) != 0 ||
+        sha256_hex_decode(sig + 3, strlen(sig + 3), provided,
+                          sizeof(provided), &sig_bytes) != 0 ||
+        sig_bytes != 32) {
+        if (res) { res->status = 401; res->error = "invalid_signature";
+                   res->reason = "malformed v1 signature"; }
+        return 1;
+    }
+    for (i = 0; i < site->signing_key_count; i++) {
+        if (strcmp(site->signing_keys[i].id, keyid) == 0) {
+            key = &site->signing_keys[i];
+            break;
+        }
+    }
+    if (!key) {
+        if (res) { res->status = 401; res->error = "unknown_signing_key";
+                   res->reason = "signing key id not configured"; }
+        return 1;
+    }
+    if (parse_timestamp(ts, &tsval) != 0) {
+        if (res) { res->status = 401; res->error = "stale_timestamp";
+                   res->reason = "malformed timestamp"; }
+        return 1;
+    }
+    {
+        unsigned skew = site->signing_max_skew ? site->signing_max_skew : 300u;
+        uint64_t diff = tsval > now_sec ? tsval - now_sec : now_sec - tsval;
+        if (diff > (uint64_t)skew) {
+            if (res) { res->status = 401; res->error = "stale_timestamp";
+                       res->reason = "timestamp outside allowed skew"; }
+            return 1;
+        }
+    }
+    {
+        size_t need = method_len + target_len + strlen(ts) + 64 + strlen(keyid)
+                      + 4 + 1;
+        canon = malloc(need);
+        if (!canon) {
+            if (res) { res->status = 500; res->error = "internal_error";
+                       res->reason = "out of memory"; }
+            return 1;
+        }
+        clen = mf_gateway_canonical(method, method_len, target, target_len,
+                                    ts, strlen(ts), body, body_len, keyid,
+                                    strlen(keyid), canon, need);
+        if (clen < 0) {
+            free(canon);
+            if (res) { res->status = 401; res->error = "invalid_signature";
+                       res->reason = "canonical string too long"; }
+            return 1;
+        }
+    }
+    hmac_sha256(key->secret, strlen(key->secret), canon, (size_t)clen, mac);
+    free(canon);
+    if (!mf_gateway_ct_equal(provided, sizeof(provided), mac, sizeof(mac))) {
+        if (res) { res->status = 401; res->error = "invalid_signature";
+                   res->reason = "HMAC mismatch"; }
+        return 1;
+    }
+    if (res) snprintf(res->signer_id, sizeof(res->signer_id), "%s", keyid);
+    return 0;
+}
+
+/* ---------- request/response transforms ---------- */
+
+int mf_gateway_has_request_transform(const Site *site) {
+    return site && (site->req_header_set_count ||
+                    site->req_header_remove_count);
+}
+
+int mf_gateway_has_response_transform(const Site *site) {
+    return site && (site->resp_header_set_count ||
+                    site->resp_header_remove_count ||
+                    site->resp_body_replace_count);
+}
+
+static int append_checked(Buffer *out, const char *data, size_t len) {
+    size_t i;
+    for (i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)data[i];
+        if (c == '\r' || c == '\n' || c == 0) return -1;
+    }
+    return buffer_append(out, data, len);
+}
+
+static int is_ident_char(unsigned char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+           (c >= '0' && c <= '9') || c == '_';
+}
+
+static int expand_vars(const char *tmpl, const MfGatewayVars *vars,
+                       Buffer *out) {
+    size_t i = 0, n = strlen(tmpl);
+    while (i < n) {
+        if (tmpl[i] != '$') {
+            size_t start = i;
+            while (i < n && tmpl[i] != '$') i++;
+            if (append_checked(out, tmpl + start, i - start)) return -1;
+            continue;
+        }
+        {
+            size_t start = i + 1, end;
+            int brace = 0;
+            const char *val = NULL;
+            size_t val_len = 0, name_len;
+            if (start < n && tmpl[start] == '{') { brace = 1; start++; }
+            end = start;
+            while (end < n && is_ident_char((unsigned char)tmpl[end])) end++;
+            if (brace) {
+                if (end >= n || tmpl[end] != '}') {
+                    if (append_checked(out, "$", 1)) return -1;
+                    i++;
+                    continue;
+                }
+            }
+            name_len = end - start;
+            if (name_len == 10 && strncmp(tmpl + start, "api_key_id", 10) == 0) {
+                val = vars && vars->api_key_id ? vars->api_key_id : "";
+                val_len = strlen(val);
+            } else if (name_len == 9 &&
+                       strncmp(tmpl + start, "client_ip", 9) == 0) {
+                val = vars && vars->client_ip ? vars->client_ip : "";
+                val_len = strlen(val);
+            } else if (name_len == 10 &&
+                       strncmp(tmpl + start, "request_id", 10) == 0) {
+                val = vars && vars->request_id ? vars->request_id : "";
+                val_len = strlen(val);
+            } else if (name_len == 6 &&
+                       strncmp(tmpl + start, "method", 6) == 0) {
+                val = vars && vars->method ? vars->method : "";
+                val_len = vars && vars->method ? vars->method_len : 0;
+            } else if (name_len == 4 &&
+                       strncmp(tmpl + start, "path", 4) == 0) {
+                val = vars && vars->path ? vars->path : "";
+                val_len = vars && vars->path ? vars->path_len : 0;
+            }
+            if (val) {
+                if (append_checked(out, val, val_len)) return -1;
+                i = brace ? end + 1 : end;
+            } else {
+                if (append_checked(out, "$", 1)) return -1;
+                i++;
+            }
+        }
+    }
+    return 0;
+}
+
+int mf_gateway_build_request_headers(const Site *site, const char *raw,
+                                     size_t raw_len,
+                                     const MfGatewayVars *vars, Buffer *out) {
+    GwHdrIter it;
+    const char *nm, *val, *first_nl;
+    size_t nl, vl, line_len;
+    unsigned i;
+    if (!site || !raw || !out) return -1;
+    out->len = 0;
+    if (out->data) out->data[0] = 0;
+    if (!mf_gateway_has_request_transform(site)) return 0;
+    if (gw_hdr_iter_init(&it, raw, raw_len) != 0) return -1;
+    first_nl = memchr(raw, '\n', raw_len);
+    if (!first_nl) return -1;
+    line_len = (size_t)(first_nl - raw) + 1;
+    if (buffer_append(out, raw, line_len)) return -1;
+    while (gw_hdr_next(&it, &nm, &nl, &val, &vl)) {
+        int drop = 0;
+        for (i = 0; i < site->req_header_remove_count; i++)
+            if (name_ieq(nm, nl, site->req_header_remove[i])) drop = 1;
+        for (i = 0; i < site->req_header_set_count; i++)
+            if (name_ieq(nm, nl, site->req_header_set[i].name)) drop = 1;
+        if (drop) continue;
+        if (append_checked(out, nm, nl) ||
+            buffer_puts(out, ": ") ||
+            append_checked(out, val, vl) ||
+            buffer_puts(out, "\r\n"))
+            return -1;
+    }
+    for (i = 0; i < site->req_header_set_count; i++) {
+        const MfHeaderRule *hr = &site->req_header_set[i];
+        Buffer valbuf = {0};
+        if (!header_name_valid(hr->name)) return -1;
+        if (expand_vars(hr->value, vars, &valbuf)) {
+            buffer_free(&valbuf);
+            return -1;
+        }
+        if (buffer_append(out, hr->name, strlen(hr->name)) ||
+            buffer_puts(out, ": ") ||
+            append_checked(out, valbuf.data ? valbuf.data : "", valbuf.len) ||
+            buffer_puts(out, "\r\n")) {
+            buffer_free(&valbuf);
+            return -1;
+        }
+        buffer_free(&valbuf);
+    }
+    if (buffer_puts(out, "\r\n")) return -1;
+    if (out->len > 131072) return -1;
+    return 0;
+}
+
+static int body_replace_all(const char *body, size_t body_len,
+                            const Site *site, Buffer *out) {
+    Buffer cur = {0};
+    unsigned r;
+    if (body_len && buffer_append(&cur, body, body_len)) return -1;
+    for (r = 0; r < site->resp_body_replace_count; r++) {
+        const MfBodyRule *br = &site->resp_body_replace[r];
+        size_t mlen = strlen(br->match), rlen = strlen(br->replace);
+        const char *p, *end, *hit;
+        Buffer next = {0};
+        if (mlen == 0) continue;
+        p = cur.data ? cur.data : "";
+        end = p + cur.len;
+        while (p < end) {
+            const char *q = p;
+            hit = NULL;
+            while (q + mlen <= end) {
+                if (memcmp(q, br->match, mlen) == 0) { hit = q; break; }
+                q++;
+            }
+            if (!hit) {
+                if (buffer_append(&next, p, (size_t)(end - p))) {
+                    buffer_free(&cur); buffer_free(&next); return -1;
+                }
+                break;
+            }
+            if (hit > p && buffer_append(&next, p, (size_t)(hit - p))) {
+                buffer_free(&cur); buffer_free(&next); return -1;
+            }
+            if (rlen && buffer_append(&next, br->replace, rlen)) {
+                buffer_free(&cur); buffer_free(&next); return -1;
+            }
+            if (next.len > 32u * 1024u * 1024u) {
+                buffer_free(&cur); buffer_free(&next); return -1;
+            }
+            p = hit + mlen;
+        }
+        buffer_free(&cur);
+        cur = next;
+    }
+    *out = cur;
+    return 0;
+}
+
+int mf_gateway_filter_response(const Site *site, Buffer *resp,
+                               const MfGatewayVars *vars) {
+    GwHdrIter it;
+    const char *nm, *val, *base, *first_nl, *sep = NULL;
+    size_t nl, vl, n, slen, hdr_end, body_len;
+    int have_cl = 0, have_te = 0, body_changed = 0, body_modified = 0;
+    int changed = 0;
+    Buffer body = {0}, nb = {0};
+    unsigned i;
+    if (!site || !resp || !resp->data) return 0;
+    if (!mf_gateway_has_response_transform(site)) return 0;
+    n = resp->len;
+    if (n < 17) return 0;
+    base = resp->data;
+    if (memcmp(base, "HTTP/1.", 7) != 0) return 0;
+    for (size_t k = 0; k + 3 < n; k++) {
+        if (base[k] == '\r' && base[k + 1] == '\n' &&
+            base[k + 2] == '\r' && base[k + 3] == '\n') {
+            sep = base + k;
+            break;
+        }
+    }
+    if (!sep) return 0;
+    first_nl = memchr(base, '\n', n);
+    if (!first_nl || first_nl > sep) return 0;
+    slen = (size_t)(first_nl - base) + 1;
+    hdr_end = (size_t)(sep - base) + 4;
+    body_len = n - hdr_end;
+    if (gw_hdr_iter_init(&it, base, hdr_end) != 0) return 0;
+    while (gw_hdr_next(&it, &nm, &nl, &val, &vl)) {
+        if (name_ieq(nm, nl, "content-length")) have_cl++;
+        if (name_ieq(nm, nl, "transfer-encoding")) have_te = 1;
+    }
+    if (site->resp_body_replace_count && have_cl == 1 && !have_te &&
+        body_len > 0) {
+        if (body_replace_all(base + hdr_end, body_len, site, &body) != 0) {
+            buffer_free(&body);
+            return -1;
+        }
+        if (body.len != body_len) {
+            body_changed = 1;
+            body_modified = 1;
+        } else if (body_len && memcmp(body.data ? body.data : "",
+                                      base + hdr_end, body_len) != 0) {
+            body_modified = 1;
+        }
+    }
+    if (buffer_append(&nb, base, slen)) {
+        buffer_free(&body); return -1;
+    }
+    if (gw_hdr_iter_init(&it, base, hdr_end) != 0) {
+        buffer_free(&body); return -1;
+    }
+    while (gw_hdr_next(&it, &nm, &nl, &val, &vl)) {
+        int drop = 0;
+        for (i = 0; i < site->resp_header_remove_count; i++)
+            if (name_ieq(nm, nl, site->resp_header_remove[i])) drop = 1;
+        for (i = 0; i < site->resp_header_set_count; i++)
+            if (name_ieq(nm, nl, site->resp_header_set[i].name)) drop = 1;
+        if (body_changed && name_ieq(nm, nl, "content-length")) drop = 1;
+        if (drop) { changed = 1; continue; }
+        if (append_checked(&nb, nm, nl) || buffer_puts(&nb, ": ") ||
+            append_checked(&nb, val, vl) || buffer_puts(&nb, "\r\n")) {
+            buffer_free(&nb); buffer_free(&body); return -1;
+        }
+    }
+    if (body_changed) {
+        char clbuf[64];
+        int cln = snprintf(clbuf, sizeof(clbuf), "Content-Length: %zu\r\n",
+                           body.len);
+        if (cln <= 0 || buffer_append(&nb, clbuf, (size_t)cln)) {
+            buffer_free(&nb); buffer_free(&body); return -1;
+        }
+        changed = 1;
+    }
+    for (i = 0; i < site->resp_header_set_count; i++) {
+        const MfHeaderRule *hr = &site->resp_header_set[i];
+        Buffer valbuf = {0};
+        if (!header_name_valid(hr->name) ||
+            expand_vars(hr->value, vars, &valbuf)) {
+            buffer_free(&valbuf); buffer_free(&nb); buffer_free(&body);
+            return -1;
+        }
+        if (append_checked(&nb, hr->name, strlen(hr->name)) ||
+            buffer_puts(&nb, ": ") ||
+            append_checked(&nb, valbuf.data ? valbuf.data : "", valbuf.len) ||
+            buffer_puts(&nb, "\r\n")) {
+            buffer_free(&valbuf); buffer_free(&nb); buffer_free(&body);
+            return -1;
+        }
+        buffer_free(&valbuf);
+        changed = 1;
+    }
+    if (buffer_puts(&nb, "\r\n")) {
+        buffer_free(&nb); buffer_free(&body); return -1;
+    }
+    if (body_modified) {
+        if (body.len && buffer_append(&nb, body.data, body.len)) {
+            buffer_free(&nb); buffer_free(&body); return -1;
+        }
+        changed = 1;
+    } else if (body_len) {
+        if (buffer_append(&nb, base + hdr_end, body_len)) {
+            buffer_free(&nb); buffer_free(&body); return -1;
+        }
+    }
+    buffer_free(&body);
+    if (!changed) {
+        buffer_free(&nb);
+        return 0;
+    }
+    buffer_free(resp);
+    *resp = nb;
+    return 1;
+}
