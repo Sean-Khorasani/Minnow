@@ -810,6 +810,78 @@ static void test_conn_state_init(void) {
     check(ok, "quic-conn-state-init");
 }
 
+
+static void test_datagram_frames(void) {
+    uint8_t buf[64];
+    const uint8_t msg[] = { 0xde, 0xad, 0xbe, 0xef };
+    QuicFrame f;
+    size_t consumed = 0;
+    int n, ok = 1;
+    /* With LEN bit (0x31). */
+    n = quic_frame_encode_datagram(buf, sizeof(buf), msg, sizeof(msg), 1);
+    if (n != 6 || buf[0] != QUIC_FRAME_DATAGRAM_LEN || buf[1] != 4) ok = 0;
+    if (quic_frame_decode(buf, (size_t)n, &f, &consumed) != 0 ||
+        f.type != QUIC_FRAME_DATAGRAM_LEN || f.data_len != 4 ||
+        memcmp(f.data, msg, 4) != 0 || consumed != (size_t)n) ok = 0;
+    /* Without LEN bit (0x30): data extends to end of packet. */
+    n = quic_frame_encode_datagram(buf, sizeof(buf), msg, sizeof(msg), 0);
+    if (n != 5 || buf[0] != QUIC_FRAME_DATAGRAM) ok = 0;
+    if (quic_frame_decode(buf, (size_t)n, &f, &consumed) != 0 ||
+        f.type != QUIC_FRAME_DATAGRAM || f.data_len != 4 ||
+        memcmp(f.data, msg, 4) != 0 || consumed != (size_t)n) ok = 0;
+    /* Empty datagram allowed. */
+    n = quic_frame_encode_datagram(buf, sizeof(buf), NULL, 0, 1);
+    if (n != 2 || quic_frame_decode(buf, (size_t)n, &f, &consumed) != 0 ||
+        f.data_len != 0) ok = 0;
+    n = quic_frame_encode_datagram(buf, sizeof(buf), NULL, 0, 0);
+    if (n != 1 || quic_frame_decode(buf, (size_t)n, &f, &consumed) != 0 ||
+        f.data_len != 0) ok = 0;
+    /* Truncated length/body rejected. */
+    {
+        uint8_t bad1[] = { QUIC_FRAME_DATAGRAM_LEN, 0x40 };
+        uint8_t bad2[] = { QUIC_FRAME_DATAGRAM_LEN, 0x05, 1, 2 };
+        if (quic_frame_decode(bad1, sizeof(bad1), &f, &consumed) == 0) ok = 0;
+        if (quic_frame_decode(bad2, sizeof(bad2), &f, &consumed) == 0) ok = 0;
+    }
+    /* RESET_STREAM_AT frame (0x24) codec. */
+    {
+        uint8_t rsat[] = { QUIC_FRAME_RESET_STREAM_AT, 0x04, 0x40, 0x64,
+                           0x40, 0x80, 0x40, 0x40 };
+        if (quic_frame_decode(rsat, sizeof(rsat), &f, &consumed) != 0 ||
+            f.type != QUIC_FRAME_RESET_STREAM_AT || f.stream_id != 4 ||
+            f.error_code != 100 || f.final_size != 128 ||
+            f.limit != 64 || consumed != sizeof(rsat)) ok = 0;
+        if (quic_frame_decode(rsat, sizeof(rsat) - 1, &f, &consumed) == 0)
+            ok = 0;
+    }
+    check(ok, "quic-datagram-frame-codec");
+}
+
+static void test_transport_params_datagram_reset(void) {
+    QuicTransportParams tp, got;
+    uint8_t buf[256];
+    size_t n = 0;
+    int ok = 1;
+    quic_transport_params_defaults(&tp);
+    tp.max_datagram_frame_size = 65535;
+    tp.reset_stream_at = 1;
+    if (quic_transport_params_encode(&tp, buf, sizeof(buf), &n) != 0) ok = 0;
+    if (quic_transport_params_decode(buf, n, &got) != 0) ok = 0;
+    else if (got.max_datagram_frame_size != 65535 || !got.reset_stream_at)
+        ok = 0;
+    /* Non-empty reset_stream_at value is a transport parameter error. */
+    {
+        uint8_t bad[] = { 0x1d, 0x01, 0x00 };
+        if (quic_transport_params_decode(bad, sizeof(bad), &got) == 0) ok = 0;
+    }
+    /* Defaults encode no datagram/reset parameters. */
+    quic_transport_params_defaults(&tp);
+    n = 0;
+    if (quic_transport_params_encode(&tp, buf, sizeof(buf), &n) != 0 || n != 0)
+        ok = 0;
+    check(ok, "quic-transport-params-datagram-reset");
+}
+
 int main(void) {
     test_varint_rfc_examples();
     test_hp_rfc9001();
@@ -829,6 +901,8 @@ int main(void) {
     test_stream_flow_control();
     test_anti_amplification();
     test_conn_state_init();
+    test_datagram_frames();
+    test_transport_params_datagram_reset();
     if (failures) {
         fprintf(stderr, "%d QUIC test(s) failed\n", failures);
         return 1;
