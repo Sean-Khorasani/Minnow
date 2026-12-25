@@ -36,7 +36,10 @@
 #define H3_SETTINGS_QPACK_BLOCKED_STREAMS    0x07
 #define H3_SETTINGS_ENABLE_CONNECT_PROTOCOL  0x08
 #define H3_SETTINGS_H3_DATAGRAM              0x33
-#define H3_SETTINGS_ENABLE_WEBTRANSPORT      0x2b603742u
+#define H3_SETTINGS_WT_ENABLED               0x20b8933bu
+#define H3_SETTINGS_WT_INITIAL_MAX_STREAMS_UNI  0x2b64u
+#define H3_SETTINGS_WT_INITIAL_MAX_STREAMS_BIDI 0x2b65u
+#define H3_SETTINGS_WT_INITIAL_MAX_DATA         0x2b61u
 
 /* HTTP/3 / QPACK error codes (RFC 9114 §8.1, RFC 9204 §6). */
 #define H3_ERR_NO_ERROR                      0x0100
@@ -59,6 +62,24 @@
 #define H3_ERR_QPACK_DECOMPRESSION_FAILED    0x0200
 #define H3_ERR_QPACK_ENCODER_STREAM_ERROR    0x0201
 #define H3_ERR_QPACK_DECODER_STREAM_ERROR    0x0202
+#define H3_ERR_DATAGRAM_ERROR                0x0033
+
+/* WebTransport over HTTP/3 (draft-ietf-webtrans-http3-17). */
+#define H3_STREAM_WEBTRANSPORT               0x54
+#define H3_WT_STREAM_SIGNAL                  0x41
+#define H3_WT_DRAIN_SESSION                  0x78ae
+#define H3_WT_CLOSE_SESSION                  0x2843
+#define H3_WT_MAX_STREAMS_BIDI               0x190B4D3F
+#define H3_WT_MAX_STREAMS_UNI                0x190B4D40
+#define H3_WT_MAX_DATA                       0x190B4D3D
+#define H3_WT_DATA_BLOCKED                   0x190B4D41
+#define H3_WT_STREAMS_BLOCKED_BIDI           0x190B4D43
+#define H3_WT_STREAMS_BLOCKED_UNI            0x190B4D44
+#define H3_ERR_WT_BUFFERED_STREAM_REJECTED   0x3994bd84
+#define H3_ERR_WT_SESSION_GONE               0x170d7b68
+#define H3_ERR_WT_FLOW_CONTROL_ERROR         0x045d4487
+#define H3_ERR_WT_ALPN_ERROR                 0x0817b3dd
+#define H3_ERR_WT_REQUIREMENTS_NOT_MET       0x212c0d48
 
 /* QUIC variable-length integers (RFC 9000 §16) used throughout HTTP/3. */
 size_t h3_varint_len(uint64_t value);
@@ -87,7 +108,10 @@ typedef struct {
     int has_max_field_section_size;
     uint64_t enable_connect_protocol;
     uint64_t h3_datagram;
-    uint64_t enable_webtransport;
+    uint64_t enable_webtransport;   /* SETTINGS_WT_ENABLED (draft-17 codepoint) */
+    uint64_t wt_initial_max_streams_uni;
+    uint64_t wt_initial_max_streams_bidi;
+    uint64_t wt_initial_max_data;
 } H3Settings;
 
 void h3_settings_defaults(H3Settings *s);
@@ -108,6 +132,9 @@ typedef struct {
     size_t authority_len;
     const char *path;
     size_t path_len;
+    const char *protocol;      /* :protocol (extended CONNECT), else NULL */
+    size_t protocol_len;
+    int is_connect;
     const uint8_t *body;
     size_t body_len;
     uint64_t stream_id;
@@ -128,9 +155,18 @@ typedef struct {
      * the QUIC FIN on the last byte (or sends an empty FIN). Returns 0 or -1. */
     int (*send_stream)(void *arg, uint64_t stream_id,
                        const uint8_t *data, size_t len, int fin);
-    /* Dispatch a fully received, validated request. Fills *resp and returns
-     * 0 on success; nonzero produces an internally generated 500 response. */
+    /* Dispatch a fully received, validated request (or a CONNECT request
+     * immediately after its headers). Fills *resp and returns 0 on success;
+     * nonzero produces an internally generated 500 response. */
     int (*serve)(void *arg, const H3Request *req, H3Response *resp);
+    /* WebTransport application callbacks (draft-17). */
+    void (*wt_stream)(void *arg, uint64_t session_id, uint64_t stream_id,
+                      int is_uni, const uint8_t *data, size_t len, int fin);
+    void (*wt_datagram)(void *arg, uint64_t session_id,
+                        const uint8_t *data, size_t len);
+    /* Queue a QUIC DATAGRAM frame carrying an HTTP/3 Datagram (server layer
+     * checks peer max_datagram_frame_size and returns 0 or -1). */
+    int (*send_datagram)(void *arg, const uint8_t *data, size_t len);
 } H3Callbacks;
 
 typedef struct H3Conn H3Conn;
@@ -159,5 +195,22 @@ const H3Settings *h3_conn_local_settings(const H3Conn *h3);
 uint64_t h3_conn_control_stream_id(const H3Conn *h3);
 uint64_t h3_conn_qpack_encoder_stream_id(const H3Conn *h3);
 uint64_t h3_conn_qpack_decoder_stream_id(const H3Conn *h3);
+
+/* Feed one received QUIC DATAGRAM payload (HTTP/3 Datagram: Quarter Stream ID
+ * + payload). Returns 0 or an H3_ERR_* connection error code. */
+uint64_t h3_conn_on_datagram(H3Conn *h3, const uint8_t *data, size_t len);
+/* Send arbitrary bytes on an open stream (e.g. WebTransport bidi echo). */
+int h3_conn_send_raw(H3Conn *h3, uint64_t stream_id,
+                     const uint8_t *data, size_t len, int fin);
+/* Send an HTTP/3 Datagram on an active WebTransport session (encodes the
+ * quarter stream ID and calls send_datagram). Returns 0 or -1. */
+int h3_conn_wt_send_datagram(H3Conn *h3, uint64_t session_id,
+                             const uint8_t *data, size_t len);
+/* Send a Capsule on the WebTransport CONNECT stream as a DATA frame. */
+int h3_conn_wt_send_capsule(H3Conn *h3, uint64_t session_id,
+                            uint64_t capsule_type,
+                            const uint8_t *payload, size_t len,
+                            int fin);
+int h3_conn_wt_session_active(const H3Conn *h3, uint64_t session_id);
 
 #endif /* MF_HTTP3_H */
