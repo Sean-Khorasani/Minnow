@@ -33,6 +33,22 @@ typedef struct {
     int resp_status;
     int echo_body;
     const char *resp_body;
+    /* WebTransport / HTTP Datagram captures */
+    int wt_calls;
+    int wt_fin_seen;
+    int wt_is_uni;
+    uint64_t wt_session;
+    uint64_t wt_stream;
+    unsigned char wt_data[256];
+    size_t wt_len;
+    int dg_calls;
+    uint64_t dg_session;
+    unsigned char dg_data[256];
+    size_t dg_len;
+    unsigned char out_dg[256];
+    size_t out_dg_len;
+    int is_connect;
+    char protocol[32];
 } TestCtx;
 
 static void ctx_free(TestCtx *ctx) {
@@ -63,6 +79,41 @@ static char *dupstr(const char *s, size_t n) {
     return p;
 }
 
+static void test_wt_stream_cb(void *arg, uint64_t session_id,
+                              uint64_t stream_id, int is_uni,
+                              const uint8_t *data, size_t len, int fin) {
+    TestCtx *ctx = (TestCtx *)arg;
+    ctx->wt_calls++;
+    ctx->wt_session = session_id;
+    ctx->wt_stream = stream_id;
+    ctx->wt_is_uni = is_uni;
+    if (len) {
+        size_t room = sizeof(ctx->wt_data) - ctx->wt_len;
+        if (len > room) len = room;
+        memcpy(ctx->wt_data + ctx->wt_len, data, len);
+        ctx->wt_len += len;
+    }
+    if (fin) ctx->wt_fin_seen = 1;
+}
+
+static void test_wt_datagram_cb(void *arg, uint64_t session_id,
+                                const uint8_t *data, size_t len) {
+    TestCtx *ctx = (TestCtx *)arg;
+    ctx->dg_calls++;
+    ctx->dg_session = session_id;
+    if (len > sizeof(ctx->dg_data)) len = sizeof(ctx->dg_data);
+    if (len) memcpy(ctx->dg_data, data, len);
+    ctx->dg_len = len;
+}
+
+static int test_send_datagram_cb(void *arg, const uint8_t *data, size_t len) {
+    TestCtx *ctx = (TestCtx *)arg;
+    if (ctx->send_fail || len > sizeof(ctx->out_dg)) return -1;
+    if (len) memcpy(ctx->out_dg, data, len);
+    ctx->out_dg_len = len;
+    return 0;
+}
+
 static int test_serve(void *arg, const H3Request *req, H3Response *resp) {
     TestCtx *ctx = (TestCtx *)arg;
     const char *body = "hello";
@@ -81,6 +132,16 @@ static int test_serve(void *arg, const H3Request *req, H3Response *resp) {
     ctx->body_len = req->body_len < sizeof(ctx->body) ? req->body_len
                                                       : sizeof(ctx->body);
     if (ctx->body_len) memcpy(ctx->body, req->body, ctx->body_len);
+    ctx->is_connect = req->is_connect;
+    ctx->protocol[0] = 0;
+    if (req->protocol && req->protocol_len < sizeof(ctx->protocol)) {
+        memcpy(ctx->protocol, req->protocol, req->protocol_len);
+        ctx->protocol[req->protocol_len] = 0;
+    }
+    if (req->is_connect) {
+        resp->status = ctx->resp_status ? ctx->resp_status : 200;
+        return 0;
+    }
     resp->status = ctx->resp_status ? ctx->resp_status : 200;
     resp->headers = calloc(1, sizeof(HHeader));
     if (!resp->headers) return -1;
@@ -110,6 +171,9 @@ static H3Conn *make_conn(TestCtx *ctx, H3Settings *local) {
     cb.arg = ctx;
     cb.send_stream = test_send;
     cb.serve = test_serve;
+    cb.wt_stream = test_wt_stream_cb;
+    cb.wt_datagram = test_wt_datagram_cb;
+    cb.send_datagram = test_send_datagram_cb;
     return h3_conn_new(&cb, local);
 }
 
@@ -189,13 +253,23 @@ static void test_settings_codec(void) {
     s.qpack_blocked_streams = 0;
     s.max_field_section_size = 65536;
     s.has_max_field_section_size = 1;
+    s.enable_connect_protocol = 1;
+    s.h3_datagram = 1;
+    s.enable_webtransport = 1;
+    s.wt_initial_max_streams_uni = 16;
+    s.wt_initial_max_streams_bidi = 16;
+    s.wt_initial_max_data = 1048576;
     if (h3_settings_encode_frame(&out, &s) != 0) ok = 0;
     if (h3_frame_decode((const uint8_t *)out.data, out.len, &f,
                         &consumed) != 0 || f.type != H3_FRAME_SETTINGS)
         ok = 0;
     rc = h3_settings_parse(f.payload, f.payload_len, &p);
     if (rc != 0 || p.max_field_section_size != 65536 ||
-        !p.has_max_field_section_size || p.qpack_max_table_capacity != 0)
+        !p.has_max_field_section_size || p.qpack_max_table_capacity != 0 ||
+        p.enable_connect_protocol != 1 || p.h3_datagram != 1 ||
+        p.enable_webtransport != 1 || p.wt_initial_max_streams_uni != 16 ||
+        p.wt_initial_max_streams_bidi != 16 ||
+        p.wt_initial_max_data != 1048576)
         ok = 0;
     buffer_free(&out);
 
@@ -296,6 +370,13 @@ static void feed_client_control(H3Conn *h3, const H3Settings *cs, int qpack_stre
     }
 }
 
+static int append_varint(Buffer *out, uint64_t v) {
+    uint8_t b[8];
+    int n = h3_varint_encode(b, sizeof(b), v);
+    if (n < 0) return -1;
+    return buffer_append(out, b, (size_t)n);
+}
+
 static int build_request_block(const HpackField *fields, size_t n, Buffer *out) {
     QpackEncoder enc;
     Buffer sec = {0};
@@ -359,7 +440,7 @@ static void test_request_response_basic(void) {
         { "user-agent", 10, "minnow-test", 11, 0 },
     };
     Buffer req = {0};
-    SentChunk *chunk;
+    SentChunk *chunk = NULL;
     HHeader rh[8];
     size_t n = 0, blen = 0;
     unsigned char body[64];
@@ -756,6 +837,257 @@ static void test_qpack_stream_errors(void) {
     check(ok, "http3-qpack-and-stream-errors");
 }
 
+
+static void test_http3_datagrams_and_webtransport(void) {
+    TestCtx ctx;
+    H3Conn *h3;
+    H3Settings local, cs;
+    static const HpackField cf[] = {
+        { ":method", 7, "CONNECT", 7, 0 },
+        { ":scheme", 7, "https", 5, 0 },
+        { ":authority", 10, "alpha.local", 11, 0 },
+        { ":path", 5, "/wt", 3, 0 },
+        { ":protocol", 9, "webtransport-h3", 15, 0 },
+    };
+    Buffer req = {0}, b = {0};
+    SentChunk *chunk = NULL;
+    HHeader rh[8];
+    size_t n = 0, blen = 0, req_len = 0, pos = 0;
+    unsigned char body[64];
+    int ok = 1;
+    memset(&local, 0, sizeof(local));
+    local.max_field_section_size = 65536;
+    local.has_max_field_section_size = 1;
+    local.enable_connect_protocol = 1;
+    local.h3_datagram = 1;
+    local.enable_webtransport = 1;
+    local.wt_initial_max_streams_uni = 16;
+    local.wt_initial_max_streams_bidi = 16;
+    local.wt_initial_max_data = 1048576;
+    h3 = make_conn(&ctx, &local);
+    if (!h3 || h3_conn_start(h3) != 0) ok = 0;
+
+    /* CONNECT before client SETTINGS must wait (server may not process WT
+     * requests until client settings arrive). */
+    if (build_request_block(cf, 5, &req) != 0) ok = 0;
+    req_len = req.len;
+    if (h3_conn_on_stream(h3, 0, 0, (const uint8_t *)req.data, req.len, 0) != 0)
+        ok = 0;
+    if (ctx.serve_calls != 0 || h3_conn_wt_session_active(h3, 0) != 0 ||
+        find_sent(&ctx, 0, 0, &chunk)) ok = 0;
+
+    h3_settings_defaults(&cs);
+    cs.h3_datagram = 1;
+    {
+        Buffer ctl = {0};
+        uint8_t t = H3_STREAM_CONTROL;
+        buffer_append(&ctl, &t, 1);
+        h3_settings_encode_frame(&ctl, &cs);
+        if (h3_conn_on_stream(h3, 2, 0, (const uint8_t *)ctl.data,
+                              ctl.len, 0) != 0) ok = 0;
+        buffer_free(&ctl);
+    }
+    /* Settings arrival resumes the pending CONNECT and registers session 0;
+     * 2xx CONNECT response HEADERS keeps the stream open (fin=0). */
+    if (ctx.serve_calls != 1 || !ctx.is_connect ||
+        strcmp(ctx.protocol, "webtransport-h3") != 0 ||
+        h3_conn_wt_session_active(h3, 0) != 1) ok = 0;
+    if (!find_sent(&ctx, 0, 0, &chunk) || chunk->fin) {
+        ok = 0;
+    } else if (!decode_response_stream(chunk, rh, 8, &n, body, sizeof(body),
+                                       &blen)) {
+        ok = 0;
+    } else {
+        int saw200 = 0;
+        for (size_t i = 0; i < n; i++)
+            if (!strcmp(rh[i].name, ":status") &&
+                !strcmp(rh[i].value, "200")) saw200 = 1;
+        if (!saw200) ok = 0;
+        hpack_headers_free(rh, n);
+    }
+
+    /* Client bidirectional WebTransport stream: varint 0x41, session ID,
+     * raw payload. */
+    {
+        Buffer wt = {0};
+        append_varint(&wt, H3_WT_STREAM_SIGNAL);
+        append_varint(&wt, 0);
+        buffer_append(&wt, "ping", 4);
+        if (h3_conn_on_stream(h3, 4, 0, (const uint8_t *)wt.data, wt.len, 0) != 0)
+            ok = 0;
+        if (ctx.wt_calls != 1 || ctx.wt_session != 0 || ctx.wt_stream != 4 ||
+            ctx.wt_is_uni != 0 || ctx.wt_len != 4 ||
+            memcmp(ctx.wt_data, "ping", 4) != 0 || ctx.wt_fin_seen) ok = 0;
+        if (h3_conn_on_stream(h3, 4, wt.len, NULL, 0, 1) != 0) ok = 0;
+        if (!ctx.wt_fin_seen) ok = 0;
+        buffer_free(&wt);
+    }
+    /* Client unidirectional WebTransport stream type 0x54. */
+    {
+        Buffer wt = {0};
+        append_varint(&wt, H3_STREAM_WEBTRANSPORT);
+        append_varint(&wt, 0);
+        buffer_append(&wt, "up", 2);
+        if (h3_conn_on_stream(h3, 6, 0, (const uint8_t *)wt.data, wt.len, 1) != 0)
+            ok = 0;
+        if (ctx.wt_stream != 6 || ctx.wt_is_uni != 1 || ctx.wt_len != 6 ||
+            memcmp(ctx.wt_data + 4, "up", 2) != 0 || !ctx.wt_fin_seen) ok = 0;
+        buffer_free(&wt);
+    }
+
+    /* HTTP Datagram send (quarter stream id 0 + payload) and receive. */
+    if (h3_conn_wt_send_datagram(h3, 0, (const uint8_t *)"dg", 2) != 0) ok = 0;
+    if (ctx.out_dg_len != 3 || ctx.out_dg[0] != 0x00 ||
+        memcmp(ctx.out_dg + 1, "dg", 2) != 0) ok = 0;
+    {
+        uint8_t dg[6] = { 0x00, 'p', 'o', 'n', 'g', '!' };
+        if (h3_conn_on_datagram(h3, dg, sizeof(dg)) != 0) ok = 0;
+        if (ctx.dg_calls != 1 || ctx.dg_session != 0 || ctx.dg_len != 5 ||
+            memcmp(ctx.dg_data, "pong!", 5) != 0) ok = 0;
+    }
+
+    /* Capsules on the CONNECT stream: known flow-control and drain capsules
+     * accepted; WT_CLOSE_SESSION closes the session and sends FIN. */
+    {
+        Buffer cap = {0}, val = {0};
+        append_varint(&val, 4096);
+        append_varint(&cap, H3_WT_MAX_DATA);
+        append_varint(&cap, val.len);
+        buffer_append(&cap, val.data, val.len);
+        buffer_free(&val);
+        append_varint(&cap, H3_WT_DRAIN_SESSION);
+        append_varint(&cap, 0);
+        h3_frame_encode(&b, H3_FRAME_DATA, (const uint8_t *)cap.data, cap.len);
+        if (h3_conn_on_stream(h3, 0, req_len, (const uint8_t *)b.data,
+                              b.len, 0) != 0) ok = 0;
+        pos = req_len + b.len;
+        if (!h3_conn_wt_session_active(h3, 0)) ok = 0;
+        buffer_free(&b);
+        buffer_free(&cap);
+    }
+    {
+        Buffer cap = {0};
+        uint8_t code[4] = { 0, 0, 0, 0 };
+        append_varint(&cap, H3_WT_CLOSE_SESSION);
+        append_varint(&cap, 4);
+        buffer_append(&cap, code, 4);
+        h3_frame_encode(&b, H3_FRAME_DATA, (const uint8_t *)cap.data, cap.len);
+        if (h3_conn_on_stream(h3, 0, pos, (const uint8_t *)b.data,
+                              b.len, 0) != 0) ok = 0;
+        pos += b.len;
+        if (h3_conn_wt_session_active(h3, 0)) ok = 0;
+        if (!find_sent(&ctx, 0, 1, &chunk) || !chunk->fin ||
+            chunk->data.len != 0) ok = 0;
+        buffer_free(&b);
+        buffer_free(&cap);
+    }
+    /* Data after WT_CLOSE_SESSION on the CONNECT stream is malformed. */
+    {
+        Buffer cap = {0};
+        append_varint(&cap, H3_WT_DRAIN_SESSION);
+        append_varint(&cap, 0);
+        h3_frame_encode(&b, H3_FRAME_DATA, (const uint8_t *)cap.data, cap.len);
+        if (h3_conn_on_stream(h3, 0, pos, (const uint8_t *)b.data,
+                              b.len, 0) != H3_ERR_MESSAGE_ERROR) ok = 0;
+        buffer_free(&b);
+        buffer_free(&cap);
+    }
+    buffer_free(&req);
+    h3_conn_destroy(h3);
+    ctx_free(&ctx);
+    check(ok, "http3-datagrams-and-webtransport");
+}
+
+static void test_http3_datagram_errors(void) {
+    int ok = 1;
+    H3Settings local, cs;
+    memset(&local, 0, sizeof(local));
+    local.h3_datagram = 1;
+    local.enable_connect_protocol = 1;
+    local.enable_webtransport = 1;
+    local.has_max_field_section_size = 1;
+    local.max_field_section_size = 65536;
+
+    /* Datagram before peer SETTINGS -> H3_DATAGRAM_ERROR. */
+    {
+        TestCtx ctx; H3Conn *h3 = make_conn(&ctx, &local);
+        uint8_t dg[] = { 0x00, 'x' };
+        if (h3_conn_on_datagram(h3, dg, sizeof(dg)) != H3_ERR_DATAGRAM_ERROR)
+            ok = 0;
+        h3_conn_destroy(h3); ctx_free(&ctx);
+    }
+    /* Truncated datagram payload (empty) -> H3_DATAGRAM_ERROR; quarter stream
+     * ID > 2^60-1 -> H3_DATAGRAM_ERROR. */
+    {
+        TestCtx ctx; H3Conn *h3 = make_conn(&ctx, &local);
+        uint8_t q[8];
+        int n = h3_varint_encode(q, sizeof(q), (uint64_t)1 << 60);
+        if (h3_conn_on_datagram(h3, NULL, 0) != H3_ERR_DATAGRAM_ERROR) ok = 0;
+        h3_conn_destroy(h3); ctx_free(&ctx);
+        h3 = make_conn(&ctx, &local);
+        h3_settings_defaults(&cs); cs.h3_datagram = 1;
+        {
+            Buffer ctl = {0}; uint8_t t = H3_STREAM_CONTROL;
+            buffer_append(&ctl, &t, 1); h3_settings_encode_frame(&ctl, &cs);
+            h3_conn_on_stream(h3, 2, 0, (const uint8_t *)ctl.data, ctl.len, 0);
+            buffer_free(&ctl);
+        }
+        if (n <= 0 || h3_conn_on_datagram(h3, q, (size_t)n) !=
+            H3_ERR_DATAGRAM_ERROR) ok = 0;
+        h3_conn_destroy(h3); ctx_free(&ctx);
+    }
+    /* Datagram associated with a plain GET request -> H3_DATAGRAM_ERROR. */
+    {
+        TestCtx ctx; H3Conn *h3 = make_conn(&ctx, &local);
+        static const HpackField gf[] = {
+            { ":method", 7, "GET", 3, 0 },
+            { ":scheme", 7, "https", 5, 0 },
+            { ":authority", 10, "alpha.local", 11, 0 },
+            { ":path", 5, "/", 1, 0 },
+        };
+        Buffer req = {0};
+        uint8_t dg[] = { 0x00, 'x' };
+        h3_settings_defaults(&cs); cs.h3_datagram = 1;
+        {
+            Buffer ctl = {0}; uint8_t t = H3_STREAM_CONTROL;
+            buffer_append(&ctl, &t, 1); h3_settings_encode_frame(&ctl, &cs);
+            h3_conn_on_stream(h3, 2, 0, (const uint8_t *)ctl.data, ctl.len, 0);
+            buffer_free(&ctl);
+        }
+        build_request_block(gf, 4, &req);
+        if (h3_conn_on_stream(h3, 0, 0, (const uint8_t *)req.data, req.len, 0) != 0)
+            ok = 0;
+        if (h3_conn_on_datagram(h3, dg, sizeof(dg)) != H3_ERR_DATAGRAM_ERROR)
+            ok = 0;
+        buffer_free(&req);
+        h3_conn_destroy(h3); ctx_free(&ctx);
+    }
+    /* WebTransport stream with an invalid session ID (not client-bidi). */
+    {
+        TestCtx ctx; H3Conn *h3 = make_conn(&ctx, &local);
+        Buffer wt = {0};
+        append_varint(&wt, H3_WT_STREAM_SIGNAL);
+        append_varint(&wt, 1);
+        if (h3_conn_on_stream(h3, 0, 0, (const uint8_t *)wt.data, wt.len, 0) !=
+            H3_ERR_ID_ERROR) ok = 0;
+        buffer_free(&wt);
+        h3_conn_destroy(h3); ctx_free(&ctx);
+    }
+    /* WT_ENABLED > 1 is a SETTINGS_ERROR. */
+    {
+        H3Settings s;
+        uint8_t bad[16];
+        size_t bn = 0;
+        int n1 = h3_varint_encode(bad, sizeof(bad), H3_SETTINGS_WT_ENABLED);
+        int n2 = h3_varint_encode(bad + n1, sizeof(bad) - (size_t)n1, 2);
+        bn = (size_t)(n1 + n2);
+        if (n1 < 0 || n2 < 0 ||
+            h3_settings_parse(bad, bn, &s) != H3_ERR_SETTINGS_ERROR)
+            ok = 0;
+    }
+    check(ok, "http3-datagram-webtransport-errors");
+}
+
 int main(void) {
     test_varint_frame_codec();
     test_settings_codec();
@@ -766,6 +1098,8 @@ int main(void) {
     test_request_errors();
     test_request_body_trailers_and_unknown();
     test_qpack_stream_errors();
+    test_http3_datagrams_and_webtransport();
+    test_http3_datagram_errors();
     if (failures) {
         fprintf(stderr, "%d HTTP/3 test(s) failed\n", failures);
         return 1;
