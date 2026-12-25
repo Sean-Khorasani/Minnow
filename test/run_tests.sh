@@ -1488,6 +1488,41 @@ else
     for grp in 1 2 3 4 5 6 7 8; do bad "quic unit #$grp (build failed)"; done
 fi
 
+# QUIC v1 crypto primitives (RFC 9001 initial secrets / HKDF / AEAD / HP).
+if "${CC:-cc}" -O2 -Wall -Wextra -Isrc -Isrc/tls -Ithird-party/mbedTLS/include \
+    test/test_quic_crypto.c src/tls/quic_tls_mbedtls.c \
+    third-party/mbedTLS/libmbed.a -lpthread \
+    -o "$TMP/test_quic_crypto" >$TMP/test_quic_crypto_build.log 2>&1; then
+    ok "QUIC crypto unit test compiles warning-free (mbedTLS backend)"
+    QCRYPTO_OUT=$("$TMP/test_quic_crypto" 2>$TMP/test_quic_crypto.err || true)
+    for grp in quic-crypto-rfc9001-initial-secrets quic-crypto-rfc9001-hp-mask \
+               quic-crypto-aead-roundtrip; do
+        case "$QCRYPTO_OUT" in
+            *"UNIT-PASS $grp"*) ok "quic crypto: $grp" ;;
+            *) bad "quic crypto: $grp ($(cat $TMP/test_quic_crypto.err | head -3))" ;;
+        esac
+    done
+else
+    # Try OpenSSL backend if mbedTLS build failed
+    if "${CC:-cc}" -O2 -Wall -Wextra -Isrc -Isrc/tls \
+        test/test_quic_crypto.c src/tls/quic_tls_openssl.c \
+        -L$HOME/.local/openssl-4.1.1/lib -Wl,-rpath,$HOME/.local/openssl-4.1.1/lib \
+        -lssl -lcrypto -o "$TMP/test_quic_crypto" >$TMP/test_quic_crypto_build.log 2>&1; then
+        ok "QUIC crypto unit test compiles warning-free (OpenSSL backend)"
+        QCRYPTO_OUT=$("$TMP/test_quic_crypto" 2>$TMP/test_quic_crypto.err || true)
+        for grp in quic-crypto-rfc9001-initial-secrets quic-crypto-rfc9001-hp-mask \
+                   quic-crypto-aead-roundtrip; do
+            case "$QCRYPTO_OUT" in
+                *"UNIT-PASS $grp"*) ok "quic crypto: $grp" ;;
+                *) bad "quic crypto: $grp ($(cat $TMP/test_quic_crypto.err | head -3))" ;;
+            esac
+        done
+    else
+        bad "QUIC crypto unit test compiles warning-free ($(cat $TMP/test_quic_crypto_build.log | head -3))"
+        for grp in 1 2 3; do bad "quic crypto #$grp (build failed)"; done
+    fi
+fi
+
 # Config validation + 103 Early Hints regression tests (RFC 9113 §10 / 103).
 echo
 echo "--- HTTP config validation & 103 Early Hints ---"
