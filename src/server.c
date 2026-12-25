@@ -5903,6 +5903,38 @@ typedef struct {
 typedef struct QuicHs QuicHs;
 static void quic_hs_free(QuicHs *hs);
 
+/* Per-stream HTTP/3 request context for asynchronously dispatched backend
+ * routes (proxy, FastCGI and RFC 9220 WebSocket-over-HTTP/3 CONNECT). */
+typedef struct QuicH3Req {
+    struct QuicH3Req *next;
+    QuicHs *hs;
+    int li;
+    uint64_t stream_id;
+    const Site *site;
+    int kind;                /* 0 = proxy/FastCGI, 1 = WebSocket tunnel */
+    int fd;
+    int ep_done;
+    int done;
+    int freeing;
+    int streaming;           /* streaming HTTP/1 response head in progress */
+    int head_parsed;
+    int stream_fin_sent;
+    Buffer head;             /* streamed upstream response head accumulation */
+    Buffer outbuf;
+    size_t outbuf_off;
+    int in_flush;
+    Conn rc;                 /* request context passed to backend_create */
+    Backend *backend;
+    WsTunnel *ws;
+    MfClient io;
+    Buffer inbuf;            /* WebSocket client -> backend bytes */
+    size_t inbuf_off;
+    int in_eof;
+    int ws_done;
+    char *req_arena;         /* stable copies of rc.req slices */
+    uint64_t deadline;
+} QuicH3Req;
+
 typedef struct {
     int in_use;
     uint8_t scid[20];       /* server-chosen CID (client's next DCID) */
@@ -6221,6 +6253,11 @@ typedef struct {
     int li;
 } QuicH3Ctx;
 
+static void quic_h3_req_free_all(QuicHs *hs);
+static int quic_h3_reqs_pump(QuicHs *hs);
+static void quic_h3_req_event(QuicH3Req *r, uint32_t evts);
+static void quic_h3_reqs_tick(QuicHs *hs, uint64_t now_ms);
+
 struct QuicHs {
     MfQuicTls *qtls;
     int done;
@@ -6263,6 +6300,7 @@ struct QuicHs {
     int pending_ping[3];
     int have_app_read;
     uint64_t max_streams_bidi; /* peer-open bidi stream limit granted so far */
+    QuicH3Req *h3_reqs;      /* active async HTTP/3 backend/WS streams */
 };
 
 static MfPool g_quic_sent_pool, g_quic_tx_pool, g_quic_dg_pool;
@@ -6324,6 +6362,7 @@ static void quic_hs_free(QuicHs *hs) {
     QuicTxItem *it;
     if (!hs) return;
     if (hs->qtls) mf_quic_tls_destroy(hs->qtls);
+    if (hs->h3_reqs) quic_h3_req_free_all(hs);
     if (hs->h3) h3_conn_destroy(hs->h3);
     for (i = 0; i < 4; i++) buffer_free(&hs->tx[i]);
     buffer_free(&hs->ctrl);
@@ -6658,6 +6697,701 @@ static int quic_cc_no_cache(Slice v) {
            strstr(buf, "max-age=0");
 }
 
+
+/* ---------- HTTP/3 async backend dispatch (proxy/FastCGI/WebSocket) ---------- */
+
+#define QUIC_H3_BUF_MAX    (64u * 1024u)
+#define QUIC_H3_TX_HIGH    (192u * 1024u)
+
+static void quic_hs_flush(int li, QuicUdpConn *c, QuicHs *hs);
+static void quic_h3_send_close(int li, QuicUdpConn *c, QuicHs *hs,
+                               uint64_t code);
+
+static void quic_h3_req_ep_update(QuicH3Req *r);
+static void quic_h3_hs_flush_owned(QuicHs *hs);
+
+static QuicH3Req *quic_h3_req_find(QuicHs *hs, uint64_t stream_id) {
+    QuicH3Req *r;
+    if (!hs) return NULL;
+    for (r = hs->h3_reqs; r; r = r->next)
+        if (r->stream_id == stream_id) return r;
+    return NULL;
+}
+
+static void quic_h3_req_unlink_free(QuicH3Req *r) {
+    QuicHs *hs;
+    QuicH3Req **pp;
+    if (!r || r->freeing) return;
+    r->freeing = 1;
+    hs = r->hs;
+    if (r->ep_done && r->fd >= 0) epoll_ctl(ep_fd, EPOLL_CTL_DEL, r->fd, NULL);
+    r->ep_done = 0;
+    if (r->backend) {
+        backend_destroy(r->backend);
+        r->backend = NULL;
+        r->rc.backend = NULL;
+    }
+    if (r->ws) {
+        ws_destroy(r->ws);
+        r->ws = NULL;
+    }
+    buffer_free(&r->rc.in);
+    buffer_free(&r->rc.out);
+    buffer_free(&r->rc.early);
+    buffer_free(&r->rc.gw_req_headers);
+    buffer_free(&r->head);
+    buffer_free(&r->outbuf);
+    buffer_free(&r->inbuf);
+    free(r->req_arena);
+    if (hs) {
+        pp = &hs->h3_reqs;
+        while (*pp) {
+            if (*pp == r) {
+                *pp = r->next;
+                break;
+            }
+            pp = &(*pp)->next;
+        }
+    }
+    free(r);
+}
+
+static void quic_h3_req_free_all(QuicHs *hs) {
+    while (hs && hs->h3_reqs)
+        quic_h3_req_unlink_free(hs->h3_reqs);
+}
+
+static void quic_h3_req_ep_update(QuicH3Req *r) {
+    struct epoll_event ev;
+    uint32_t events = EPOLLERR | EPOLLHUP;
+    if (!r || r->freeing || r->fd < 0) return;
+    if (r->kind == 1) {
+        int w;
+        if (!r->ws) return;
+        w = ws_want_backend(r->ws);
+        if (w & WS_EV_READ) events |= EPOLLIN;
+        if (w & WS_EV_WRITE) events |= EPOLLOUT;
+    } else {
+        int w;
+        if (!r->backend) return;
+        w = backend_want(r->backend);
+        if (w & BEV_READ) events |= EPOLLIN;
+        if (w & BEV_WRITE) events |= EPOLLOUT;
+    }
+    memset(&ev, 0, sizeof(ev));
+    ev.events = events;
+    ev.data.ptr = (void *)((uintptr_t)r | 5u); /* tag low bits = 5 */
+    if (epoll_ctl(ep_fd, r->ep_done ? EPOLL_CTL_MOD : EPOLL_CTL_ADD,
+                  r->fd, &ev) != 0) {
+        if (!r->ep_done) {
+            r->fd = -1;
+        }
+    } else {
+        r->ep_done = 1;
+    }
+}
+
+/* Parse an HTTP/1.x status line + header block. Returns 1 on success,
+ * 0 when the head is incomplete, -1 on malformed input. */
+static int quic_h3_parse_head(const char *raw, size_t rawlen, size_t *head_len,
+                              int *status_out, HHeader **hdrs_out,
+                              size_t *count_out) {
+    ptrdiff_t he;
+    HHeader *hdrs;
+    size_t cnt = 0, pos;
+    const char *nl, *sp;
+    int st = 0, digits = 0;
+
+    if (!raw || !status_out || !hdrs_out || !count_out) return -1;
+    he = mf_header_end_c(raw, rawlen);
+    if (he < 0) return 0;
+    if (he < 12 || memcmp(raw, "HTTP/1.", 7) != 0) return -1;
+    nl = memchr(raw, '\n', (size_t)he);
+    if (!nl) return -1;
+    sp = memchr(raw, ' ', (size_t)(nl - raw));
+    if (!sp || sp + 4 > nl) return -1;
+    for (pos = 1; pos <= 3; pos++) {
+        if (sp[pos] < '0' || sp[pos] > '9') return -1;
+        st = st * 10 + (sp[pos] - '0');
+        digits++;
+    }
+    if (digits != 3 || st < 100 || st > 599) return -1;
+
+    hdrs = calloc(64, sizeof(*hdrs));
+    if (!hdrs) return -1;
+    pos = (size_t)(nl - raw) + 1;
+    while (pos + 2 <= (size_t)he) {
+        const char *line = raw + pos;
+        const char *eol = memchr(line, '\n', (size_t)he - pos);
+        size_t llen, nlen, vlen, k;
+        const char *colon, *v, *ve;
+        char *nm;
+        if (!eol) break;
+        llen = (size_t)(eol - line);
+        if (llen && line[llen - 1] == '\r') llen--;
+        pos = (size_t)(eol - raw) + 1;
+        if (llen == 0) break;
+        colon = memchr(line, ':', llen);
+        if (!colon) goto bad;
+        nlen = (size_t)(colon - line);
+        if (nlen == 0) goto bad;
+        {
+            Slice hn = { line, nlen };
+            if (slice_ieq(hn, "connection") ||
+                slice_ieq(hn, "keep-alive") ||
+                slice_ieq(hn, "proxy-connection") ||
+                slice_ieq(hn, "transfer-encoding") ||
+                slice_ieq(hn, "upgrade"))
+                continue;
+        }
+        v = colon + 1;
+        ve = line + llen;
+        while (v < ve && (*v == ' ' || *v == '\t')) v++;
+        while (ve > v && (ve[-1] == ' ' || ve[-1] == '\t')) ve--;
+        vlen = (size_t)(ve - v);
+        if (cnt >= 64) goto bad;
+        nm = malloc(nlen + 1);
+        if (!nm) goto bad;
+        for (k = 0; k < nlen; k++) {
+            char ch = line[k];
+            if (ch >= 'A' && ch <= 'Z') ch = (char)(ch + 32);
+            nm[k] = ch;
+        }
+        nm[nlen] = 0;
+        hdrs[cnt].name = nm;
+        hdrs[cnt].name_len = nlen;
+        hdrs[cnt].value = malloc(vlen + 1);
+        if (!hdrs[cnt].value) {
+            free(nm);
+            goto bad;
+        }
+        if (vlen) memcpy(hdrs[cnt].value, v, vlen);
+        hdrs[cnt].value[vlen] = 0;
+        hdrs[cnt].value_len = vlen;
+        cnt++;
+    }
+    *head_len = (size_t)he;
+    *status_out = st;
+    *hdrs_out = hdrs;
+    *count_out = cnt;
+    return 1;
+bad:
+    if (cnt) hpack_headers_free(hdrs, cnt);
+    free(hdrs);
+    return -1;
+}
+
+static size_t quic_h3_out_room(QuicH3Req *r) {
+    size_t used = r->outbuf.len - r->outbuf_off;
+    if (r->outbuf_off && (r->outbuf_off >= 16384 || used == 0)) {
+        if (used)
+            memmove(r->outbuf.data, r->outbuf.data + r->outbuf_off, used);
+        r->outbuf.len = used;
+        r->outbuf_off = 0;
+        if (used == 0 && r->outbuf.data) r->outbuf.data[0] = 0;
+    }
+    return used < QUIC_H3_BUF_MAX ? QUIC_H3_BUF_MAX - used : 0;
+}
+
+static void quic_h3_req_drain(QuicH3Req *r) {
+    QuicHs *hs;
+    if (!r || r->freeing) return;
+    hs = r->hs;
+    if (!hs || hs->failed || hs->h3_error || !hs->h3) return;
+    while (r->outbuf_off < r->outbuf.len &&
+           hs->tx_bytes < QUIC_H3_TX_HIGH) {
+        size_t avail = r->outbuf.len - r->outbuf_off;
+        size_t chunk = avail > 16384 ? 16384 : avail;
+        uint64_t rc = h3_conn_send_data(hs->h3, r->stream_id,
+                                        (const uint8_t *)r->outbuf.data +
+                                            r->outbuf_off,
+                                        chunk, 0);
+        if (rc) {
+            hs->h3_error = rc;
+            return;
+        }
+        r->outbuf_off += chunk;
+    }
+    if (r->outbuf_off >= r->outbuf.len) {
+        r->outbuf.len = 0;
+        r->outbuf_off = 0;
+        if (r->outbuf.data) r->outbuf.data[0] = 0;
+    } else if (r->outbuf_off >= 16384) {
+        size_t left = r->outbuf.len - r->outbuf_off;
+        memmove(r->outbuf.data, r->outbuf.data + r->outbuf_off, left);
+        r->outbuf.len = left;
+        r->outbuf_off = 0;
+    }
+}
+
+/* Queue bytes from a streaming proxy/FastCGI response head/body, or from a
+ * WebSocket tunnel, into the H3 DATA stream with bounded backpressure. */
+static ssize_t quic_h3_sink_write(void *ctx, const void *data, size_t len) {
+    QuicH3Req *r = (QuicH3Req *)ctx;
+    const uint8_t *p = (const uint8_t *)data;
+    size_t accepted = 0;
+
+    if (!r || r->freeing) return -1;
+    if (!data && len) return -1;
+    if (len == 0) return 0;
+    if (r->kind == 1) {
+        size_t room = quic_h3_out_room(r);
+        size_t take = len < room ? len : room;
+        if (take && buffer_append(&r->outbuf, p, take)) return -1;
+        if (take) quic_h3_req_drain(r);
+        return (ssize_t)take;
+    }
+    if (!r->head_parsed) {
+        size_t prev = r->head.len;
+        ptrdiff_t he;
+        if (r->head.len + len > 65536 + 4) return -1;
+        if (buffer_append(&r->head, p, len)) return -1;
+        he = mf_header_end_c(r->head.data, r->head.len);
+        if (he < 0) return (ssize_t)len;
+        {
+            size_t hlen = (size_t)he, tail, room, take;
+            int status = 0;
+            HHeader *hdrs = NULL;
+            size_t cnt = 0;
+            if (quic_h3_parse_head(r->head.data, hlen, &hlen, &status, &hdrs,
+                                   &cnt) != 1)
+                return -1;
+            {
+                uint64_t rc = h3_conn_respond_headers(r->hs->h3, r->stream_id,
+                                                      status, hdrs, cnt);
+                hpack_headers_free(hdrs, cnt);
+                free(hdrs);
+                if (rc) {
+                    r->hs->h3_error = rc;
+                    return -1;
+                }
+            }
+            r->head_parsed = 1;
+            r->streaming = 1;
+            accepted = hlen > prev ? hlen - prev : 0;
+            tail = r->head.len - hlen;
+            room = quic_h3_out_room(r);
+            take = tail < room ? tail : room;
+            if (take && buffer_append(&r->outbuf,
+                                      (const uint8_t *)r->head.data + hlen,
+                                      take))
+                return -1;
+            accepted += take;
+            r->head.len = 0;
+            if (r->head.data) r->head.data[0] = 0;
+            if (take) quic_h3_req_drain(r);
+            return (ssize_t)accepted;
+        }
+    }
+    {
+        size_t room = quic_h3_out_room(r);
+        size_t take = len < room ? len : room;
+        if (take && buffer_append(&r->outbuf, p, take)) return -1;
+        if (take) quic_h3_req_drain(r);
+        accepted = take;
+    }
+    return (ssize_t)accepted;
+}
+
+static ssize_t quic_h3_sink_read(void *ctx, void *buf, size_t cap) {
+    QuicH3Req *r = (QuicH3Req *)ctx;
+    size_t avail, n;
+    if (!r || r->freeing || !buf) return -1;
+    if (!cap) return 0;
+    avail = r->inbuf.len - r->inbuf_off;
+    if (avail) {
+        n = avail < cap ? avail : cap;
+        memcpy(buf, r->inbuf.data + r->inbuf_off, n);
+        r->inbuf_off += n;
+        if (r->inbuf_off >= r->inbuf.len) {
+            r->inbuf.len = 0;
+            r->inbuf_off = 0;
+            if (r->inbuf.data) r->inbuf.data[0] = 0;
+        } else if (r->inbuf_off >= 16384) {
+            size_t left = r->inbuf.len - r->inbuf_off;
+            memmove(r->inbuf.data, r->inbuf.data + r->inbuf_off, left);
+            r->inbuf.len = left;
+            r->inbuf_off = 0;
+        }
+        return (ssize_t)n;
+    }
+    if (r->in_eof) return 0;
+    return -2;
+}
+
+static void quic_h3_req_finish_stream(QuicH3Req *r) {
+    QuicHs *hs;
+    if (!r || r->freeing) return;
+    hs = r->hs;
+    if (!r->stream_fin_sent) {
+        r->stream_fin_sent = 1;
+        if (hs && hs->h3 && !hs->h3_error) {
+            uint64_t rc = h3_conn_send_data(hs->h3, r->stream_id, NULL, 0, 1);
+            if (rc) hs->h3_error = rc;
+        }
+    }
+    quic_h3_req_unlink_free(r);
+}
+
+static void quic_h3_req_send_error(QuicH3Req *r, int status) {
+    QuicHs *hs;
+    const char *text;
+    char body[160];
+    char cl[24];
+    char date[40];
+    char alt[80];
+    HHeader hdrs[4];
+    size_t nh = 0, blen;
+
+    if (!r || r->freeing) return;
+    hs = r->hs;
+    if (!hs || !hs->h3) {
+        quic_h3_req_unlink_free(r);
+        return;
+    }
+    if (status < 400 || status > 599) status = 502;
+    text = status_text(status);
+    blen = strlen(text);
+    if (blen >= sizeof(body)) blen = sizeof(body) - 1;
+    memcpy(body, text, blen);
+    body[blen] = 0;
+    memset(hdrs, 0, sizeof(hdrs));
+    hdrs[0].name = (char *)"content-type";
+    hdrs[0].name_len = 12;
+    hdrs[0].value = (char *)"text/plain; charset=utf-8";
+    hdrs[0].value_len = 25;
+    snprintf(cl, sizeof(cl), "%zu", blen);
+    hdrs[1].name = (char *)"content-length";
+    hdrs[1].name_len = 14;
+    hdrs[1].value = cl;
+    hdrs[1].value_len = strlen(cl);
+    snprintf(date, sizeof(date), "%s", http_date_now());
+    hdrs[2].name = (char *)"date";
+    hdrs[2].name_len = 4;
+    hdrs[2].value = date;
+    hdrs[2].value_len = strlen(date);
+    nh = 3;
+    if (r->site && r->site->quic_listen_count) {
+        snprintf(alt, sizeof(alt), "h3=\":%u\"; ma=86400",
+                 (unsigned)r->site->quic_listen[0].port);
+        hdrs[3].name = (char *)"alt-svc";
+        hdrs[3].name_len = 7;
+        hdrs[3].value = alt;
+        hdrs[3].value_len = strlen(alt);
+        nh = 4;
+    }
+    if (r->kind == 1 || r->head_parsed || r->streaming) {
+        uint64_t rc = h3_conn_send_data(hs->h3, r->stream_id, NULL, 0, 1);
+        if (rc) hs->h3_error = rc;
+    } else {
+        uint64_t rc = h3_conn_respond(hs->h3, r->stream_id, status, hdrs, nh,
+                                      (const uint8_t *)body, blen, 1);
+        if (rc) hs->h3_error = rc;
+    }
+    quic_h3_req_unlink_free(r);
+}
+
+static void quic_h3_req_finish_buffered(QuicH3Req *r) {
+    QuicHs *hs;
+    const Buffer *resp;
+    int status;
+    size_t hlen = 0, cnt = 0, blen = 0;
+    HHeader *hdrs = NULL;
+    int st = 0;
+
+    if (!r || r->freeing) return;
+    hs = r->hs;
+    if (!hs || !hs->h3) {
+        quic_h3_req_unlink_free(r);
+        return;
+    }
+    resp = r->backend ? backend_response(r->backend) : NULL;
+    status = r->backend ? backend_status(r->backend) : 502;
+    if (!resp) {
+        quic_h3_req_send_error(r, status ? status : 502);
+        return;
+    }
+    buffer_clear(&r->rc.out);
+    if (buffer_append(&r->rc.out, resp->data ? resp->data : "", resp->len)) {
+        quic_h3_req_send_error(r, 500);
+        return;
+    }
+    r->rc.site = r->site;
+    r->rc.gw_resp_filtered = 0;
+    maybe_gzip_upstream_response(&r->rc);
+    gateway_filter_response(&r->rc);
+    if (quic_h3_parse_head(r->rc.out.data ? r->rc.out.data : "",
+                           r->rc.out.len, &hlen, &st, &hdrs, &cnt) != 1) {
+        quic_h3_req_send_error(r, 502);
+        return;
+    }
+    blen = r->rc.out.len - hlen;
+    {
+        uint64_t rc = h3_conn_respond(hs->h3, r->stream_id, st, hdrs, cnt,
+                                      (const uint8_t *)r->rc.out.data + hlen,
+                                      blen, 1);
+        if (rc) hs->h3_error = rc;
+    }
+    hpack_headers_free(hdrs, cnt);
+    free(hdrs);
+    quic_h3_req_unlink_free(r);
+}
+
+static int quic_h3_reqs_pump(QuicHs *hs) {
+    QuicH3Req *r;
+    int progress = 0;
+    if (!hs || hs->failed || hs->h3_error || !hs->h3) return 0;
+    for (r = hs->h3_reqs; r; ) {
+        QuicH3Req *next = r->next;
+        if (r->freeing) { r = next; continue; }
+        if (r->kind == 1 && r->ws) {
+            if (!r->ws_done && ws_client_writable(r->ws) < 0)
+                r->ws_done = 1;
+            if (!r->ws_done) {
+                if (ws_client_read(r->ws) < 0) r->ws_done = 1;
+            }
+            {
+                size_t before = hs->tx_bytes;
+                quic_h3_req_drain(r);
+                if (hs->tx_bytes != before) progress = 1;
+            }
+            if (hs->h3_error) break;
+            if (r->ws_done && r->outbuf_off >= r->outbuf.len) {
+                progress = 1;
+                quic_h3_req_finish_stream(r);
+            } else if (!r->freeing) {
+                quic_h3_req_ep_update(r);
+            }
+        } else if (r->kind == 0 && r->streaming && r->backend) {
+            size_t before = hs->tx_bytes;
+            quic_h3_req_drain(r);
+            if (hs->tx_bytes != before) progress = 1;
+            if (hs->h3_error) break;
+            if (!r->freeing && !r->in_flush &&
+                (r->outbuf.len - r->outbuf_off) < QUIC_H3_BUF_MAX / 2 &&
+                backend_client_blocked(r->backend)) {
+                int ev;
+                r->in_flush = 1;
+                ev = backend_event(r->backend, BEV_FLUSH);
+                r->in_flush = 0;
+                if (ev < 0) {
+                    quic_h3_req_send_error(r, backend_status(r->backend));
+                    r = next;
+                    continue;
+                }
+                if (ev == BEV_RECONNECT) {
+                    r->fd = backend_fd(r->backend);
+                    r->ep_done = 0;
+                    quic_h3_req_ep_update(r);
+                    r = next;
+                    continue;
+                }
+                before = hs->tx_bytes;
+                quic_h3_req_drain(r);
+                if (hs->tx_bytes != before) progress = 1;
+                if (hs->h3_error) break;
+            }
+            if (!r->freeing && r->head_parsed &&
+                backend_finished(r->backend) &&
+                !backend_client_blocked(r->backend) &&
+                r->outbuf_off >= r->outbuf.len) {
+                progress = 1;
+                quic_h3_req_finish_stream(r);
+            } else if (!r->freeing) {
+                quic_h3_req_ep_update(r);
+            }
+        }
+        r = next;
+    }
+    return progress;
+}
+
+static void quic_h3_connect_data_cb(void *arg, uint64_t stream_id,
+                                    const uint8_t *data, size_t len, int fin) {
+    QuicH3Ctx *ctx = (QuicH3Ctx *)arg;
+    QuicHs *hs = ctx ? ctx->hs : NULL;
+    QuicH3Req *r;
+    if (!hs || hs->failed || hs->h3_error) return;
+    r = quic_h3_req_find(hs, stream_id);
+    if (!r || r->kind != 1 || r->freeing) return;
+    if (len) {
+        if (r->inbuf.len > 65536 - len &&
+            r->inbuf.len - r->inbuf_off > 65536 - len) {
+            r->ws_done = 1;
+        } else if (buffer_append(&r->inbuf, data, len)) {
+            r->ws_done = 1;
+        }
+    }
+    if (fin) r->in_eof = 1;
+    if (!r->ws_done && r->ws && ws_client_read(r->ws) < 0)
+        r->ws_done = 1;
+    quic_h3_req_drain(r);
+    if (!r->freeing) quic_h3_req_ep_update(r);
+}
+
+static void quic_h3_req_event(QuicH3Req *r, uint32_t evts) {
+    QuicHs *hs;
+    if (!r || r->freeing) return;
+    hs = r->hs;
+    if (!hs || hs->failed || hs->h3_error) return;
+    r->deadline = now_ms() +
+                  (uint64_t)(r->site ? r->site->backend_timeout : 60u) * 1000u;
+    if (r->kind == 1) {
+        if (r->ws) {
+            int wev = 0, rc;
+            if (evts & (EPOLLIN | EPOLLHUP)) wev |= WS_EV_READ;
+            if (evts & EPOLLOUT) wev |= WS_EV_WRITE;
+            if (evts & EPOLLERR) wev |= WS_EV_ERROR;
+            rc = ws_event(r->ws, wev);
+            if (rc == 1) r->ws_done = 1;
+            if (!r->ws_done && ws_client_writable(r->ws) < 0)
+                r->ws_done = 1;
+        }
+        if (!r->freeing) quic_h3_req_ep_update(r);
+        if (!hs->h3_error) quic_h3_reqs_pump(hs);
+        quic_h3_hs_flush_owned(hs);
+        return;
+    }
+    if (!r->backend) return;
+    {
+        int rc = 0;
+        if (evts & EPOLLOUT) {
+            rc = backend_event(r->backend, BEV_WRITE);
+            if (rc == BEV_RECONNECT) {
+                r->fd = backend_fd(r->backend);
+                r->ep_done = 0;
+                quic_h3_req_ep_update(r);
+                quic_h3_hs_flush_owned(hs);
+                return;
+            }
+            if (rc < 0) {
+                quic_h3_req_send_error(r, backend_status(r->backend));
+                quic_h3_hs_flush_owned(hs);
+                return;
+            }
+            if (rc == 1) goto done;
+        }
+        if (evts & (EPOLLIN | EPOLLERR | EPOLLHUP)) {
+            rc = backend_event(r->backend, BEV_READ);
+            if (rc == BEV_RECONNECT) {
+                r->fd = backend_fd(r->backend);
+                r->ep_done = 0;
+                quic_h3_req_ep_update(r);
+                quic_h3_hs_flush_owned(hs);
+                return;
+            }
+            if (rc < 0) {
+                quic_h3_req_send_error(r, backend_status(r->backend));
+                quic_h3_hs_flush_owned(hs);
+                return;
+            }
+            if (rc == 1) goto done;
+        }
+        if (!r->freeing) quic_h3_req_ep_update(r);
+        if (!hs->h3_error) quic_h3_reqs_pump(hs);
+        quic_h3_hs_flush_owned(hs);
+        return;
+done:
+        if (backend_streams(r->backend)) {
+            if (!hs->h3_error) quic_h3_reqs_pump(hs);
+            quic_h3_hs_flush_owned(hs);
+            return;
+        }
+        quic_h3_req_finish_buffered(r);
+        quic_h3_hs_flush_owned(hs);
+    }
+}
+
+static void quic_h3_reqs_tick(QuicHs *hs, uint64_t now) {
+    QuicH3Req *r;
+    if (!hs) return;
+    for (r = hs->h3_reqs; r; ) {
+        QuicH3Req *next = r->next;
+        if (r->deadline && r->deadline <= now && !r->freeing) {
+            if (r->kind == 1) {
+                r->ws_done = 1;
+                if (r->outbuf_off >= r->outbuf.len)
+                    quic_h3_req_finish_stream(r);
+                else
+                    quic_h3_req_drain(r);
+            } else if (r->streaming || r->head_parsed) {
+                quic_h3_req_finish_stream(r);
+            } else {
+                quic_h3_req_send_error(r, 504);
+            }
+        }
+        r = next;
+    }
+}
+
+/* Stable copies of the request slices used by response transforms/logging
+ * after the H3 stream frees its own header storage. */
+static void quic_h3_req_freeze(QuicH3Req *r, const HttpRequest *src,
+                               const char *path, const char *api_key_id,
+                               const char *client, const char *req_id) {
+    Slice *fields[17];
+    size_t nf = 0, total = 0, i, off = 0;
+    char *arena;
+
+    r->rc.req = *src;
+    fields[nf++] = &r->rc.req.method;
+    fields[nf++] = &r->rc.req.target;
+    fields[nf++] = &r->rc.req.host;
+    fields[nf++] = &r->rc.req.if_none_match;
+    fields[nf++] = &r->rc.req.content_type;
+    fields[nf++] = &r->rc.req.if_match;
+    fields[nf++] = &r->rc.req.if_modified_since;
+    fields[nf++] = &r->rc.req.if_unmodified_since;
+    fields[nf++] = &r->rc.req.if_range;
+    fields[nf++] = &r->rc.req.range;
+    fields[nf++] = &r->rc.req.accept_encoding;
+    fields[nf++] = &r->rc.req.available_dictionary;
+    fields[nf++] = &r->rc.req.dictionary_id;
+    fields[nf++] = &r->rc.req.referer;
+    fields[nf++] = &r->rc.req.user_agent;
+    fields[nf++] = &r->rc.req.x_request_id;
+    fields[nf++] = &r->rc.req.trailers;
+    for (i = 0; i < nf; i++)
+        if (fields[i]->p && fields[i]->n) total += fields[i]->n;
+    arena = malloc(total ? total : 1);
+    if (!arena) {
+        for (i = 0; i < nf; i++) {
+            fields[i]->p = NULL;
+            fields[i]->n = 0;
+        }
+        r->rc.req.body = NULL;
+        r->rc.req.body_len = 0;
+        return;
+    }
+    for (i = 0; i < nf; i++) {
+        Slice *sl = fields[i];
+        if (sl->p && sl->n) {
+            memcpy(arena + off, sl->p, sl->n);
+            sl->p = arena + off;
+            off += sl->n;
+        } else {
+            sl->p = NULL;
+            sl->n = 0;
+        }
+    }
+    r->req_arena = arena;
+    r->rc.req.body = NULL;
+    r->rc.req.body_len = 0;
+    if (path) snprintf(r->rc.path, sizeof(r->rc.path), "%s", path);
+    if (api_key_id)
+        snprintf(r->rc.api_key_id, sizeof(r->rc.api_key_id), "%s",
+                 api_key_id);
+    if (client) snprintf(r->rc.client, sizeof(r->rc.client), "%s", client);
+    if (req_id) snprintf(r->rc.req_id, sizeof(r->rc.req_id), "%s", req_id);
+    else r->rc.req_id[0] = 0;
+    r->rc.site = r->site;
+    r->rc.cache = &caches[r->site - cfg.sites];
+    r->rc.fake = 1;
+    r->rc.ctl_slot = UINT32_MAX;
+    r->rc.state = 1;
+    r->rc.gw_resp_filtered = 0;
+}
+
 static int quic_h3_serve_bridge(void *arg, const H3Request *req,
                                 H3Response *resp) {
     QuicH3Ctx *ctx = (QuicH3Ctx *)arg;
@@ -6690,8 +7424,11 @@ static int quic_h3_serve_bridge(void *arg, const H3Request *req,
             resp->status = 200;
             return 0;
         }
-        resp->status = 501;
-        return 0;
+        if (!(req->protocol && req->protocol_len == 9 &&
+              memcmp(req->protocol, "websocket", 9) == 0)) {
+            resp->status = 501;
+            return 0;
+        }
     }
     memset(&fc, 0, sizeof(fc));
     fc.closing = 1;
@@ -6708,82 +7445,230 @@ static int quic_h3_serve_bridge(void *arg, const H3Request *req,
     fc.req.body_len = req->body_len;
     fc.req.minor = 1;
     fc.req.keep_alive = 0;
-    for (i = 0; i < req->header_count; i++) {
-        const HHeader *h = &req->headers[i];
-        Slice v = { h->value ? h->value : "", h->value_len };
-        if (h->name_len == 5 && memcmp(h->name, "range", 5) == 0)
-            fc.req.range = v;
-        else if (h->name_len == 13 && memcmp(h->name, "if-none-match", 13) == 0)
-            fc.req.if_none_match = v;
-        else if (h->name_len == 17 &&
-                 memcmp(h->name, "if-modified-since", 17) == 0)
-            fc.req.if_modified_since = v;
-        else if (h->name_len == 8 && memcmp(h->name, "if-match", 8) == 0)
-            fc.req.if_match = v;
-        else if (h->name_len == 20 &&
-                 memcmp(h->name, "if-unmodified-since", 20) == 0)
-            fc.req.if_unmodified_since = v;
-        else if (h->name_len == 8 && memcmp(h->name, "if-range", 8) == 0)
-            fc.req.if_range = v;
-        else if (h->name_len == 15 &&
-                 memcmp(h->name, "accept-encoding", 15) == 0) {
-            if (!fc.req.has_accept_encoding) {
-                fc.req.accept_encoding = v;
-                fc.req.has_accept_encoding = 1;
-            }
-        } else if (h->name_len == 12 &&
-                   memcmp(h->name, "content-type", 12) == 0)
-            fc.req.content_type = v;
-        else if (h->name_len == 20 &&
-                 memcmp(h->name, "available-dictionary", 20) == 0)
-            fc.req.available_dictionary = v;
-        else if (h->name_len == 13 &&
-                 memcmp(h->name, "dictionary-id", 13) == 0)
-            fc.req.dictionary_id = v;
-        else if (h->name_len == 13 &&
-                 memcmp(h->name, "cache-control", 13) == 0) {
-            if (quic_cc_no_cache(v)) fc.req.cache_no_cache = 1;
-        } else if (h->name_len == 6 && memcmp(h->name, "pragma", 6) == 0) {
-            if (quic_cc_no_cache(v)) fc.req.cache_no_cache = 1;
-        }
-        else if (h->name_len == 10 && memcmp(h->name, "user-agent", 10) == 0)
-            fc.req.user_agent = v;
-        else if (h->name_len == 7 && memcmp(h->name, "referer", 7) == 0)
-            fc.req.referer = v;
-    }
-    r = http_decode_path(fc.req.target, fc.path, sizeof(fc.path), &query);
     {
-        Buffer gwh = {0};
+        Buffer gwh = {0}, tr = {0};
+        int async_rc = 0; /* 0 = response in fc.out, 1 = deferred, 2 = resp filled */
         buffer_printf(&gwh, "%.*s %.*s HTTP/1.1\r\n",
                       (int)req->method_len, req->method,
                       (int)req->path_len, req->path);
+        buffer_puts(&gwh, "host: ");
+        if (req->authority && req->authority_len)
+            buffer_append(&gwh, req->authority, req->authority_len);
+        else
+            buffer_puts(&gwh, "localhost");
+        buffer_puts(&gwh, "\r\n");
         for (i = 0; i < req->header_count; i++) {
             const HHeader *h = &req->headers[i];
-            if (!h->name || !h->name_len) continue;
+            Slice v = { h->value ? h->value : "", h->value_len };
+            if (!h->name || !h->name_len || h->name[0] == ':') continue;
+            if (slice_ieq((Slice){h->name, h->name_len}, "host") ||
+                slice_ieq((Slice){h->name, h->name_len}, "content-length") ||
+                slice_ieq((Slice){h->name, h->name_len}, "expect"))
+                goto hdr_fields;
             buffer_append(&gwh, h->name, h->name_len);
             buffer_puts(&gwh, ": ");
-            if (h->value && h->value_len)
-                buffer_append(&gwh, h->value, h->value_len);
+            if (h->value_len) buffer_append(&gwh, h->value, h->value_len);
             buffer_puts(&gwh, "\r\n");
+hdr_fields:
+            if (h->name_len == 5 && memcmp(h->name, "range", 5) == 0) {
+                if (!fc.req.range.p) fc.req.range = v;
+            } else if (h->name_len == 13 &&
+                       memcmp(h->name, "if-none-match", 13) == 0) {
+                if (!fc.req.if_none_match.p) fc.req.if_none_match = v;
+            } else if (h->name_len == 17 &&
+                       memcmp(h->name, "if-modified-since", 17) == 0) {
+                if (!fc.req.if_modified_since.p)
+                    fc.req.if_modified_since = v;
+            } else if (h->name_len == 8 &&
+                       memcmp(h->name, "if-match", 8) == 0) {
+                if (!fc.req.if_match.p) fc.req.if_match = v;
+            } else if (h->name_len == 20 &&
+                       memcmp(h->name, "if-unmodified-since", 20) == 0) {
+                if (!fc.req.if_unmodified_since.p)
+                    fc.req.if_unmodified_since = v;
+            } else if (h->name_len == 8 &&
+                       memcmp(h->name, "if-range", 8) == 0) {
+                if (!fc.req.if_range.p) fc.req.if_range = v;
+            } else if (h->name_len == 15 &&
+                       memcmp(h->name, "accept-encoding", 15) == 0) {
+                if (!fc.req.has_accept_encoding) {
+                    fc.req.accept_encoding = v;
+                    fc.req.has_accept_encoding = 1;
+                }
+            } else if (h->name_len == 12 &&
+                       memcmp(h->name, "content-type", 12) == 0) {
+                if (!fc.req.content_type.p) fc.req.content_type = v;
+            } else if (h->name_len == 20 &&
+                       memcmp(h->name, "available-dictionary", 20) == 0) {
+                if (!fc.req.available_dictionary.p)
+                    fc.req.available_dictionary = v;
+            } else if (h->name_len == 13 &&
+                       memcmp(h->name, "dictionary-id", 13) == 0) {
+                if (!fc.req.dictionary_id.p) fc.req.dictionary_id = v;
+            } else if (h->name_len == 13 &&
+                       memcmp(h->name, "cache-control", 13) == 0) {
+                if (quic_cc_no_cache(v)) fc.req.cache_no_cache = 1;
+            } else if (h->name_len == 6 &&
+                       memcmp(h->name, "pragma", 6) == 0) {
+                if (quic_cc_no_cache(v)) fc.req.cache_no_cache = 1;
+            } else if (h->name_len == 10 &&
+                       memcmp(h->name, "user-agent", 10) == 0) {
+                if (!fc.req.user_agent.p) fc.req.user_agent = v;
+            } else if (h->name_len == 7 &&
+                       memcmp(h->name, "referer", 7) == 0) {
+                if (!fc.req.referer.p) fc.req.referer = v;
+            } else if (h->name_len == 14 &&
+                       memcmp(h->name, "x-request-id", 14) == 0) {
+                if (!fc.req.x_request_id.p) fc.req.x_request_id = v;
+            }
         }
+        if (req->body_len)
+            buffer_printf(&gwh, "content-length: %zu\r\n", req->body_len);
         buffer_puts(&gwh, "\r\n");
+        fc.req.header_len = gwh.len;
+        fc.req.wire_len = gwh.len + req->body_len;
+        if (req->trailer_count && req->trailers) {
+            size_t ti;
+            for (ti = 0; ti < req->trailer_count; ti++) {
+                const HHeader *h = &req->trailers[ti];
+                if (!h->name || !h->name_len) continue;
+                buffer_append(&tr, h->name, h->name_len);
+                buffer_puts(&tr, ": ");
+                if (h->value && h->value_len)
+                    buffer_append(&tr, h->value, h->value_len);
+                buffer_puts(&tr, "\r\n");
+            }
+            if (tr.len)
+                fc.req.trailers = (Slice){ tr.data, tr.len };
+        }
+        r = http_decode_path(fc.req.target, fc.path, sizeof(fc.path), &query);
         gateway_reset_request(&fc);
-        if (gateway_apply_request(&fc, gwh.data ? gwh.data : "",
-                                  gwh.len)) {
-            /* error response queued in fc.out */
+        if (gateway_apply_request(&fc, gwh.data ? gwh.data : "", gwh.len)) {
+            async_rc = 0;
         } else if (r) {
             send_error(&fc, r);
         } else if (builtin_endpoint_path(site, fc.path)) {
-            serve_builtin_endpoint(&fc,
-                                   builtin_endpoint_path(site, fc.path));
-        } else if (config_route(site, fc.path)) {
-            /* Proxied/FastCGI/WebSocket routes are not bridged onto HTTP/3 yet. */
-            send_error(&fc, 501);
+            serve_builtin_endpoint(&fc, builtin_endpoint_path(site, fc.path));
+        } else if (req->is_connect) {
+            /* Extended CONNECT :protocol=websocket (RFC 9220). */
+            Route *route = config_route(site, fc.path);
+            if (!route || route->type != ROUTE_WS) {
+                send_error(&fc, 404);
+            } else {
+                QuicH3Req *qr = calloc(1, sizeof(*qr));
+                int stt = 0;
+                WsTunnel *ws;
+                if (!qr) {
+                    send_error(&fc, 500);
+                } else {
+                    qr->hs = ctx->hs;
+                    qr->li = ctx->li;
+                    qr->stream_id = req->stream_id;
+                    qr->site = site;
+                    qr->kind = 1;
+                    qr->fd = -1;
+                    qr->deadline = now_ms() +
+                        (uint64_t)(site->backend_timeout ? site->backend_timeout
+                                                        : 60u) * 1000u;
+                    qr->io.ctx = qr;
+                    qr->io.write = quic_h3_sink_write;
+                    qr->io.read = quic_h3_sink_read;
+                    ws = ws_create_h2(route,
+                                      (Slice){ req->path, req->path_len },
+                                      fc.client, &qr->io, &stt);
+                    if (!ws) {
+                        quic_h3_req_unlink_free(qr);
+                        send_error(&fc, stt ? stt : 502);
+                    } else {
+                        qr->ws = ws;
+                        qr->fd = ws_fd(ws);
+                        qr->next = ctx->hs->h3_reqs;
+                        ctx->hs->h3_reqs = qr;
+                        quic_h3_req_ep_update(qr);
+                        if (qr->fd < 0 || !qr->ep_done) {
+                            quic_h3_req_unlink_free(qr);
+                            send_error(&fc, 502);
+                        } else {
+                            resp->status = 200;
+                            resp->body_fd = -1;
+                            async_rc = 2;
+                        }
+                    }
+                }
+            }
         } else {
-            serve_static(&fc);
-            gateway_filter_response(&fc);
+            Route *route = config_route(site, fc.path);
+            if (!route) {
+                serve_static(&fc);
+                gateway_filter_response(&fc);
+            } else if (route->type == ROUTE_PROXY ||
+                       route->type == ROUTE_FASTCGI) {
+                QuicH3Req *qr = calloc(1, sizeof(*qr));
+                const char *raw_headers = fc.gw_req_headers_active
+                                              ? fc.gw_req_headers.data
+                                              : (gwh.data ? gwh.data : "");
+                if (!qr) {
+                    send_error(&fc, 500);
+                } else {
+                    Backend *b;
+                    HttpRequest req2 = fc.req;
+                    if (fc.gw_req_headers_active) {
+                        req2.header_len = fc.gw_req_headers.len;
+                        req2.wire_len = fc.gw_req_headers.len +
+                                        fc.req.body_len;
+                    }
+                    qr->hs = ctx->hs;
+                    qr->li = ctx->li;
+                    qr->stream_id = req->stream_id;
+                    qr->site = site;
+                    qr->kind = 0;
+                    qr->fd = -1;
+                    qr->deadline = now_ms() +
+                        (uint64_t)(site->backend_timeout ? site->backend_timeout
+                                                        : 60u) * 1000u;
+                    qr->io.ctx = qr;
+                    qr->io.write = quic_h3_sink_write;
+                    qr->io.read = quic_h3_sink_read;
+                    memset(&qr->rc, 0, sizeof(qr->rc));
+                    qr->rc.site = site;
+                    qr->rc.cache = &caches[site - cfg.sites];
+                    qr->rc.fake = 1;
+                    qr->rc.ctl_slot = UINT32_MAX;
+                    qr->rc.state = 1;
+                    snprintf(qr->rc.client, sizeof(qr->rc.client), "%s",
+                             fc.client);
+                    b = backend_create(route->type, route, &req2,
+                                       raw_headers, fc.client, "",
+                                       actual_port, fc.path, &qr->io);
+                    if (!b) {
+                        quic_h3_req_unlink_free(qr);
+                        send_error(&fc, 502);
+                    } else {
+                        qr->backend = b;
+                        qr->rc.backend = b;
+                        qr->fd = backend_fd(b);
+                        quic_h3_req_freeze(qr, &req2, fc.path, fc.api_key_id,
+                                           fc.client, fc.req_id);
+                        qr->next = ctx->hs->h3_reqs;
+                        ctx->hs->h3_reqs = qr;
+                        quic_h3_req_ep_update(qr);
+                        if (qr->fd < 0 || !qr->ep_done) {
+                            quic_h3_req_unlink_free(qr);
+                            send_error(&fc, 502);
+                        } else {
+                            async_rc = 1;
+                        }
+                    }
+                }
+            } else {
+                /* WebSocket routes require extended CONNECT over HTTP/3. */
+                send_error(&fc, 501);
+            }
         }
+        buffer_free(&tr);
         buffer_free(&gwh);
+        if (async_rc == 1) return H3_SERVE_DEFERRED;
+        if (async_rc == 2) return 0;
     }
 
     raw = fc.out.data;
@@ -7050,6 +7935,7 @@ static QuicHs *quic_hs_create(int li, QuicUdpConn *c, const QuicHeader *h) {
         hcb.arg = &hs->h3ctx;
         hcb.send_stream = quic_h3_send_stream;
         hcb.serve = quic_h3_serve_bridge;
+        hcb.connect_data = quic_h3_connect_data_cb;
         hcb.wt_stream = quic_h3_wt_stream_cb;
         hcb.wt_datagram = quic_h3_wt_datagram_cb;
         hcb.send_datagram = quic_h3_send_datagram_cb;
@@ -7727,6 +8613,35 @@ static void quic_h3_send_close(int li, QuicUdpConn *c, QuicHs *hs,
     hs->next_pn[2] = pn + 1;
 }
 
+static void quic_h3_hs_flush_owned(QuicHs *hs) {
+    QuicUdpConn *c;
+    int li, pass;
+    if (!hs) return;
+    c = hs->h3ctx.c;
+    li = hs->h3ctx.li;
+    if (!c || c->hs != hs) return;
+    for (pass = 0; pass < 2; pass++) {
+        int prog;
+        if (hs->failed) break;
+        if (hs->h3_error) break;
+        prog = quic_h3_reqs_pump(hs);
+        if (hs->failed || hs->h3_error) break;
+        quic_hs_flush(li, c, hs);
+        if (!prog) break;
+        if (hs->failed || hs->h3_error) break;
+    }
+    if (hs->failed) {
+        quic_hs_free(hs);
+        c->hs = NULL;
+        return;
+    }
+    if (hs->h3_error) {
+        quic_h3_send_close(li, c, hs, hs->h3_error);
+        quic_hs_free(hs);
+        c->hs = NULL;
+    }
+}
+
 static void quic_hs_after_rx(int li, QuicUdpConn *c, int new_crypto) {
     if (!c->hs) return;
     if (c->hs->failed) {
@@ -7749,6 +8664,18 @@ static void quic_hs_after_rx(int li, QuicUdpConn *c, int new_crypto) {
         return;
     }
     if (c->hs->failed) {
+        quic_hs_free(c->hs);
+        c->hs = NULL;
+        return;
+    }
+    if (c->hs && c->hs->h3_reqs) quic_h3_reqs_pump(c->hs);
+    if (c->hs && c->hs->h3_error) {
+        quic_h3_send_close(li, c, c->hs, c->hs->h3_error);
+        quic_hs_free(c->hs);
+        c->hs = NULL;
+        return;
+    }
+    if (c->hs && c->hs->failed) {
         quic_hs_free(c->hs);
         c->hs = NULL;
         return;
@@ -7991,6 +8918,21 @@ static void quic_udp_handle_timers(void) {
             quic_hs_free(hs);
             c->hs = NULL;
             continue;
+        }
+        if (hs->h3_reqs) {
+            quic_h3_reqs_tick(hs, now_ms());
+            if (quic_h3_reqs_pump(hs)) acted = 1;
+            if (hs->h3_error) {
+                quic_h3_send_close((int)i, c, hs, hs->h3_error);
+                quic_hs_free(hs);
+                c->hs = NULL;
+                continue;
+            }
+            if (hs->failed) {
+                quic_hs_free(hs);
+                c->hs = NULL;
+                continue;
+            }
         }
         lt = quic_recovery_loss_time(&hs->recovery);
         if (lt && lt <= now) {
@@ -8783,6 +9725,13 @@ static void worker_loop(void) {
                         quic_handle_datagrams((int)qj);
                         break;
                     }
+                continue;
+            }
+            if (events[i].data.ptr &&
+                (((uintptr_t)events[i].data.ptr & 7u) == 5u)) {
+                QuicH3Req *hreq = (QuicH3Req *)((uintptr_t)events[i].data.ptr &
+                                                ~(uintptr_t)7u);
+                quic_h3_req_event(hreq, events[i].events);
                 continue;
             }
             if (events[i].data.ptr &&
