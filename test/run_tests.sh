@@ -2057,6 +2057,35 @@ if [ "$QUIC_PASSES" -lt 5 ]; then
 fi
 fuser -k 18150/tcp 18151/udp 18152/tcp >/dev/null 2>&1 || true
 
+# --- QUIC TLS 1.3 handshake (RFC 9001 over quic_listen) ------------------
+echo
+echo "--- QUIC TLS 1.3 handshake (quic_listen) ---"
+QTLS_RC=0
+QTLS_OUT=$(python3 test/quic_tls_probe.py "$WS" 2>$TMP/quictls.err) || QTLS_RC=$?
+QTLS_PASSES=0
+QTLS_FAILS=0
+while IFS= read -r qline; do
+    case "$qline" in
+        QTLS-PASS\ *)
+            ok "quic-tls: ${qline#QTLS-PASS }"
+            QTLS_PASSES=$((QTLS_PASSES + 1))
+            ;;
+        QTLS-FAIL\ *)
+            bad "quic-tls: ${qline#QTLS-FAIL }"
+            QTLS_FAILS=$((QTLS_FAILS + 1))
+            ;;
+    esac
+done <<EOF
+$QTLS_OUT
+EOF
+if [ "$QTLS_RC" -ne 0 ] && [ "$QTLS_FAILS" -eq 0 ]; then
+    bad "quic_tls_probe exited rc=$QTLS_RC ($(head -2 $TMP/quictls.err))"
+fi
+if [ "$QTLS_PASSES" -lt 2 ]; then
+    bad "quic_tls_probe emitted too few passing checks ($QTLS_PASSES)"
+fi
+fuser -k 18170/tcp 18171/udp >/dev/null 2>&1 || true
+
 # --- HTTP->HTTPS redirect (config directive 'redirect') ------------------
 echo
 echo "--- HTTP->HTTPS redirect ---"
