@@ -1486,7 +1486,8 @@ if [ "$QUIC_BUILD_OK" -eq 1 ]; then
     QUIC_OUT=$("$TMP/test_quic" 2>$TMP/test_quic.err || true)
     for grp in quic-varint-len-rfc9000 quic-varint-encode-rfc9000 quic-varint-decode-rfc9000 \
                quic-varint-errors quic-pn-decode-rfc9000-a3 quic-pn-decode-window \
-               quic-pn-encode-roundtrip quic-header-helpers; do
+               quic-pn-encode-roundtrip quic-header-helpers quic-hp-apply-rfc9001 \
+               quic-hp-remove-rfc9001 quic-compute-iv quic-pn-len-from-first-byte; do
         case "$QUIC_OUT" in
             *"UNIT-PASS $grp"*) ok "quic unit: $grp" ;;
             *) bad "quic unit: $grp ($(cat $TMP/test_quic.err | head -3))" ;;
