@@ -1891,13 +1891,13 @@ static int tls_read_socket(Conn *c) {
             chunks++;
             continue;
         }
-        if (n == 0) {
+        if (MF_UNLIKELY(n == 0)) {
             c->sock_eof = 1;
             if (mf_tls_feed_eof(c->tls)) return -1;
             return 0;
         }
         if (errno == EINTR) continue;
-        if (errno == EAGAIN || errno == EWOULDBLOCK) return 0;
+        if (MF_LIKELY(errno == EAGAIN || errno == EWOULDBLOCK)) return 0;
         return -1;
     }
     return 0;
@@ -3893,24 +3893,24 @@ static void handle_request_bytes(Conn *c) {
         return;
     }
     for (;;) {
-        if (buffer_reserve(&c->in, 16384)) {
+        if (MF_UNLIKELY(buffer_reserve(&c->in, 16384))) {
             conn_close(c);
             return;
         }
         {
             ssize_t n = read(c->fd, c->in.data + c->in.len,
                              c->in.cap - c->in.len - 1);
-            if (n > 0) {
+            if (MF_LIKELY(n > 0)) {
                 c->in.len += (size_t)n;
                 c->in.data[c->in.len] = 0;
                 continue;
             }
-            if (n == 0) {
+            if (MF_UNLIKELY(n == 0)) {
                 conn_close(c); /* client vanished */
                 return;
             }
             if (errno == EINTR) continue;
-            if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+            if (MF_LIKELY(errno == EAGAIN || errno == EWOULDBLOCK)) break;
             conn_close(c);
             return;
         }
@@ -4438,14 +4438,14 @@ static void handle_write(Conn *c) {
                 size_t cnt = c->file_rem > (1024u * 1024u)
                                  ? (1024u * 1024u) : (size_t)c->file_rem;
                 n = sendfile(c->fd, (int)c->entry->file, &soff, cnt);
-                if (n > 0) {
+                if (MF_LIKELY(n > 0)) {
                     c->file_off += (uint64_t)n;
                     c->file_rem -= (uint64_t)n;
                     conn_update(c);
                     continue;
                 }
             }
-            if (n == 0) {
+            if (MF_UNLIKELY(n == 0)) {
                 finish_request(c);
                 return;
             }
