@@ -685,10 +685,28 @@ static int apply_directive(Parser *ps, char **words, int n) {
             return parser_fail_at(ps, ps->line_no,
                                   "unknown log format: %s", words[1]);
         site->log_format = (unsigned)fmt;
-    } else if (!strcmp(words[0], "tls_ech_config") || !strcmp(words[0], "tls_ech_key")) {
-        return parser_fail_at(ps, ps->line_no,
-                              "%s (ECH) is not supported by this build",
-                              words[0]);
+    } else if (!strcmp(words[0], "tls_ech_config") ||
+               !strcmp(words[0], "tls_ech_key")) {
+        if (!site) site = &cfg->sites[0];
+        if (n != 2)
+            return parser_fail_at(ps, ps->line_no,
+                                  "%s expects a file path", words[0]);
+        if (!strcmp(words[0], "tls_ech_key")) {
+            if (copy_string(site->tls_ech_key, sizeof(site->tls_ech_key),
+                            words[1]))
+                return parser_fail_at(ps, ps->line_no,
+                                      "tls_ech_key path is too long");
+            site->tls_ech_key_line = ps->line_no;
+            site->tls_explicit |= MF_TLS_EXP_ECH_KEY;
+        } else {
+            if (copy_string(site->tls_ech_config,
+                            sizeof(site->tls_ech_config), words[1]))
+                return parser_fail_at(ps, ps->line_no,
+                                      "tls_ech_config path is too long");
+            site->tls_ech_config_line = ps->line_no;
+            site->tls_explicit |= MF_TLS_EXP_ECH_CONFIG;
+        }
+        if (!site->tls_first_line) site->tls_first_line = ps->line_no;
     } else if (!strcmp(words[0], "http2")) {
         if (!site) site = &cfg->sites[0]; /* flat file: implicit site */
         if (n != 2)
@@ -976,7 +994,9 @@ static int validate(Parser *ps) {
                                    MF_TLS_EXP_OCSP | MF_TLS_EXP_CERT_PQ |
                                    MF_TLS_EXP_KEY_PQ |
                                    MF_TLS_EXP_CERT_COMP |
-                                   MF_TLS_EXP_EARLY_DATA)) &&
+                                   MF_TLS_EXP_EARLY_DATA |
+                                   MF_TLS_EXP_ECH_KEY |
+                                   MF_TLS_EXP_ECH_CONFIG)) &&
             !site->tls_listen_count && !site->quic_listen_count) {
             int line = site->tls_first_line;
             set_error(ps->error, ps->error_len, ps->path, line,
@@ -1242,6 +1262,8 @@ int config_load(const char *path, Config *cfg, char *error, size_t error_len) {
                 cfg->sites[cfg->site_count].tls_tickets_line = 0;
                 cfg->sites[cfg->site_count].tls_cert_compression_line = 0;
                 cfg->sites[cfg->site_count].tls_early_data_line = 0;
+                cfg->sites[cfg->site_count].tls_ech_key_line = 0;
+                cfg->sites[cfg->site_count].tls_ech_config_line = 0;
                 cfg->sites[cfg->site_count].tls_first_line = 0;
                 cfg->site_count++;
                 ps.cur = &cfg->sites[cfg->site_count - 1];
