@@ -47,6 +47,7 @@ static void site_defaults(Site *site) {
     site->backend_timeout = 30;
     site->keepalive_timeout = 75;
     site->send_timeout = 60;
+    site->body_timeout = 60;
     site->max_header = 16u * 1024u;
     site->max_body = 1024u * 1024u;
     strcpy(site->tls_alpn, "http/1.1");
@@ -937,13 +938,15 @@ static int apply_directive(Parser *ps, char **words, int n) {
         if (!site) site = &cfg->sites[0];
         if (parse_uint(words[1], 31536000, &site->cache_max_age)) BAD_VALUE();
     } else if (!strcmp(words[0], "header_timeout") || !strcmp(words[0], "backend_timeout") ||
-               !strcmp(words[0], "keepalive_timeout") || !strcmp(words[0], "send_timeout")) {
+               !strcmp(words[0], "keepalive_timeout") || !strcmp(words[0], "send_timeout") ||
+               !strcmp(words[0], "body_timeout")) {
         unsigned *target;
         REQUIRE(2);
         if (!site) site = &cfg->sites[0];
-        if (words[0][0] == 'h') target = &site->header_timeout;
-        else if (words[0][0] == 'k') target = &site->keepalive_timeout;
-        else if (words[0][0] == 's') target = &site->send_timeout;
+        if (!strcmp(words[0], "header_timeout")) target = &site->header_timeout;
+        else if (!strcmp(words[0], "body_timeout")) target = &site->body_timeout;
+        else if (!strcmp(words[0], "keepalive_timeout")) target = &site->keepalive_timeout;
+        else if (!strcmp(words[0], "send_timeout")) target = &site->send_timeout;
         else target = &site->backend_timeout;
         if (parse_uint(words[1], 86400, target) || !*target) BAD_VALUE();
     } else if (!strcmp(words[0], "max_header")) {
