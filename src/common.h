@@ -65,6 +65,55 @@ typedef struct {
 /* One server block. A flat config file is exactly one
  * implicit Site built from the global defaults. Per-site overrides live
  * here; per-connection decisions go through the Conn's site pointer. */
+/* API gateway configuration (per-site): API key auth, rate limits, request
+ * signing and header/body transformations. */
+#define MF_MAX_API_KEYS 16
+#define MF_MAX_SIGNING_KEYS 16
+#define MF_MAX_RATE_LIMITS 3
+#define MF_MAX_GW_HEADER_RULES 16
+#define MF_MAX_GW_BODY_RULES 4
+#define MF_GW_NAME_LEN 64
+#define MF_GW_VALUE_LEN 256
+#define MF_GW_SECRET_LEN 128
+#define MF_GW_BODY_LEN 192
+
+typedef struct {
+    char id[MF_GW_NAME_LEN];
+    char secret[MF_GW_SECRET_LEN];
+    int line;
+} MfApiKey;
+
+typedef struct {
+    char id[MF_GW_NAME_LEN];
+    char secret[MF_GW_SECRET_LEN];
+    int line;
+} MfSigningKey;
+
+/* Rate limiting scope (per client IP, per authenticated API key or per
+ * combined client+key identity). */
+#define MF_RATE_IP       0
+#define MF_RATE_API_KEY  1
+#define MF_RATE_CLIENT   2
+
+typedef struct {
+    unsigned limit;
+    unsigned window;      /* seconds */
+    unsigned scope;       /* MF_RATE_* */
+    int line;
+} MfRateLimitRule;
+
+typedef struct {
+    char name[MF_GW_NAME_LEN];
+    char value[MF_GW_VALUE_LEN];
+    int line;
+} MfHeaderRule;
+
+typedef struct {
+    char match[MF_GW_BODY_LEN];
+    char replace[MF_GW_BODY_LEN];
+    int line;
+} MfBodyRule;
+
 /* RFC 9842 dictionary advertisement / negotiation rule (per site). */
 typedef struct {
     char url[MF_PATH_LEN]; /* dictionary resource pathname (starts with '/') */
@@ -154,6 +203,30 @@ typedef struct {
     size_t max_body;
     Route routes[MF_MAX_ROUTES];
     unsigned route_count;
+    /* API gateway (per-site; block-local like routes). */
+    int api_auth;
+    int api_auth_line;
+    char api_key_header[MF_GW_NAME_LEN];
+    MfApiKey api_keys[MF_MAX_API_KEYS];
+    unsigned api_key_count;
+    MfRateLimitRule rate_limits[MF_MAX_RATE_LIMITS];
+    unsigned rate_limit_count;
+    int request_signing;
+    int request_signing_line;
+    unsigned signing_max_skew;   /* seconds; default 300 */
+    int signing_max_skew_line;
+    MfSigningKey signing_keys[MF_MAX_SIGNING_KEYS];
+    unsigned signing_key_count;
+    MfHeaderRule req_header_set[MF_MAX_GW_HEADER_RULES];
+    unsigned req_header_set_count;
+    char req_header_remove[MF_MAX_GW_HEADER_RULES][MF_GW_NAME_LEN];
+    unsigned req_header_remove_count;
+    MfHeaderRule resp_header_set[MF_MAX_GW_HEADER_RULES];
+    unsigned resp_header_set_count;
+    char resp_header_remove[MF_MAX_GW_HEADER_RULES][MF_GW_NAME_LEN];
+    unsigned resp_header_remove_count;
+    MfBodyRule resp_body_replace[MF_MAX_GW_BODY_RULES];
+    unsigned resp_body_replace_count;
 } Site;
 
 /* Global config: workers/max_connections are global-only; everything
