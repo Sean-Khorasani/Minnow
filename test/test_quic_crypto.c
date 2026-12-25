@@ -1,9 +1,10 @@
 /* Unit tests for QUIC v1 crypto primitives (RFC 9001).
  *
  * Validates HKDF-Extract/Expand-Label against RFC 9001 Appendix A.1/A.2
- * test vectors, header protection mask against RFC 9001 A.2, and AEAD
- * seal/open round-trips.
+ * test vectors, header protection mask against RFC 9001 A.2, AEAD
+ * seal/open round-trips, and RFC 9001 Initial key derivation.
  */
+#include "quic.h"
 #include "quic_tls.h"
 
 #include <stdio.h>
@@ -34,6 +35,7 @@ static int bytes_eq(const unsigned char *a, const unsigned char *b, size_t n) {
     return memcmp(a, b, n) == 0;
 }
 
+/* RFC 9001 Appendix A.1: Initial secrets */
 static void test_rfc9001_initial_secrets(void) {
     const char *salt_hex = "38762cf7f55934b34d179ae6a4c80cadccbb7f0a";
     const char *cid_hex = "8394c8f03e515708";
@@ -112,6 +114,7 @@ static void test_rfc9001_initial_secrets(void) {
     check(ok, "quic-crypto-rfc9001-initial-secrets");
 }
 
+/* RFC 9001 Appendix A.2: Header protection */
 static void test_rfc9001_header_protection(void) {
     unsigned char hp[16], sample[16], mask[5];
     size_t hp_len = 16, sample_len = 16, mask_len = 5;
@@ -128,6 +131,7 @@ static void test_rfc9001_header_protection(void) {
     check(memcmp(mask, "\x43\x7b\x9a\xec\x36", 5) == 0, "quic-crypto-rfc9001-hp-mask");
 }
 
+/* AEAD round-trip */
 static void test_aead_roundtrip(void) {
     unsigned char key[16] = {0x01,0x02,0x03,0x04,0x05,0x06,0x07,0x08,
                              0x09,0x0a,0x0b,0x0c,0x0d,0x0e,0x0f,0x10};
@@ -156,10 +160,39 @@ static void test_aead_roundtrip(void) {
     check(ok, "quic-crypto-aead-roundtrip");
 }
 
+/* RFC 9001 Initial key derivation via quic.c */
+static void test_quic_derive_initial_keys(void) {
+    const uint8_t dcid[] = {0x83, 0x94, 0xc8, 0xf0, 0x3e, 0x51, 0x57, 0x08};
+    QuicInitialKeys keys;
+    int ok = 1;
+    
+    if (quic_derive_initial_keys(dcid, 8, &keys) != 0) {
+        check(0, "quic-derive-initial-keys"); return;
+    }
+    
+    /* Verify client key matches RFC 9001 A.1 */
+    const unsigned char exp_ckey[] = {0x1f,0x36,0x96,0x13,0xdd,0x76,0xd5,0x46,0x77,0x30,0xef,0xcb,0xe3,0xb1,0xa2,0x2d};
+    const unsigned char exp_civ[] = {0xfa,0x04,0x4b,0x2f,0x42,0xa3,0xfd,0x3b,0x46,0xfb,0x25,0x5c};
+    const unsigned char exp_chp[] = {0x9f,0x50,0x44,0x9e,0x04,0xa0,0xe8,0x10,0x28,0x3a,0x1e,0x99,0x33,0xad,0xed,0xd2};
+    const unsigned char exp_skey[] = {0xcf,0x3a,0x53,0x31,0x65,0x3c,0x36,0x4c,0x88,0xf0,0xf3,0x79,0xb6,0x06,0x7e,0x37};
+    const unsigned char exp_siv[] = {0x0a,0xc1,0x49,0x3c,0xa1,0x90,0x58,0x53,0xb0,0xbb,0xa0,0x3e};
+    const unsigned char exp_shp[] = {0xc2,0x06,0xb8,0xd9,0xb9,0xf0,0xf3,0x76,0x44,0x43,0x0b,0x49,0x0e,0xea,0xa3,0x14};
+    
+    if (memcmp(keys.client.key, exp_ckey, 16) != 0) ok = 0;
+    if (memcmp(keys.client.iv, exp_civ, 12) != 0) ok = 0;
+    if (memcmp(keys.client.hp, exp_chp, 16) != 0) ok = 0;
+    if (memcmp(keys.server.key, exp_skey, 16) != 0) ok = 0;
+    if (memcmp(keys.server.iv, exp_siv, 12) != 0) ok = 0;
+    if (memcmp(keys.server.hp, exp_shp, 16) != 0) ok = 0;
+    
+    check(ok, "quic-derive-initial-keys-rfc9001");
+}
+
 int main(void) {
     test_rfc9001_initial_secrets();
     test_rfc9001_header_protection();
     test_aead_roundtrip();
+    test_quic_derive_initial_keys();
     if (failures) {
         fprintf(stderr, "%d QUIC crypto test(s) failed\n", failures);
         return 1;
