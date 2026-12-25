@@ -28,13 +28,14 @@ AFL++ the runner prints `QA-SKIP fuzz-afl` and continues):
     QA-PASS fuzz-afl
     QA-PASS hypothesis-properties
     QA-PASS conformance-h2spec
+    QA-PASS perf-suite
     QA-PASS benchmark-regression
     QA-PASS benchmark-compare
     QA-PASS valgrind-leaks
     QA-PASS asan-live-server
     QA-PASS static-analysis
     QA-PASS dependency-osv
-    QA summary: 12 passed, 0 failed, 0 skipped
+    QA summary: 13 passed, 0 failed, 0 skipped
 
 ## Fuzz testing
 
@@ -96,27 +97,55 @@ terminates the TCP connection without an HTTP/1 response.
 throughput floor, latency ceiling, binary-size/RSS ceilings, QUIC handshake
 success and server liveness. Local result: 7 passed, 0 failed.
 
-Latest probe (OpenSSL 4.1.1, 1 worker, 4 Python client threads, 1 KiB file):
+Latest probe (`make bench` -> `bench_probe.py ./webserver 800`, OpenSSL 4.1.1,
+1 worker, 4 Python client threads, 1 KiB file):
+binary 422,536 B unstripped / 383,136 B stripped; idle RSS 15,496 KiB;
+HTTP/1.1 17,122 req/s (18.0 MiB/s); TLS 1.3 16,263 req/s (17.1 MiB/s);
+QUIC 85.7 ms avg 10/10 OK.
 
-| metric | value |
-|---|---|
-| binary bytes (unstripped / stripped) | 413,992 / 374,944 |
-| single-worker idle RSS | 15,512 KiB |
-| HTTP/1.1 keep-alive | 18,995 req/s (20.0 MiB/s) |
-| TLS 1.3 keep-alive | 16,384 req/s (17.2 MiB/s) |
-| QUIC handshake via openssl s_client | 86.2 ms avg, 10/10 OK |
+Comprehensive performance suite (`make perf` -> `perf_suite.py ./webserver
+--requests 5000`):
 
-Comparison (`python3 test/compare_probe.py ./webserver --requests 1000
---concurrency 20`, same 1 KiB file, `ab -k`):
+| scenario | result |
+|---|---:|
+| static 1 KiB keep-alive c=1 | 31,648 req/s (0.032 ms) |
+| static 1 KiB keep-alive c=20 | 371,858 req/s |
+| static 1 KiB keep-alive c=100 | 322,637 req/s |
+| connection churn c=20 (no keep-alive) | 48,054 req/s |
+| medium 64 KiB cached (writev), c=20 | 135,902 req/s (8,494 MiB/s) |
+| large 1 MiB streaming, c=8 | 916 req/s (915.8 MiB/s) |
+| API gateway auth + response header transform, c=20 | 263,559 req/s |
+| server CPU (c20) | ~2.0 us/request |
+| syscalls per 1,000 requests | 1,030 read, 1,000 write, 44 epoll_ctl, 11 openat, 9 fstat, 3 newfstatat (was 2,029 read, 2,044 epoll_ctl, 1,011 openat, 2,009 fstat, 382 newfstatat before the performance pass) |
+
+Comparison (`python3 test/compare_probe.py ./webserver --requests 2000
+--concurrency 20`, same 1 KiB file, `ab -k` with logging disabled on both):
 
 | server | req/s | mean ms | ratio |
 |---|---:|---:|---:|
-| Minnow | 104,888 | 0.19 | 1.000x |
-| nginx 1.24.0 | 129,668 | 0.15 | Minnow 0.809x |
-| Caddy 2.11.9 | 52,826 | 0.38 | Minnow 1.986x |
+| Minnow | 297,530 | 0.07 | 1.000x |
+| nginx 1.24.0 | 180,229 | 0.11 | Minnow 1.651x |
+| Caddy 2.11.9 | 79,596 | 0.25 | Minnow 3.738x |
 
 Caddy is optional (`CADDY=/path/to/caddy`); if absent `compare_probe.py`
 prints `COMPARE-SKIP caddy` and still compares against nginx.
+
+Performance pass highlights (all committed one-file-per-commit with `perf_suite`
+JSON snapshots and syscall profiles):
+- Fixed `cache_revalidate` seconds-vs-milliseconds bug and trailing-slash
+  directory index fast path (removed per-request directory open/fstat/close).
+- Eager nonblocking writes, epoll mask dedup and write-reentrancy guard;
+  parse-before-read/single-read; O(1) deadline list; hint cache entry lookup.
+- Static response template cache for repeated plaintext keep-alive requests
+  (patching only 16-byte `X-Request-Id`), stack-first `buffer_printf`, cached
+  buffer reuse; writev only for >=4 KiB cached bodies (A/B showed 1 KiB copy
+  faster than 2-iov writev on this host).
+- HTTP parser header classifier, bitmask token/value validation, single-pass
+  Connection token scan and parsed X-Request-Id slice; gateway in-place
+  transform fast path and disabled-rule call elision.
+- Fair benchmark configs (`log_level silent` both sides); before/after syscall
+  evidence above; fuzz-lite found and fixed a gateway realloc use-after-free
+  (`base` pointer after `buffer_reserve`).
 
 ## Memory leak & dynamic analysis
 
@@ -190,3 +219,5 @@ prints `COMPARE-SKIP caddy` and still compares against nginx.
 
 `make test-codecs`: 99 `UNIT-PASS`. `test/gateway_probe.py`: 46/0.
 `test/http3_probe.py`: 30/0. `test/ech_probe.py`: 14/0.
+Final `make test` after the performance pass: mbedTLS 492/0, OpenSSL 3.0.13
+481/0, OpenSSL 4.1.1 548/0.
