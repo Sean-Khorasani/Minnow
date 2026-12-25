@@ -57,6 +57,7 @@ else
 fi
 run_step hypothesis-properties "" python3 test/test_properties.py "$WS"
 run_step conformance-h2spec "" python3 test/conformance_probe.py "$WS"
+run_step perf-suite "" python3 test/perf_suite.py "$WS" --requests 2000 --no-probe
 run_step benchmark-regression "" python3 test/bench_regression.py "$WS" --count "${QA_BENCH_COUNT:-800}"
 if [ -n "${CADDY:-}" ] || command -v caddy >/dev/null 2>&1 || [ -x "$HOME/.local/bin/caddy" ]; then
     run_step benchmark-compare "" python3 test/compare_probe.py "$WS" --requests 1000
