@@ -78,10 +78,16 @@ def main():
     os.makedirs(root)
     with open(os.path.join(root, 'index.html'), 'wb') as f:
         f.write(b'hello leak world\n' * 64)
+    with open(os.path.join(root, 'large.bin'), 'wb') as f:
+        f.write((b'0123456789abcdef' * (16 * 1024)))  # 256 KiB > cache_file_max
     conf = os.path.join(tmp, 'leak.conf')
-    with open(conf, 'w') as f:
-        f.write('''workers 1
-admin_listen none
+    admin = os.path.join(tmp, 'admin.sock')
+
+    def write_conf(tag):
+        with open(conf, 'w') as f:
+            f.write('''workers 1
+max_connections 128
+admin_listen %s
 server {
     listen 127.0.0.1:%d
     root %s
@@ -90,6 +96,7 @@ server {
     rate_limit 1000 60 api_key
     request_header_set X-GW-Key $api_key_id
     response_header_set X-GW-Resp $api_key_id
+    response_header_set X-Leak-Reload %s
     response_body_replace hello HI
 }
 server {
@@ -99,7 +106,26 @@ server {
     signing_key vg-signer vg-secret
     signing_max_skew 300
 }
-''' % (PORT, root, PORT + 1, root))
+''' % (admin, PORT, root, tag, PORT + 1, root))
+
+    write_conf('one')
+
+    def admin_reload():
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.settimeout(5)
+        s.connect(admin)
+        s.sendall(('reload %s\n' % conf).encode())
+        data = b''
+        try:
+            while True:
+                c = s.recv(4096)
+                if not c:
+                    break
+                data += c
+        except socket.timeout:
+            pass
+        s.close()
+        return data
     vg_log = os.path.join(tmp, 'valgrind.%p.log')
     cmd = [VALGRIND, '--quiet', '--leak-check=full', '--show-leak-kinds=definite,indirect',
            '--errors-for-leak-kinds=definite,indirect', '--error-exitcode=99',
@@ -136,6 +162,28 @@ server {
         raw_request(PORT + 1, method='POST', path='/signed', body=body,
                     headers=sign('POST', '/signed', ts, body))
         raw_request(PORT + 1, path='/')
+        # large-file direct sendfile path
+        large = raw_request(PORT, path='/large.bin',
+                            headers=[('X-API-Key', 'vg-api-secret')])
+        body_len = len(large.split(b'\r\n\r\n', 1)[1]) if \
+            b'\r\n\r\n' in large else 0
+        if body_len == 262144:
+            ok('valgrind-large-file-body')
+        else:
+            bad('valgrind-large-file-body', 'len=%d' % body_len)
+        # config reload path (mmap temp Config, gateway reset, live template)
+        write_conf('two')
+        rep = admin_reload()
+        if rep.startswith(b'OK'):
+            ok('valgrind-admin-reload')
+        else:
+            bad('valgrind-admin-reload', repr(rep[:120]))
+        time.sleep(0.2)
+        resp = raw_request(PORT, headers=[('X-API-Key', 'vg-api-secret')])
+        if b'X-Leak-Reload: two' in resp:
+            ok('valgrind-reload-applied')
+        else:
+            bad('valgrind-reload-applied', repr(resp[:200]))
         # malformed request line + oversized header error path
         s = socket.create_connection(('127.0.0.1', PORT), timeout=5)
         s.sendall(b'BAD\r\n\r\n')
