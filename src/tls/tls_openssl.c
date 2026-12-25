@@ -1544,6 +1544,11 @@ struct MfQuicTls {
     int failed;
     int alerted;
     char alpn[256];
+    /* OpenSSL's QUIC transport-parameter setter retains the caller pointer
+     * until the handshake message is encoded; keep an owned copy for the
+     * lifetime of the connection. */
+    unsigned char *local_params;
+    size_t local_params_len;
 };
 
 static int quic_cipher_to_algs(SSL *s, int *aead, int *hash) {
@@ -1690,8 +1695,16 @@ MfQuicTls *mf_quic_tls_new(MfTlsContext *ctx, const MfQuicTlsCb *cb,
         goto fail;
     }
     if (local_params && local_params_len) {
-        if (SSL_set_quic_tls_transport_params(qt->ssl, local_params,
-                                              local_params_len) != 1) {
+        qt->local_params = malloc(local_params_len);
+        if (!qt->local_params) {
+            if (error && error_len)
+                snprintf(error, error_len, "out of memory");
+            goto fail;
+        }
+        memcpy(qt->local_params, local_params, local_params_len);
+        qt->local_params_len = local_params_len;
+        if (SSL_set_quic_tls_transport_params(qt->ssl, qt->local_params,
+                                              qt->local_params_len) != 1) {
             if (error && error_len)
                 snprintf(error, error_len,
                          "SSL_set_quic_tls_transport_params failed");
@@ -1716,6 +1729,7 @@ void mf_quic_tls_destroy(MfQuicTls *qt) {
     if (!qt) return;
     if (qt->ssl) SSL_free(qt->ssl);
     for (i = 0; i < 4; i++) buffer_free(&qt->in[i]);
+    free(qt->local_params);
     free(qt);
 }
 
