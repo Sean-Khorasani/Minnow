@@ -323,6 +323,16 @@ static void dl_clear(Conn *c) {
 
 int ep_fd; /* the worker's epoll instance (non-static: runtime.c registers
             * admin connections and the admin listener on it) */
+
+/* Remove a backend fd from epoll before the backend may hand the fd to an
+ * idle pool (closing would remove it, but pooled descriptors stay open). */
+static void backend_ep_detach(Conn *c) {
+    if (c && c->be_ep_done && c->be_fd >= 0) {
+        epoll_ctl(ep_fd, EPOLL_CTL_DEL, c->be_fd, NULL);
+        c->be_ep_done = 0;
+    }
+}
+
 static void conn_close(Conn *c);
 static void handle_write(Conn *c);
 static void send_error(Conn *c, int status);
@@ -407,6 +417,7 @@ static void conn_close(Conn *c) {
         }
     }
     if (c->entry) { cache_release(c->cache, c->entry); c->entry = NULL; }
+    backend_ep_detach(c);
     if (c->backend) { backend_destroy(c->backend); c->backend = NULL; }
     if (c->ws) { ws_destroy(c->ws); c->ws = NULL; }
     if (c->tls) { mf_tls_conn_destroy(c->tls); c->tls = NULL; }
@@ -450,6 +461,7 @@ static void dl_sweep(void) {
                 continue;
             }
             if (c->state == 1) {
+                backend_ep_detach(c);
                 if (c->backend) backend_destroy(c->backend);
                 c->backend = NULL;
                 c->be_fd = -1;
@@ -2553,6 +2565,7 @@ static void h2_free_rc(Conn *rc) {
     if (!rc || rc->closing) return;
     rc->closing = 1;
     dl_clear(rc);
+    backend_ep_detach(rc);
     if (rc->backend) { backend_destroy(rc->backend); rc->backend = NULL; }
     if (rc->entry) { cache_release(rc->cache, rc->entry); rc->entry = NULL; }
     if (rc->ws) { ws_destroy(rc->ws); rc->ws = NULL; }
@@ -2726,6 +2739,7 @@ static void h2_reset_conn_request(Conn *c, int log_and_stat) {
         mf_stat_request((unsigned)(c->site - cfg.sites), c->ctl_status,
                         c->ctl_bytes);
     }
+    backend_ep_detach(c);
     c->backend = NULL;
     c->entry = NULL;
     if (backend) backend_destroy(backend);
@@ -4203,6 +4217,7 @@ static void h2_sweep_stream(Conn *c) {
     Conn *pc = c ? c->h2_parent : NULL;
     if (!c || !st || !pc || pc->closing) return;
     if (c->state == 1) {
+        backend_ep_detach(c);
         if (c->backend) backend_destroy(c->backend);
         c->backend = NULL;
         c->be_fd = -1;
@@ -4681,6 +4696,7 @@ static void finish_request(Conn *c) {
         c->in.len = 0;
     }
 
+    backend_ep_detach(c);
     if (backend) backend_destroy(backend);
     c->be_fd = -1;
     c->be_ep_done = 0;
@@ -4905,14 +4921,7 @@ static void handle_backend_done(Conn *c) {
     if (response) {
         uint64_t body_bytes = 0;
         int resp_status = response_status_body(response, &body_bytes);
-        if (c->be_ep_done && c->be_fd >= 0) {
-            epoll_ctl(ep_fd, EPOLL_CTL_DEL, c->be_fd, NULL);
-            c->be_ep_done = 0;
-        }
-        if (c->be_ep_done && c->be_fd >= 0) {
-            epoll_ctl(ep_fd, EPOLL_CTL_DEL, c->be_fd, NULL);
-            c->be_ep_done = 0;
-        }
+        backend_ep_detach(c);
         c->fast_valid = 0;
         c->fast_sending = 0;
         c->fast_send_off = 0;
