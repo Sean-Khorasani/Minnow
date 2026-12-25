@@ -54,6 +54,7 @@ typedef struct {
     int cert_compression;         /* RFC 8879 TLS 1.3 zlib cert compression */
     int quic_tls;                 /* RFC 9001 QUIC TLS callbacks supported */
     int early_data;               /* QUIC 0-RTT / TLS early data supported */
+    int ech;                      /* RFC 9849 Encrypted ClientHello */
 } MfTlsCapability;
 
 /* One parsed certificate chain + private key, per server block. Filled by
@@ -124,6 +125,10 @@ int mf_tls_context_set_alpn(MfTlsContext *ctx, const char *protocols,
 int mf_tls_context_set_tickets(MfTlsContext *ctx, int enabled);
 /* Enable/disable TLS 1.3 early data (QUIC 0-RTT); returns -1 if unsupported. */
 int mf_tls_context_set_early_data(MfTlsContext *ctx, int enabled);
+/* Load an ECH PEM keypair/config or ECHConfigList file (RFC 9849). Returns 0
+ * on success, -1 if unsupported or the file has no usable ECH private key. */
+int mf_tls_context_add_ech(MfTlsContext *ctx, const char *path,
+                           char *error, size_t error_len);
 
 /* Picks the default (no-SNI) certificate and prepares the context for
  * handshakes. Must be called after all certs are added and before fork.
