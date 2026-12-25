@@ -72,6 +72,7 @@ typedef struct {
     unsigned min_minor;           /* 2 or 3 */
     unsigned cert_compression;    /* RFC 8879 zlib certificate compression */
     unsigned cert_comp_line;      /* config line for fail-closed errors */
+    const char *alpn;            /* per-site ALPN list (comma-separated) */
 } MfTlsCertSource;
 
 /* Server context: one per config (holds suite order, groups, ticket keys and
@@ -101,10 +102,16 @@ int mf_tls_context_add_cert(MfTlsContext *ctx, const MfTlsCertSource *source,
 int mf_tls_context_add_crl(MfTlsContext *ctx, const char *path,
                            char *error, size_t error_len);
 
-/* Loads a DER OCSP response for stapling. Returns 0 on success, -1 with
- * *error set. Backends without server-side stapling report -1. */
-int mf_tls_context_add_ocsp(MfTlsContext *ctx, const char *path,
+/* Loads a DER OCSP response for stapling for one site. Returns 0 on success,
+ * -1 with *error set. Backends without server-side stapling report -1. */
+int mf_tls_context_add_ocsp(MfTlsContext *ctx, unsigned site_index,
+                            const char *path,
                             char *error, size_t error_len);
+
+/* Replaces one site's SNI name list/default flag after a config reload. */
+int mf_tls_context_update_site_names(MfTlsContext *ctx, unsigned site_index,
+                                     const SiteName *names,
+                                     unsigned name_count, int is_default);
 
 /* Sets the context-wide minimum TLS version (1.2 or 1.3; never below 1.2).
  * Returns 0 on success, -1 on an unsupported value. Per-site minimums are
