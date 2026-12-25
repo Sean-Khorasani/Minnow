@@ -1613,7 +1613,9 @@ if "${CC:-cc}" -O2 -Wall -Wextra -Isrc \
                qpack-rfc9204-appendix-b1 qpack-rfc9204-appendix-b2-b5 \
                qpack-encoder-static-and-roundtrip \
                qpack-encoder-stream-partial-feed \
-               qpack-decoder-stream-instructions qpack-error-paths; do
+               qpack-decoder-stream-instructions \
+               qpack-dynamic-encoder-acked \
+               qpack-dynamic-encoder-blocked qpack-error-paths; do
         case "$QPACK_OUT" in
             *"UNIT-PASS $grp"*) ok "qpack unit group $grp" ;;
             *) bad "qpack unit group $grp ($(cat $TMP/test_qpack.err | head -3))" ;;
@@ -1621,7 +1623,7 @@ if "${CC:-cc}" -O2 -Wall -Wextra -Isrc \
     done
 else
     bad "QPACK codec unit test compiles warning-free ($(cat $TMP/test_qpack_build.log | head -3))"
-    for grp in 1 2 3 4 5 6 7 8; do bad "qpack unit group #$grp (build failed)"; done
+    for grp in 1 2 3 4 5 6 7 8 9 10; do bad "qpack unit group #$grp (build failed)"; done
 fi
 
 # HTTP/3 frame/SETTINGS/stream state machine unit groups (RFC 9114).
