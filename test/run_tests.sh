@@ -1469,10 +1469,19 @@ else
     for grp in 1 2 3 4 5 6 7 8 9 10; do bad "deflate unit group #$grp (build failed)"; done
 fi
 
-# QUIC v1 codec primitives (RFC 9000 varint / packet number).
-if "${CC:-cc}" -O2 -Wall -Wextra -Isrc \
-    test/test_quic.c src/quic.c \
+QUIC_BUILD_OK=0
+if "${CC:-cc}" -O2 -Wall -Wextra -Isrc -Isrc/tls -Ithird-party/mbedTLS/include \
+    test/test_quic.c src/quic.c src/tls/quic_tls_mbedtls.c \
+    third-party/mbedTLS/libmbed.a -lpthread \
     -o "$TMP/test_quic" >$TMP/test_quic_build.log 2>&1; then
+    QUIC_BUILD_OK=1
+elif "${CC:-cc}" -O2 -Wall -Wextra -Isrc -Isrc/tls \
+    test/test_quic.c src/quic.c src/tls/quic_tls_openssl.c \
+    -L$HOME/.local/openssl-4.1.1/lib -Wl,-rpath,$HOME/.local/openssl-4.1.1/lib \
+    -lssl -lcrypto -o "$TMP/test_quic" >$TMP/test_quic_build.log 2>&1; then
+    QUIC_BUILD_OK=1
+fi
+if [ "$QUIC_BUILD_OK" -eq 1 ]; then
     ok "QUIC codec unit test compiles warning-free"
     QUIC_OUT=$("$TMP/test_quic" 2>$TMP/test_quic.err || true)
     for grp in quic-varint-len-rfc9000 quic-varint-encode-rfc9000 quic-varint-decode-rfc9000 \
@@ -1490,7 +1499,7 @@ fi
 
 # QUIC v1 crypto primitives (RFC 9001 initial secrets / HKDF / AEAD / HP).
 if "${CC:-cc}" -O2 -Wall -Wextra -Isrc -Isrc/tls -Ithird-party/mbedTLS/include \
-    test/test_quic_crypto.c src/tls/quic_tls_mbedtls.c \
+    test/test_quic_crypto.c src/quic.c src/tls/quic_tls_mbedtls.c \
     third-party/mbedTLS/libmbed.a -lpthread \
     -o "$TMP/test_quic_crypto" >$TMP/test_quic_crypto_build.log 2>&1; then
     ok "QUIC crypto unit test compiles warning-free (mbedTLS backend)"
@@ -1505,7 +1514,7 @@ if "${CC:-cc}" -O2 -Wall -Wextra -Isrc -Isrc/tls -Ithird-party/mbedTLS/include \
 else
     # Try OpenSSL backend if mbedTLS build failed
     if "${CC:-cc}" -O2 -Wall -Wextra -Isrc -Isrc/tls \
-        test/test_quic_crypto.c src/tls/quic_tls_openssl.c \
+        test/test_quic_crypto.c src/quic.c src/tls/quic_tls_openssl.c \
         -L$HOME/.local/openssl-4.1.1/lib -Wl,-rpath,$HOME/.local/openssl-4.1.1/lib \
         -lssl -lcrypto -o "$TMP/test_quic_crypto" >$TMP/test_quic_crypto_build.log 2>&1; then
         ok "QUIC crypto unit test compiles warning-free (OpenSSL backend)"
