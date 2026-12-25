@@ -102,6 +102,21 @@ void mf_ctl_register_worker(MfCtl *ctl, pid_t pid) {
     }
 }
 
+void mf_ctl_unregister_worker(MfCtl *ctl, pid_t pid) {
+    uint32_t i;
+    if (!ctl || pid <= 0) return;
+    for (i = 0; i < MF_CTL_MAX_WORKERS; i++) {
+        pid_t expect = pid;
+        if (__atomic_compare_exchange_n(&ctl->workers[i], &expect, (pid_t)0,
+                                        0, __ATOMIC_ACQ_REL,
+                                        __ATOMIC_RELAXED)) {
+            if (__atomic_load_n(&ctl->worker_count, __ATOMIC_RELAXED))
+                __atomic_fetch_sub(&ctl->worker_count, 1u, __ATOMIC_RELAXED);
+            return;
+        }
+    }
+}
+
 int mf_site_state(unsigned idx) {
     if (!mf_ctl || idx >= cfg.site_count) return MF_SITE_RUNNING;
     return (int)__atomic_load_n(&mf_ctl->sites[idx].state, __ATOMIC_ACQUIRE);
