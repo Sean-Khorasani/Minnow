@@ -134,17 +134,34 @@ void mf_stat_request(unsigned idx, int status, uint64_t bytes) {
                            __ATOMIC_RELAXED);
 }
 
+/* Process-shared spinlock protecting the connection free list and counters.
+ * The previous lock-free Treiber stack was vulnerable to ABA/lost slots under
+ * multi-worker churn (leaked conn_count/active counters and stale rows). */
+static inline void ctl_conn_lock(MfCtl *ctl) {
+    while (__atomic_exchange_n(&ctl->conn_lock, 1u, __ATOMIC_ACQUIRE)) {
+        while (__atomic_load_n(&ctl->conn_lock, __ATOMIC_RELAXED)) {
+#if defined(__x86_64__) || defined(__i386__)
+            __asm__ __volatile__("pause");
+#endif
+        }
+    }
+}
+
+static inline void ctl_conn_unlock(MfCtl *ctl) {
+    __atomic_store_n(&ctl->conn_lock, 0u, __ATOMIC_RELEASE);
+}
+
 uint32_t mf_conn_add(uint32_t fd, unsigned site, uint64_t now) {
     uint32_t head, slot;
     if (!mf_ctl) return UINT32_MAX;
-    for (;;) {
-        head = __atomic_load_n(&mf_ctl->conn_free_head, __ATOMIC_ACQUIRE);
-        if (head == UINT32_MAX) return UINT32_MAX; /* table full */
-        slot = __atomic_load_n(&mf_ctl->free_list[head], __ATOMIC_ACQUIRE);
-        if (__atomic_compare_exchange_n(&mf_ctl->conn_free_head, &head, slot,
-                                        0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
-            break;
+    ctl_conn_lock(mf_ctl);
+    head = mf_ctl->conn_free_head;
+    if (head == UINT32_MAX) {
+        ctl_conn_unlock(mf_ctl);
+        return UINT32_MAX; /* table full */
     }
+    slot = head; /* the head index itself is the allocated slot */
+    mf_ctl->conn_free_head = mf_ctl->free_list[slot];
     {
         struct ConnRow *row = &mf_ctl->conns[slot];
         __atomic_store_n(&row->fd, fd, __ATOMIC_RELAXED);
@@ -155,11 +172,12 @@ uint32_t mf_conn_add(uint32_t fd, unsigned site, uint64_t now) {
         __atomic_store_n(&row->opened_ms, now, __ATOMIC_RELAXED);
         __atomic_store_n(&row->deadline, 0u, __ATOMIC_RELAXED);
         __atomic_store_n(&row->in_use, 1u, __ATOMIC_RELEASE);
-        __atomic_fetch_add(&mf_ctl->conn_count, 1u, __ATOMIC_RELAXED);
+        mf_ctl->conn_count++;
         if (site < cfg.site_count)
             __atomic_fetch_add(&mf_ctl->sites[site].active, 1u,
                                __ATOMIC_RELAXED);
     }
+    ctl_conn_unlock(mf_ctl);
     return slot;
 }
 
@@ -201,27 +219,26 @@ void mf_conn_set_client(uint32_t slot, const char *client) {
 void mf_conn_del(uint32_t slot) {
     uint32_t head;
     if (!mf_ctl || slot >= MF_CTL_MAX_CONNS) return;
+    ctl_conn_lock(mf_ctl);
     {
         struct ConnRow *row = &mf_ctl->conns[slot];
         uint32_t site = __atomic_load_n(&row->site, __ATOMIC_RELAXED);
         uint32_t expect = 1u;
-        if (!__atomic_compare_exchange_n(&row->in_use, &expect, 0u, 1,
-                                         __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+        if (!__atomic_compare_exchange_n(&row->in_use, &expect, 0u, 0,
+                                         __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+            ctl_conn_unlock(mf_ctl);
             return; /* already freed */
+        }
         if (site < cfg.site_count)
             __atomic_fetch_sub(&mf_ctl->sites[site].active, 1u,
                                __ATOMIC_RELAXED);
-        __atomic_fetch_sub(&mf_ctl->conn_count, 1u, __ATOMIC_RELAXED);
+        if (mf_ctl->conn_count)
+            mf_ctl->conn_count--;
     }
-    /* Push the slot back onto the free list (Treiber stack: next pointer
-     * lives in free_list[slot], CAS publishes the new head). */
-    for (;;) {
-        head = __atomic_load_n(&mf_ctl->conn_free_head, __ATOMIC_ACQUIRE);
-        __atomic_store_n(&mf_ctl->free_list[slot], head, __ATOMIC_RELAXED);
-        if (__atomic_compare_exchange_n(&mf_ctl->conn_free_head, &head, slot,
-                                        0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
-            break;
-    }
+    head = mf_ctl->conn_free_head;
+    mf_ctl->free_list[slot] = head;
+    mf_ctl->conn_free_head = slot;
+    ctl_conn_unlock(mf_ctl);
 }
 
 int mf_ctl_resolve_site(const char *arg, unsigned *out) {
