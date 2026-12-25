@@ -8,7 +8,7 @@
  *   - proxies chat completions to the configured LLM server, streaming
  *     the SSE token feed straight through to the browser,
  *   - serves the built frontend (../frontend/dist) so it can also run
- *     standalone without the C webserver in front.
+ *     standalone without the Minnow in front.
  *
  * Run:  node server.js [port] [path-to-opencode.json]
  */
