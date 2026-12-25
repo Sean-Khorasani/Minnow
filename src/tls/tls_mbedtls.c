@@ -310,6 +310,7 @@ const MfTlsCapability *mf_tls_context_create(MfTlsContext **ctx_out,
     cap.mldsa = 0;          /* Mbed TLS 3.6.5 has no ML-DSA authentication */
     cap.alpn = 1;
     cap.resumption = ctx->ticket_ready;
+    cap.quic_tls = 0;       /* QUIC TLS callbacks need staged secret export patch */
     cap.cert_compression = 0;
     *ctx_out = ctx;
     if (capability_out) *capability_out = &cap;
@@ -845,3 +846,30 @@ void mf_tls_conn_destroy(MfTlsConn *conn) {
     buffer_free(&conn->in);
     free(conn);
 }
+
+
+/* ---------- RFC 9001 QUIC TLS: not available on vendored mbedTLS 3.6.5 yet ---------- */
+
+struct MfQuicTls { int unused; };
+
+MfQuicTls *mf_quic_tls_new(MfTlsContext *ctx, const MfQuicTlsCb *cb,
+                           const unsigned char *local_params, size_t local_params_len,
+                           char *error, size_t error_len) {
+    (void)ctx; (void)cb; (void)local_params; (void)local_params_len;
+    if (error && error_len)
+        snprintf(error, error_len,
+                 "QUIC TLS is not supported by this mbedTLS backend build");
+    return NULL;
+}
+
+void mf_quic_tls_destroy(MfQuicTls *qt) { (void)qt; }
+
+int mf_quic_tls_feed(MfQuicTls *qt, int level,
+                     const unsigned char *data, size_t len) {
+    (void)qt; (void)level; (void)data; (void)len;
+    return -1;
+}
+
+int mf_quic_tls_handshake(MfQuicTls *qt) { (void)qt; return -1; }
+int mf_quic_tls_done(const MfQuicTls *qt) { (void)qt; return 0; }
+const char *mf_quic_tls_alpn(const MfQuicTls *qt) { (void)qt; return NULL; }
