@@ -1808,11 +1808,6 @@ static void dispatch_request(Conn *c) {
     Slice query = {NULL, 0};
     Route *route;
     int r = http_decode_path(c->req.target, c->path, sizeof(c->path), &query);
-    if (r) {
-        send_error(c, r);
-        conn_update(c);
-        return;
-    }
 
     /* Name-based vhost routing: resolve the server block from
      * the Host header. HTTP/1.0 requests may omit Host, which is fine:
@@ -1869,8 +1864,14 @@ static void dispatch_request(Conn *c) {
         return;
     }
     /* API gateway: API key auth, rate limits, request signing and request
-     * header transformations run before routing/upstream dispatch. */
+     * header transformations run before path-error responses or routing so
+     * unauthenticated/tampered requests cannot probe path decoding first. */
     if (gateway_apply_request(c, c->in.data, c->req.header_len)) return;
+    if (r) {
+        send_error(c, r);
+        conn_update(c);
+        return;
+    }
     /* h2c Upgrade (RFC 9113 §3.2): only when h2 is enabled for this site. */
     if (c->site->http2 && !c->is_h2 && check_upgrade_h2(c)) {
         send_upgrade_h2(c);
@@ -5585,9 +5586,7 @@ static int quic_h3_serve_bridge(void *arg, const H3Request *req,
             fc.req.referer = v;
     }
     r = http_decode_path(fc.req.target, fc.path, sizeof(fc.path), &query);
-    if (r) {
-        send_error(&fc, r);
-    } else {
+    {
         Buffer gwh = {0};
         buffer_printf(&gwh, "%.*s %.*s HTTP/1.1\r\n",
                       (int)req->method_len, req->method,
@@ -5606,6 +5605,8 @@ static int quic_h3_serve_bridge(void *arg, const H3Request *req,
         if (gateway_apply_request(&fc, gwh.data ? gwh.data : "",
                                   gwh.len)) {
             /* error response queued in fc.out */
+        } else if (r) {
+            send_error(&fc, r);
         } else if (config_route(site, fc.path)) {
             /* Proxied/FastCGI/WebSocket routes are not bridged onto HTTP/3 yet. */
             send_error(&fc, 501);
