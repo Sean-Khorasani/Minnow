@@ -173,10 +173,10 @@ nonblocking `sendfile()` loop raised large-file throughput roughly 10x to
 | gateway signing c=20 | 154,547 req/s |
 | syscalls per 1,000 requests | read=1,029, write=1,000, epoll_ctl=45, openat=11, fstat=9, newfstatat=3, close=33, epoll_wait=53 |
 | plain-suite idle / active RSS (1 worker) | 5,592 KiB / 7,340 KiB |
-| bench_probe binary | 422,960 B unstripped / 383,136 B stripped |
-| bench_probe idle RSS (TLS/QUIC config) | 9,284 KiB |
-| bench_probe HTTP/1.1 / TLS 1.3 (Python client-bound) | 17,447 / 17,062 req/s |
-| bench_probe QUIC handshake via OpenSSL CLI | 84.8 ms avg, 10/10 successful |
+| bench_probe binary | 431,360 B unstripped / 391,328 B stripped |
+| bench_probe idle RSS (TLS/QUIC config) | 9,268 KiB |
+| bench_probe HTTP/1.1 / TLS 1.3 (Python client-bound) | 18,668 / 16,209 req/s |
+| bench_probe QUIC handshake via OpenSSL CLI | 84.3 ms avg, 10/10 successful |
 
 The lower plain-suite RSS versus earlier builds comes from avoiding faulting
 all 32 inline `Site` slots (~6.8 MiB) in every worker and only initializing
