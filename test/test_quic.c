@@ -565,6 +565,251 @@ static void test_header_invalid_and_vn(void) {
     }
 }
 
+
+static void test_ack_state(void) {
+    QuicAckState ack;
+    uint8_t buf[64];
+    QuicFrame f;
+    size_t consumed = 0;
+    int n, ok = 1;
+    unsigned i;
+
+    quic_ack_init(&ack);
+    if (quic_ack_build_frame(&ack, buf, sizeof(buf)) != -1) ok = 0;
+    if (quic_ack_record(&ack, 0) != 1 || !ack.ack_needed || ack.largest != 0 ||
+        ack.nranges != 1) ok = 0;
+    if (quic_ack_record(&ack, 2) != 1 || ack.nranges != 2 ||
+        ack.lo[0] != 2 || ack.lo[1] != 0) ok = 0;
+    if (quic_ack_record(&ack, 1) != 1 || ack.nranges != 1 ||
+        ack.lo[0] != 0 || ack.hi[0] != 2) ok = 0;
+    if (quic_ack_record(&ack, 1) != 0) ok = 0; /* duplicate */
+    if (quic_ack_record(&ack, 5) != 1 || ack.nranges != 2 ||
+        ack.largest != 5 || ack.lo[0] != 5 || ack.hi[1] != 2) ok = 0;
+
+    /* Ack-needed semantics: duplicates do not re-arm */
+    ack.ack_needed = 0;
+    if (quic_ack_record(&ack, 2) != 0 || ack.ack_needed) ok = 0;
+    if (quic_ack_record(&ack, 4) != 1 || !ack.ack_needed) ok = 0;
+    /* ranges: [0,2], [4,5] (merged 5 and 4) */
+    if (ack.nranges != 2 || ack.lo[0] != 4 || ack.hi[0] != 5) ok = 0;
+
+    n = quic_ack_build_frame(&ack, buf, sizeof(buf));
+    if (n <= 0) ok = 0;
+    if (quic_frame_decode(buf, (size_t)n, &f, &consumed) != 0) ok = 0;
+    else {
+        if (f.type != QUIC_FRAME_ACK || consumed != (size_t)n) ok = 0;
+        if (f.stream_id != 5) ok = 0;         /* largest */
+        if (f.ack_delay != 0) ok = 0;
+        if (f.ack_range_count != 1) ok = 0;   /* two ranges -> 1 gap entry */
+        if (f.ack_first_range != 1) ok = 0;   /* 5 - 4 */
+    }
+    /* Exact wire bytes: 02 05 00 01 01 00 02
+     * largest=5 delay=0 range_count=1 first_range=1 gap=0 len=2 */
+    {
+        static const uint8_t expect[] = {0x02, 0x05, 0x00, 0x01, 0x01, 0x00, 0x02};
+        if (n != (int)sizeof(expect) || memcmp(buf, expect, sizeof(expect)) != 0)
+            ok = 0;
+    }
+    check(ok, "quic-ack-record-and-frame");
+
+    /* Range table bounded: alternating packets fill ranges, oldest dropped. */
+    {
+        int b = 1;
+        quic_ack_init(&ack);
+        for (i = 0; i < 8; i++) {
+            if (quic_ack_record(&ack, i * 2) != 1) b = 0;
+        }
+        if (ack.nranges != QUIC_ACK_MAX_RANGES) b = 0;
+        if (quic_ack_record(&ack, 16) != 1) b = 0;
+        if (ack.nranges != QUIC_ACK_MAX_RANGES) b = 0;
+        if (ack.largest != 16 || ack.lo[0] != 16) b = 0;
+        /* Lowest range ([0,0]) was dropped; last remaining starts at 2. */
+        if (ack.lo[ack.nranges - 1] != 2) b = 0;
+        check(b, "quic-ack-range-table-bounded");
+    }
+}
+
+static void test_crypto_reassembly(void) {
+    QuicCryptoStream cs;
+    uint8_t out[16];
+    size_t got;
+    int ok = 1;
+
+    quic_crypto_init(&cs);
+    if (quic_crypto_available(&cs) != 0) ok = 0;
+    if (quic_crypto_consume(&cs, out, sizeof(out)) != 0) ok = 0;
+
+    /* Out-of-order: second chunk first, then first chunk */
+    if (quic_crypto_receive(&cs, 5, (const uint8_t *)"world", 5) != 0) ok = 0;
+    if (quic_crypto_available(&cs) != 0) ok = 0;
+    if (quic_crypto_receive(&cs, 0, (const uint8_t *)"hello", 5) != 0) ok = 0;
+    if (quic_crypto_available(&cs) != 10) ok = 0;
+
+    got = quic_crypto_consume(&cs, out, 5);
+    if (got != 5 || memcmp(out, "hello", 5) != 0) ok = 0;
+    if (cs.offset != 5 || quic_crypto_available(&cs) != 5) ok = 0;
+
+    /* Duplicate delivery of already-consumed data is ignored */
+    if (quic_crypto_receive(&cs, 0, (const uint8_t *)"hello", 5) != 0) ok = 0;
+    if (quic_crypto_receive(&cs, 5, (const uint8_t *)"world", 5) != 0) ok = 0;
+    if (quic_crypto_available(&cs) != 5) ok = 0;
+    got = quic_crypto_consume(&cs, out, sizeof(out));
+    if (got != 5 || memcmp(out, "world", 5) != 0) ok = 0;
+    if (cs.offset != 10 || quic_crypto_available(&cs) != 0) ok = 0;
+
+    /* Partial overlap at window start */
+    if (quic_crypto_receive(&cs, 8, (const uint8_t *)"ABCDEF", 6) != 0) ok = 0;
+    if (quic_crypto_available(&cs) != 4) ok = 0; /* CDEF */
+    got = quic_crypto_consume(&cs, out, sizeof(out));
+    if (got != 4 || memcmp(out, "CDEF", 4) != 0) ok = 0;
+    if (cs.offset != 14) ok = 0;
+
+    /* Out-of-window rejected */
+    if (quic_crypto_receive(&cs, 14 + QUIC_CRYPTO_WINDOW, (const uint8_t *)"x", 1) == 0)
+        ok = 0;
+    if (quic_crypto_receive(&cs, 14 + QUIC_CRYPTO_WINDOW - 2,
+                            (const uint8_t *)"12345", 5) == 0)
+        ok = 0;
+    check(ok, "quic-crypto-reassembly");
+
+    /* Full-window fill and drain */
+    {
+        static uint8_t big[QUIC_CRYPTO_WINDOW];
+        static uint8_t big_out[QUIC_CRYPTO_WINDOW];
+        int b = 1;
+        size_t k, total = 0;
+        quic_crypto_init(&cs);
+        for (k = 0; k < sizeof(big); k++) big[k] = (uint8_t)(k & 0xff);
+        if (quic_crypto_receive(&cs, 0, big, sizeof(big)) != 0) b = 0;
+        if (quic_crypto_available(&cs) != QUIC_CRYPTO_WINDOW) b = 0;
+        got = quic_crypto_consume(&cs, big_out, sizeof(big_out));
+        if (got != QUIC_CRYPTO_WINDOW) b = 0;
+        if (memcmp(big, big_out, sizeof(big)) != 0) b = 0;
+        if (cs.offset != QUIC_CRYPTO_WINDOW || quic_crypto_available(&cs) != 0) b = 0;
+        total = got;
+        check(b && total == QUIC_CRYPTO_WINDOW, "quic-crypto-full-window");
+    }
+}
+
+static void test_stream_flow_control(void) {
+    QuicStreamSet ss;
+    uint64_t nb = 0;
+    QuicStream *s;
+    int ok = 1;
+
+    quic_streams_init(&ss, 1, 100, 100, 64, 64);
+    if (!quic_streams_is_client(0) || quic_streams_is_client(1) ||
+        !quic_streams_is_uni(2) || !quic_streams_is_uni(3)) ok = 0;
+
+    /* Client-initiated bidi stream 0 */
+    if (quic_streams_on_stream(&ss, 0, 0, 50, 0, &nb) != 0 || nb != 50 ||
+        ss.rx_data != 50) ok = 0;
+    /* Retransmission counts 0 new bytes */
+    if (quic_streams_on_stream(&ss, 0, 0, 50, 0, &nb) != 0 || nb != 0 ||
+        ss.rx_data != 50) ok = 0;
+    /* Fill to stream limit 64 */
+    if (quic_streams_on_stream(&ss, 0, 50, 14, 0, &nb) != 0 || nb != 14 ||
+        ss.rx_data != 64) ok = 0;
+    /* One byte beyond stream limit */
+    if (quic_streams_on_stream(&ss, 0, 64, 1, 0, &nb) == 0) ok = 0;
+
+    /* FIN / final-size rules on stream 4 */
+    if (quic_streams_on_stream(&ss, 4, 0, 5, 1, &nb) != 0 || nb != 5 ||
+        ss.rx_data != 69) ok = 0;
+    s = quic_streams_find(&ss, 4);
+    if (!s || !s->fin_recv || !s->has_rx_final || s->rx_final != 5) ok = 0;
+    /* Data beyond final size */
+    if (quic_streams_on_stream(&ss, 4, 5, 1, 0, &nb) == 0) ok = 0;
+    /* Conflicting final size */
+    if (quic_streams_on_stream(&ss, 4, 0, 6, 1, &nb) == 0) ok = 0;
+    if (quic_streams_on_stream(&ss, 4, 0, 3, 1, &nb) == 0) ok = 0;
+    /* Exact retransmission of FIN is accepted with 0 new bytes */
+    if (quic_streams_on_stream(&ss, 4, 0, 5, 1, &nb) != 0 || nb != 0) ok = 0;
+
+    /* Connection flow control: 40 more would exceed 100 */
+    if (quic_streams_on_stream(&ss, 8, 0, 40, 0, &nb) == 0) ok = 0;
+    if (ss.rx_data != 69) ok = 0;
+
+    /* Per-stream limit enforced before connection limit */
+    s = quic_streams_find(&ss, 0);
+    if (!s) ok = 0; else s->rx_max = 70;
+    if (quic_streams_on_stream(&ss, 0, 64, 7, 0, &nb) == 0) ok = 0;
+    if (quic_streams_on_stream(&ss, 0, 64, 6, 0, &nb) != 0 || nb != 6 ||
+        ss.rx_data != 75) ok = 0;
+
+    /* Unidirectional stream direction: client-initiated uni (2) allowed,
+     * server-initiated uni (3) is send-only for the server. */
+    if (quic_streams_on_stream(&ss, 2, 0, 10, 0, &nb) != 0 || nb != 10 ||
+        ss.rx_data != 85) ok = 0;
+    if (quic_streams_on_stream(&ss, 3, 0, 10, 0, &nb) == 0) ok = 0;
+
+    /* MAX_DATA: only increases; > 2^60 rejected */
+    if (quic_streams_on_max_data(&ss, 200) != 0 || ss.tx_max_data != 200) ok = 0;
+    if (quic_streams_on_max_data(&ss, 150) != 0 || ss.tx_max_data != 200) ok = 0;
+    if (quic_streams_on_max_data(&ss, 1ULL << 61) == 0) ok = 0;
+
+    /* MAX_STREAM_DATA: only increases; unknown stream rejected;
+     * peer-initiated uni (receive-only) rejected */
+    s = quic_streams_find(&ss, 0);
+    if (!s || s->tx_max != 64) ok = 0;
+    if (quic_streams_on_max_stream_data(&ss, 0, 100) != 0 ||
+        s->tx_max != 100) ok = 0;
+    if (quic_streams_on_max_stream_data(&ss, 0, 80) != 0 ||
+        s->tx_max != 100) ok = 0;
+    if (quic_streams_on_max_stream_data(&ss, 999, 10) == 0) ok = 0;
+    if (quic_streams_on_max_stream_data(&ss, 2, 10) == 0) ok = 0;
+
+    /* RESET_STREAM final-size accounting */
+    /* stream 12: 3 bytes then reset at final size 10 (stream rx_max 64) */
+    if (quic_streams_on_stream(&ss, 12, 0, 3, 0, &nb) != 0 || ss.rx_data != 88) ok = 0;
+    if (quic_streams_on_reset(&ss, 12, 10) != 0 || ss.rx_data != 95) ok = 0;
+    if (quic_streams_on_reset(&ss, 12, 10) != 0) ok = 0; /* repeat ok, 0 delta */
+    if (quic_streams_on_reset(&ss, 12, 8) == 0) ok = 0;  /* < rx_offset */
+    if (quic_streams_on_reset(&ss, 12, 20) == 0) ok = 0; /* conflicts with 10 */
+    if (quic_streams_on_reset(&ss, 3, 0) == 0) ok = 0;   /* local uni stream */
+    check(ok, "quic-stream-flow-control");
+    (void)s;
+}
+
+static void test_anti_amplification(void) {
+    QuicAntiAmplification aa;
+    int ok = 1;
+
+    quic_aa_init(&aa);
+    if (!quic_aa_can_send(&aa, 0) || quic_aa_can_send(&aa, 1)) ok = 0;
+    quic_aa_on_received(&aa, 100);
+    if (!quic_aa_can_send(&aa, 300) || quic_aa_can_send(&aa, 301)) ok = 0;
+    quic_aa_on_sent(&aa, 300);
+    if (quic_aa_can_send(&aa, 1)) ok = 0;
+    quic_aa_on_received(&aa, 1); /* received 101 -> limit 303 */
+    if (!quic_aa_can_send(&aa, 3) || quic_aa_can_send(&aa, 4)) ok = 0;
+    aa.address_validated = 1;
+    if (!quic_aa_can_send(&aa, 1000000)) ok = 0;
+    /* Overflow-safe */
+    aa.address_validated = 0;
+    aa.bytes_received = UINT64_MAX;
+    if (!quic_aa_can_send(&aa, 1000)) ok = 0;
+    check(ok, "quic-anti-amplification");
+}
+
+static void test_conn_state_init(void) {
+    QuicConnState cs;
+    int ok = 1, i;
+    memset(&cs, 0x5a, sizeof(cs));
+    quic_conn_state_init(&cs, 1, 100, 200, 30, 40);
+    if (cs.is_server != 1) ok = 0;
+    for (i = 0; i < QUIC_PN_SPACE_COUNT; i++) {
+        if (cs.ack[i].has_largest || cs.next_pn[i] != 0) ok = 0;
+        if (cs.crypto[i].offset != 0 || quic_crypto_available(&cs.crypto[i]) != 0)
+            ok = 0;
+    }
+    if (cs.streams.is_server != 1 || cs.streams.tx_max_data != 100 ||
+        cs.streams.rx_max_data != 200 || cs.streams.tx_max_stream != 30 ||
+        cs.streams.rx_max_stream != 40) ok = 0;
+    if (cs.aa.bytes_received || cs.aa.bytes_sent || cs.aa.address_validated) ok = 0;
+    check(ok, "quic-conn-state-init");
+}
+
 int main(void) {
     test_varint_rfc_examples();
     test_hp_rfc9001();
@@ -579,6 +824,11 @@ int main(void) {
     test_header_parse_rfc9001_a2();
     test_header_build_roundtrip();
     test_header_invalid_and_vn();
+    test_ack_state();
+    test_crypto_reassembly();
+    test_stream_flow_control();
+    test_anti_amplification();
+    test_conn_state_init();
     if (failures) {
         fprintf(stderr, "%d QUIC test(s) failed\n", failures);
         return 1;
