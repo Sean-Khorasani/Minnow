@@ -61,6 +61,8 @@ typedef struct {
 #define MF_TLS_EXP_EARLY_DATA (1u << 10)
 #define MF_TLS_EXP_ECH_KEY (1u << 11)
 #define MF_TLS_EXP_ECH_CONFIG (1u << 12)
+#define MF_TLS_EXP_CLIENT_CA (1u << 13)
+#define MF_TLS_EXP_VERIFY_CLIENT (1u << 14)
 
 /* One server block. A flat config file is exactly one
  * implicit Site built from the global defaults. Per-site overrides live
@@ -149,6 +151,9 @@ typedef struct {
     char tls_ech_config[MF_PATH_LEN]; /* ECHConfigList / ECH PEM config */
     int tls_ech_key_line, tls_ech_config_line;
     char tls_crl[MF_PATH_LEN];
+    char tls_client_ca[MF_PATH_LEN]; /* optional client-cert CA bundle (mTLS) */
+    unsigned tls_verify_client;      /* 0 off, 1 optional, 2 required */
+    int tls_client_ca_line, tls_verify_client_line;
     char tls_ocsp_staple[MF_PATH_LEN];
     char tls_alpn[256];          /* comma-separated ALPN protocols */
     unsigned tls_min_minor;      /* 2 = TLS 1.2, 3 = TLS 1.3 */
