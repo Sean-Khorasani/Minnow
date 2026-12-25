@@ -758,7 +758,7 @@ for feature in sct early ech; do
     case "$feature" in
         sct)   d="tls_sct";   v="$TLSDIR/alpha.crt"; pat="tls_sct (certificate transparency) is not supported" ;;
         early) d="tls_early_data"; v="1"; pat="tls_early_data 1 requires quic_listen" ;;
-        ech)   d="tls_ech_config"; v="$TLSDIR/alpha.crt"; pat="tls_ech_config (ECH) is not supported" ;;
+        ech)   d="tls_ech_config"; v="$TLSDIR/alpha.crt"; pat="ECH" ;;
     esac
     write_tls_conf "$TLS_TMP/bad/$feature.conf" \
         "tls_listen 127.0.0.1:18191" \
@@ -2180,6 +2180,35 @@ if [ "$H3_PASSES" -lt 1 ]; then
     bad "http3_probe emitted no passing checks ($H3_PASSES)"
 fi
 fuser -k 18180/tcp 18181/udp >/dev/null 2>&1 || true
+
+# --- ECH (RFC 9849) + HPKE (RFC 9180) ------------------------------------
+echo
+echo "--- ECH / HPKE ---"
+ECH_RC=0
+ECH_OUT=$(python3 test/ech_probe.py "$WS" 2>$TMP/ech.err) || ECH_RC=$?
+ECH_PASSES=0
+ECH_FAILS=0
+while IFS= read -r qline; do
+    case "$qline" in
+        ECH-PASS\ *)
+            ok "ech: ${qline#ECH-PASS }"
+            ECH_PASSES=$((ECH_PASSES + 1))
+            ;;
+        ECH-FAIL\ *)
+            bad "ech: ${qline#ECH-FAIL }"
+            ECH_FAILS=$((ECH_FAILS + 1))
+            ;;
+    esac
+done <<EOF
+$ECH_OUT
+EOF
+if [ "$ECH_RC" -ne 0 ] && [ "$ECH_FAILS" -eq 0 ]; then
+    bad "ech_probe exited rc=$ECH_RC ($(head -2 $TMP/ech.err))"
+fi
+if [ "$ECH_PASSES" -lt 2 ]; then
+    bad "ech_probe emitted too few passing checks ($ECH_PASSES)"
+fi
+fuser -k 18184/tcp 18185/tcp >/dev/null 2>&1 || true
 
 # --- HTTP->HTTPS redirect (config directive 'redirect') ------------------
 echo
