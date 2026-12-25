@@ -400,10 +400,6 @@ int http_parse(HttpRequest *r, const char *data, size_t len,
     size_t content_length = 0;
     int have_host = 0, have_length = 0, have_te = 0, have_cc = 0, pragma_nc = 0, close = 0, keep_alive = 0, have_ae = 0;
     memset(r, 0, sizeof(*r));
-    if (len > max_header) {
-        end = mf_header_end(data, max_header + 1);
-        if (end < 0) return 431;
-    }
     end = mf_header_end(data, len < max_header + 1 ? len : max_header + 1);
     if (end < 0) return len > max_header ? 431 : 1;
     r->header_len = (size_t)end;
