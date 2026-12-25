@@ -51,6 +51,7 @@ static void site_defaults(Site *site) {
     site->tls_min_minor = 2;
     site->tls_tickets = 1;
     site->tls_cert_compression = 0;
+    site->quic_idle_timeout = 30;
     site->http2 = 0;
     site->http2_max_streams = 0;
     site->http2_max_header_list = 0;
@@ -344,6 +345,20 @@ static int site_add_tls_listen(Site *site, const char *text, int line) {
     return 0;
 }
 
+/* Adds a QUIC (UDP) listen address; duplicates within the site rejected.
+ * QUIC and TCP address spaces are independent (same port number allowed). */
+static int site_add_quic_listen(Site *site, const char *text, int line) {
+    Address address;
+    unsigned i;
+    if (site->quic_listen_count == MAX_LISTEN) return -1;
+    if (address_parse(text, &address) || address.is_unix) return -1;
+    for (i = 0; i < site->quic_listen_count; i++)
+        if (address_equal(&site->quic_listen[i], &address)) return -1;
+    site->quic_listen_line[site->quic_listen_count] = line;
+    site->quic_listen[site->quic_listen_count++] = address;
+    return 0;
+}
+
 /* Validates a tls_alpn list. Allowed protocols: "h2" and/or "http/1.1".
  * Commas separate multiple entries; each may appear at most once. Advertising
  * only "h2" lets HTTP/1.1-only clients fall back; advertising only
@@ -489,6 +504,21 @@ static int apply_directive(Parser *ps, char **words, int n) {
         if (site_add_tls_listen(site, words[1], ps->line_no))
             return parser_fail_at(ps, ps->line_no,
                                   "invalid, duplicate or conflicting tls_listen address");
+    } else if (!strcmp(words[0], "quic_listen")) {
+        if (!site) site = &cfg->sites[0];
+        if (n != 2)
+            return parser_fail_at(ps, ps->line_no,
+                                  "quic_listen expects <address:port>");
+        if (site_add_quic_listen(site, words[1], ps->line_no))
+            return parser_fail_at(ps, ps->line_no,
+                                  "invalid, duplicate or conflicting quic_listen address");
+    } else if (!strcmp(words[0], "quic_idle_timeout")) {
+        if (!site) site = &cfg->sites[0];
+        if (n != 2 || parse_uint(words[1], 600, &site->quic_idle_timeout) ||
+            !site->quic_idle_timeout)
+            return parser_fail_at(ps, ps->line_no,
+                                  "quic_idle_timeout expects 1..600 seconds");
+        site->quic_idle_timeout_line = ps->line_no;
     } else if (!strcmp(words[0], "tls_cert")) {
         if (!site) site = &cfg->sites[0];
         if (n != 2 || !words[1][0])
@@ -897,9 +927,16 @@ static int validate(Parser *ps) {
      * their own). */
     for (i = 0; i < cfg->site_count; i++) {
         Site *site = &cfg->sites[i];
-        if (!site->listen_count && !site->tls_listen_count) {
+        if (!site->listen_count && !site->tls_listen_count &&
+            !site->quic_listen_count) {
             set_error(ps->error, ps->error_len, ps->path, 0,
-                     "server block %u has no listen or tls_listen address", i);
+                     "server block %u has no listen, tls_listen or quic_listen address", i);
+            return -1;
+        }
+        if (site->quic_listen_count && (!site->tls_cert[0] || !site->tls_key[0])) {
+            set_error(ps->error, ps->error_len, ps->path,
+                      site->quic_listen_line[0],
+                      "quic_listen requires both tls_cert and tls_key");
             return -1;
         }
         {
@@ -925,7 +962,7 @@ static int validate(Parser *ps) {
                                    MF_TLS_EXP_OCSP | MF_TLS_EXP_CERT_PQ |
                                    MF_TLS_EXP_KEY_PQ |
                                    MF_TLS_EXP_CERT_COMP)) &&
-            !site->tls_listen_count) {
+            !site->tls_listen_count && !site->quic_listen_count) {
             int line = site->tls_first_line;
             set_error(ps->error, ps->error_len, ps->path, line,
                       "TLS directives require tls_listen in the same server scope");
@@ -1028,8 +1065,8 @@ static int validate(Parser *ps) {
     for (i = 0; i < cfg->site_count; i++) {
         for (j = i + 1; j < cfg->site_count; j++) {
             unsigned a, b;
-            int shares_plain = 0, shares_tls = 0;
-            int plain_line = 0, tls_line = 0;
+            int shares_plain = 0, shares_tls = 0, shares_quic = 0;
+            int plain_line = 0, tls_line = 0, quic_line = 0;
             for (a = 0; a < cfg->sites[i].listen_count; a++) {
                 for (b = 0; b < cfg->sites[j].listen_count; b++) {
                     if (address_equal(&cfg->sites[i].listen[a],
@@ -1048,7 +1085,16 @@ static int validate(Parser *ps) {
                     }
                 }
             }
-            if (!shares_plain && !shares_tls) continue;
+            for (a = 0; a < cfg->sites[i].quic_listen_count; a++) {
+                for (b = 0; b < cfg->sites[j].quic_listen_count; b++) {
+                    if (address_equal(&cfg->sites[i].quic_listen[a],
+                                      &cfg->sites[j].quic_listen[b])) {
+                        shares_quic = 1;
+                        quic_line = cfg->sites[i].quic_listen_line[a];
+                    }
+                }
+            }
+            if (!shares_plain && !shares_tls && !shares_quic) continue;
             {
                 int named_i = site_is_named(&cfg->sites[i]);
                 int named_j = site_is_named(&cfg->sites[j]);
@@ -1061,8 +1107,14 @@ static int validate(Parser *ps) {
                               "server_name disambiguation", i, j);
                     return -1;
                 }
-                set_error(ps->error, ps->error_len, ps->path, tls_line,
-                          "sites %u and %u share a tls_listen address without "
+                if (shares_tls) {
+                    set_error(ps->error, ps->error_len, ps->path, tls_line,
+                              "sites %u and %u share a tls_listen address without "
+                              "server_name disambiguation", i, j);
+                    return -1;
+                }
+                set_error(ps->error, ps->error_len, ps->path, quic_line,
+                          "sites %u and %u share a quic_listen address without "
                           "server_name disambiguation", i, j);
                 return -1;
             }
@@ -1150,6 +1202,8 @@ int config_load(const char *path, Config *cfg, char *error, size_t error_len) {
                 cfg->sites[cfg->site_count].name_count = 0;
                 cfg->sites[cfg->site_count].listen_count = 0;
                 cfg->sites[cfg->site_count].tls_listen_count = 0;
+                cfg->sites[cfg->site_count].quic_listen_count = 0;
+                cfg->sites[cfg->site_count].quic_idle_timeout_line = 0;
                 cfg->sites[cfg->site_count].route_count = 0;
                 cfg->sites[cfg->site_count].early_hint_count = 0;
                 cfg->sites[cfg->site_count].dict_rule_count = 0;
