@@ -161,6 +161,7 @@ struct Conn {
     char fast_api_key_id[MF_GW_NAME_LEN]; /* identity baked into gw template */
     CacheEntry *cache_hint; /* last live static entry (not pinned) */
     int sent_100_continue; /* interim 100 Continue already sent for request */
+    int awaiting_request; /* idle keep-alive: next byte arms header_timeout */
     uint64_t deadline;      /* ms, 0 = none */
     Conn *dl_next;
     Conn *dl_prev;
@@ -310,6 +311,7 @@ static void conn_close(Conn *c);
 static void handle_write(Conn *c);
 static void send_error(Conn *c, int status);
 static void conn_update(Conn *c);
+static void arm_request_deadline(Conn *c);
 static void addr_to_str(const struct sockaddr_storage *addr, char *out,
                         size_t cap);
 
@@ -827,6 +829,9 @@ static void conn_update(Conn *c) {
     struct epoll_event ev;
     uint32_t events = EPOLLERR | EPOLLHUP;
     if (c->closing || c->fake) return;
+    if (c->state == 2)
+        dl_set(c, now_ms() +
+                   (uint64_t)(c->site ? c->site->send_timeout : 60u) * 1000u);
     ctl_sync_conn(c);
     /* Apply configured response transforms before any eager flush; this also
      * covers static responses queued inside serve_static() (which calls us
@@ -3995,6 +4000,10 @@ static void h2_run(Conn *c) {
 
     if (c->state == 1 && c->backend && !backend_streams(c->backend))
         dl_set(c, now_ms() + (uint64_t)c->site->backend_timeout * 1000u);
+    else if (c->state == 2)
+        dl_set(c, now_ms() + (uint64_t)c->site->send_timeout * 1000u);
+    else if (!s->active && s->out.len == 0)
+        dl_set(c, now_ms() + (uint64_t)c->site->keepalive_timeout * 1000u);
     else
         dl_clear(c);
     h2_conn_update(c);
@@ -4007,7 +4016,7 @@ static void h2_conn_update(Conn *c) {
     H2Session *s = c->h2s;
     if (c->closing || !s) return;
 
-    want_out = (s->out.len != 0) || s->run_again || (c->state == 2) ||
+    want_out = (s->out.len != 0) || (c->state == 2) ||
                (c->state == 1 && c->backend && backend_streams(c->backend) &&
                 s->active_body_off < s->active_body.len);
     if (c->tls) {
@@ -4015,6 +4024,8 @@ static void h2_conn_update(Conn *c) {
         else if (mf_tls_want_read(c->tls)) want_out = 0;
     }
     if (want_out) events |= EPOLLOUT;
+    if (c->ep_ctl_done && c->ep_events == events)
+        return; /* interest mask unchanged: no epoll_ctl syscall */
     memset(&ev, 0, sizeof(ev));
     ev.events = events;
     ev.data.ptr = c;
@@ -4252,6 +4263,7 @@ static void handle_tls_progress(Conn *c, int can_read) {
     }
     if (c->state == 0) {
         if (c->in.len) {
+            arm_request_deadline(c);
             if (parse_and_dispatch(c) == 1) {
                 if (c->tls_eof || c->sock_eof) {
                     conn_close(c);
@@ -4302,6 +4314,15 @@ static int h2_prior_check(Conn *c) {
     return 0;
 }
 
+/* First byte of a request on an idle keep-alive connection tightens the
+ * deadline from keepalive_timeout to header_timeout (once per request). */
+static void arm_request_deadline(Conn *c) {
+    if (!c || c->closing || !c->awaiting_request) return;
+    c->awaiting_request = 0;
+    dl_set(c, now_ms() +
+               (uint64_t)(c->site ? c->site->header_timeout : 15u) * 1000u);
+}
+
 static void handle_request_bytes(Conn *c) {
     if (c->is_h2) {
         h2_on_client_event(c, EPOLLIN);
@@ -4317,6 +4338,7 @@ static void handle_request_bytes(Conn *c) {
      * the parser reports a partial request. */
     if (c->in.len > 0) {
         if (h2_prior_check(c)) return;
+        arm_request_deadline(c);
         if (parse_and_dispatch(c) == 0) return;
     }
     for (;;) {
@@ -4331,6 +4353,7 @@ static void handle_request_bytes(Conn *c) {
             c->in.len += (size_t)n;
             c->in.data[c->in.len] = 0;
             if (h2_prior_check(c)) return;
+            arm_request_deadline(c);
             if (parse_and_dispatch(c) == 0) return;
             continue;
         }
@@ -4420,7 +4443,8 @@ static void finish_request(Conn *c) {
     if (entry) cache_release(c->cache, entry);
 
     if (keep && active_conns < c->site->max_connections) {
-        dl_set(c, now_ms() + (uint64_t)c->site->header_timeout * 1000u);
+        dl_set(c, now_ms() + (uint64_t)c->site->keepalive_timeout * 1000u);
+        c->awaiting_request = 1;
         conn_update(c);
         /* A pipelined request may already be buffered (plaintext or TLS
          * plaintext left from the previous pump): parse it now instead of
