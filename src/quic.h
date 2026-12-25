@@ -318,7 +318,7 @@ int quic_header_build_short(uint8_t *out, size_t cap, const uint8_t *dcid,
 
 /* --- CRYPTO stream reassembly (RFC 9000 §19.6) --- */
 
-#define QUIC_CRYPTO_WINDOW 4096
+#define QUIC_CRYPTO_WINDOW 8192
 
 typedef struct {
     uint64_t offset;                        /* next expected byte offset */
