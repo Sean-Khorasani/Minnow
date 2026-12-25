@@ -9,7 +9,7 @@ runtime control and zero-downtime configuration reloads — all in a small
 single binary with no application framework or runtime dependencies beyond
 the C library and the selected TLS implementation.
 
-[Highlights](#highlights) · [Quick Start](#quick-start) · [Configuration](#configuration) · [Operations](#operations) · [Benchmarks](#benchmarks) · [Testing & Quality](#testing-and-quality) · [Examples](#examples) · [Limitations](#limitations-and-scope) · [Documentation](#documentation)
+[Highlights](#highlights) · [Quick Start](#quick-start) · [Configuration](#configuration) · [Operations](#operations) · [Benchmarks](#benchmarks) · [Releases](#releases-and-example-bundles) · [Examples](#examples) · [Limitations](#limitations-and-scope) · [Documentation](#documentation)
 
 ## Highlights
 
@@ -22,7 +22,7 @@ the C library and the selected TLS implementation.
 | **API gateway** | API keys, per-IP/API-key/client token-bucket rate limits, HMAC-SHA256 request signing and request/response transformations |
 | **TLS & post-quantum** | mbedTLS 3.6.5 or OpenSSL backends, SNI virtual hosts, ALPN, session tickets, OCSP stapling, ML-KEM groups, ML-DSA dual certificates, ECH and TLS certificate compression |
 | **Operations** | Multi-site virtual hosting, runtime stats/connections, pause/drain, live log-level changes, zero-downtime config reloads and graceful shutdown |
-| **Built for verification** | Bounded parser, fail-closed configuration, conformance/fuzz/Valgrind/ASan test suites and documented benchmark and security reviews |
+| **Reliability** | Strict request and header bounds, fail-closed configuration validation, graceful timeout handling and predictable resource usage |
 
 ## Quick Start
 
@@ -30,7 +30,7 @@ the C library and the selected TLS implementation.
 
 - Linux (epoll, nonblocking sockets, `sendfile`)
 - A C11 compiler (`gcc` or `clang`) and `make`
-- Optional for tests and demos: Python 3, Node.js, OpenSSL CLI
+- Optional for examples and demos: Python 3, Node.js, OpenSSL CLI
 
 ### Build
 
@@ -92,23 +92,12 @@ admin control socket: /tmp/mfws-admin-1000.sock
 | Target | Description |
 |---|---|
 | `make` | Build `./minnow` with the vendored mbedTLS backend |
-| `make test` | Full integration test suite |
-| `make test-codecs` | Standalone codec, allocator, SIMD and gateway unit tests |
-| `make test-pq` / `make test-dsa` | ML-KEM / ML-DSA known-answer tests |
-| `make fuzz`, `make fuzz-libfuzzer` | Sanitizer fuzz harnesses |
-| `make analyze` | Clang Static Analyzer (and optional Coverity hook) |
-| `make stability` | Abuse, soak, reload and resource-stability probe |
-| `make bench` | Size, idle RSS, HTTP/1.1, TLS and QUIC handshake probe |
-| `make perf` | Multi-scenario performance suite with syscall profile |
-| `make bench-matrix` | Broad benchmark matrix with wrk tails and nginx/Caddy comparison |
-| `make compare` | Quick nginx/Caddy static comparison |
-| `make release` | Build, strip, smoke-test and zip release variants and example bundles |
-| `make test-qa` | Full QA gate suite |
-| `make clean` | Remove build and test artifacts |
-
-> When testing an OpenSSL build, pass the same `TLS_BACKEND` (and
-> `OPENSSL_PREFIX`, if used) to `make test` so the target is tested against
-> the selected backend.
+| `make TLS_BACKEND=openssl` | Build with the system OpenSSL shared libraries |
+| `make TLS_BACKEND=openssl OPENSSL_PREFIX=/path/to/openssl` | Build with a custom OpenSSL installation (adds include/library paths and RUNPATH) |
+| `make release` | Build stripped release binaries, example bundles and zip archives under `release/` |
+| `make run` | Build and run with `minnow.conf` |
+| `make install` | Install `minnow` and `minnow.conf` under `PREFIX` |
+| `make clean` | Remove build artifacts |
 
 ## Configuration
 
@@ -472,7 +461,7 @@ Additional Minnow measurements:
 | Dynamic gzip / gzip sidecar, c=20 | 200,481 / 271,199 req/s |
 | wrk closed-loop, static 1 KiB c=20 | 283,402 req/s; p50 36 µs, p99 188 µs |
 | Binary size (unstripped / stripped) | 431,360 B / 391,328 B |
-| Idle RSS (full TLS/QUIC probe config) | 9,268 KiB |
+| Idle RSS (full TLS/QUIC configuration) | 9,268 KiB |
 
 `wrk` and `ab` are closed-loop load generators; tail numbers are observed
 percentiles, not coordinated-omission-corrected latency. Results vary with
@@ -481,8 +470,8 @@ host load, kernel and client tooling.
 ## Releases and Example Bundles
 
 `make release` (or `scripts/build_releases.sh`) builds every release available
-on the current host, strips each binary, runs a live HTTP/HTTPS/HTTP2/admin
-smoke test, creates self-contained example bundles and writes zip archives:
+on the current host, strips each binary, creates self-contained example bundles
+and writes zip archives:
 
 ```text
 release/
@@ -513,41 +502,8 @@ release/
 - The example bundles cover a **static website**, a **web app** (React UI +
   Node.js backend), an **API gateway** (TLS SNI + API keys/rate limits/header
   transforms) and a **reverse proxy** with live SSE streaming.
-- Set `RELEASE_DIR=/path`, `EXTRA_OPENSSL_PREFIXES="/opt/ssl ..."`, `JOBS=N`,
-  `SKIP_BUNDLES=1` or `SKIP_SMOKE=1` to customize a release build.
-
-## Testing and Quality
-
-```sh
-make test                 # integration suite (HTTP/1, H2, H2C, H3, gateway, TLS)
-make test-codecs          # codec, allocator, SIMD and gateway unit suites
-make test-qa              # full QA gate suite
-make stability            # soak/abuse/reload/resource-stability probe
-make fuzz                 # ASan/UBSan fuzz-lite harness
-make fuzz-libfuzzer       # clang libFuzzer target
-make analyze              # Clang Static Analyzer
-```
-
-Latest local verification summary:
-
-| Check | Result |
-|---|---|
-| Integration suite, mbedTLS 3.6.5 | 498 passed, 0 failed |
-| Integration suite, OpenSSL 3.0.13 | 487 passed, 0 failed |
-| Integration suite, OpenSSL 4.1.1 | 554 passed, 0 failed |
-| `make test-codecs` | 99 unit checks passed |
-| HTTP/2 conformance (`h2spec`) | 145/145 passed |
-| Full QA suite (`make test-qa`) | 15 passed, 0 failed, 0 skipped |
-| Stability probe (`make stability`) | 51 passed, 0 failed |
-| Valgrind leak/error probe | 7 passed, 0 failed |
-| ASan/UBSan live + soak probe | 5 passed, 0 failed |
-| Clang Static Analyzer | 0 warnings across 32 files |
-
-The QA suite covers fuzz-lite, libFuzzer, optional AFL++, Hypothesis property
-tests, h2spec conformance, performance and stability probes, benchmark
-regression and comparison, Valgrind, ASan/UBSan, Clang Static Analyzer and
-OSV dependency checks. See [`QA.md`](QA.md) and
-[`SECURITY_AUDIT.md`](SECURITY_AUDIT.md) for details and reproduction steps.
+- Set `RELEASE_DIR=/path`, `EXTRA_OPENSSL_PREFIXES="/opt/ssl ..."` or `JOBS=N`
+  to customize a release build.
 
 ## Architecture
 
@@ -575,7 +531,6 @@ src/tls/        mbedTLS and OpenSSL backend adapters
 src/crypto/     ML-KEM, ML-DSA and Keccak primitives
 static/         default document root
 examples/       runnable demos and sample applications
-test/           integration, conformance, fuzz, soak and benchmark suites
 ```
 
 ## Examples
@@ -600,8 +555,7 @@ with its own README and start scripts.
 | 8098 | `examples/dict_delta_demo/` | RFC 9842 dictionary-compressed JS bundle delta |
 | — | `examples/all-in-one/` | All sample front doors in one config |
 
-See [`examples/README.md`](examples/README.md) for setup details and the
-`tls_pq_demo`, `tls_demo`, `dict_delta_demo` and `http2_demo` probe scripts.
+See [`examples/README.md`](examples/README.md) for setup details.
 
 ## Limitations and Scope
 
@@ -612,8 +566,8 @@ See [`examples/README.md`](examples/README.md) for setup details and the
 - HTTP/3 serves static routes over the static bridge; proxy, FastCGI and
   WebSocket routes return `501`. QPACK encoding is literal-only while the
   decoder supports the full dynamic table. WebTransport follows draft-17;
-  native QUIC DATAGRAM client interop is codec-tested. 0-RTT has no anti-replay
-  cache and should be enabled only for idempotent/static traffic.
+  native QUIC DATAGRAM support is bounded by OpenSSL's client API. 0-RTT has no
+  anti-replay cache and should be enabled only for idempotent/static traffic.
 - HTTP/2 server push is not implemented. HTTP/2 priority uses dispatch-order
   urgency (RFC 9218).
 - Dynamic compression is gzip only; Brotli/Zstandard/dictionary responses are
@@ -636,11 +590,7 @@ See [`examples/README.md`](examples/README.md) for setup details and the
 
 ## Documentation
 
-- [`BENCHMARKS.md`](BENCHMARKS.md) — benchmarking methodology, scenario matrix,
-  worker scaling, tail latency and comparison results
-- [`QA.md`](QA.md) — QA and conformance verification evidence
-- [`SECURITY_AUDIT.md`](SECURITY_AUDIT.md) — security review and verification
-  checklist
+- [`BENCHMARKS.md`](BENCHMARKS.md) — benchmarking methodology, scenarios and results
 - [`examples/README.md`](examples/README.md) — sample applications and demos
 - [`minnow.conf`](minnow.conf) — annotated default configuration
 
