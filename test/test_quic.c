@@ -130,8 +130,57 @@ static void test_long_header_helpers(void) {
     check(ok, "quic-header-helpers");
 }
 
+static void test_hp_rfc9001(void) {
+    /* RFC 9001 A.2 header protection mask */
+    uint8_t header[] = {0xc3,0x00,0x00,0x00,0x01,0x08,0x83,0x94,0xc8,0xf0,0x3e,0x51,0x57,0x08,0x00,0x00,0x44,0x9e,0x00,0x00,0x00,0x02};
+    uint8_t mask[] = {0x43,0x7b,0x9a,0xec,0x36};
+    uint8_t expected[] = {0xc0,0x00,0x00,0x00,0x01,0x08,0x83,0x94,0xc8,0xf0,0x3e,0x51,0x57,0x08,0x00,0x00,0x44,0x9e,0x7b,0x9a,0xec,0x34};
+    int i, ok = 1;
+    
+    quic_hp_apply(header, 22, 18, 4, mask, 1);
+    for (i = 0; i < 22; i++) {
+        if (header[i] != expected[i]) { ok = 0; break; }
+    }
+    check(ok, "quic-hp-apply-rfc9001");
+    
+    /* Remove HP (XOR is symmetric) */
+    quic_hp_apply(header, 22, 18, 4, mask, 1);
+    uint8_t unprotected[] = {0xc3,0x00,0x00,0x00,0x01,0x08,0x83,0x94,0xc8,0xf0,0x3e,0x51,0x57,0x08,0x00,0x00,0x44,0x9e,0x00,0x00,0x00,0x02};
+    ok = 1;
+    for (i = 0; i < 22; i++) {
+        if (header[i] != unprotected[i]) { ok = 0; break; }
+    }
+    check(ok, "quic-hp-remove-rfc9001");
+}
+
+static void test_compute_iv(void) {
+    uint8_t base_iv[12] = {0xfa,0x04,0x4b,0x2f,0x42,0xa3,0xfd,0x3b,0x46,0xfb,0x25,0x5c};
+    uint8_t iv[12];
+    uint64_t pn = 2;
+    int ok = 1;
+    
+    quic_compute_iv(base_iv, 12, pn, iv);
+    /* IV = base_iv XOR (0...0 || pn) = base_iv with last byte XORed with 2 */
+    if (iv[11] != (base_iv[11] ^ 2)) ok = 0;
+    /* Other bytes unchanged */
+    if (iv[0] != base_iv[0] || iv[10] != base_iv[10]) ok = 0;
+    check(ok, "quic-compute-iv");
+}
+
+static void test_pn_len_from_first_byte(void) {
+    int ok = 1;
+    if (quic_pn_len_from_first_byte(0xc3) != 4) ok = 0; /* 0x03 + 1 = 4 */
+    if (quic_pn_len_from_first_byte(0xc0) != 1) ok = 0; /* 0x00 + 1 = 1 */
+    if (quic_pn_len_from_first_byte(0xc1) != 2) ok = 0; /* 0x01 + 1 = 2 */
+    if (quic_pn_len_from_first_byte(0xc2) != 3) ok = 0; /* 0x02 + 1 = 3 */
+    check(ok, "quic-pn-len-from-first-byte");
+}
+
 int main(void) {
     test_varint_rfc_examples();
+    test_hp_rfc9001();
+    test_compute_iv();
+    test_pn_len_from_first_byte();
     test_varint_errors();
     test_pn_decode_rfc9000_appendix_a();
     test_pn_encode_roundtrip();
