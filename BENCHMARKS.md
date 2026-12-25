@@ -34,7 +34,7 @@ References: <https://www.techempower.com/benchmarks/>,
 - Host: WSL2 x86_64 (`Linux 6.18.33.1-microsoft-standard-WSL2`), Intel
   Core i9-12900K class host, 16 logical CPUs visible.
 - Network: loopback (`127.0.0.1`).
-- Servers: Minnow 0.1 (OpenSSL 4.1.1 zlib, LTO stripped release build), nginx 1.24.0, Caddy 2.11.9.
+- Servers: Minnow 0.2 (OpenSSL 4.1.1 zlib, LTO stripped release build), nginx 1.24.0, Caddy 2.11.9.
 - Load tools: ApacheBench 2.3 (`ab`), wrk 4.2.0.
 - Minnow configuration: `log_level silent`; nginx: `access_log off`,
   `sendfile on`, `tcp_nopush on`, `tcp_nodelay on`, `keepalive_timeout 65`;
