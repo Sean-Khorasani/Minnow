@@ -8,7 +8,7 @@ POST/large body/concurrent streams, server control SETTINGS and QPACK
 unidirectional streams, Alt-Svc). Backends without QUIC TLS report
 quic_tls=0 and this probe records a passing skip.
 
-Usage: python3 test/http3_probe.py <webserver_binary>
+Usage: python3 test/http3_probe.py <minnow_binary>
 Prints H3-PASS <name> / H3-FAIL <name> lines; exits 0 iff all pass.
 """
 import glob
