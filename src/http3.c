@@ -353,6 +353,17 @@ static uint64_t h3_send(H3Conn *h3, uint64_t id, const uint8_t *data,
     return 0;
 }
 
+static void h3_flush_encoder_stream(H3Conn *h3) {
+    Buffer b = {0};
+    if (!h3 || !h3->started || !h3->qenc_id || h3->error) return;
+    if (qpack_encoder_take_stream(&h3->qenc, &b) != 0 || !b.len) {
+        buffer_free(&b);
+        return;
+    }
+    (void)h3_send(h3, h3->qenc_id, (const uint8_t *)b.data, b.len, 0);
+    buffer_free(&b);
+}
+
 H3Conn *h3_conn_new(const H3Callbacks *cb, const H3Settings *local_settings) {
     H3Conn *h3;
     if (!cb) return NULL;
@@ -425,6 +436,7 @@ uint64_t h3_conn_start(H3Conn *h3) {
     rc = h3_send(h3, h3->qdec_id, &b, 1, 0);
     if (rc) return rc;
     h3->started = 1;
+    h3_flush_encoder_stream(h3);
     return 0;
 }
 
@@ -896,8 +908,13 @@ static int h3_build_response(H3Conn *h3, H3Stream *st, H3Response *resp,
             nf++;
         }
     }
-    if (qpack_encode_section(&h3->qenc, &qsec, fields, nf, 1) != 0 ||
-        h3_frame_encode(&out, H3_FRAME_HEADERS, (const uint8_t *)qsec.data,
+    if (qpack_encode_section_stream(&h3->qenc, st->id, &qsec, fields, nf,
+                                    1) != 0) {
+        rc = H3_ERR_INTERNAL_ERROR;
+        goto done;
+    }
+    h3_flush_encoder_stream(h3);
+    if (h3_frame_encode(&out, H3_FRAME_HEADERS, (const uint8_t *)qsec.data,
                         qsec.len) != 0) {
         rc = H3_ERR_INTERNAL_ERROR;
         goto done;
@@ -1430,6 +1447,11 @@ static uint64_t h3_process_control(H3Conn *h3, H3Stream *st) {
                 if (rc) return rc;
                 h3->peer_settings_received = 1;
                 st->got_settings = 1;
+                if (qpack_encoder_set_peer_settings(
+                        &h3->qenc, h3->peer.qpack_max_table_capacity,
+                        h3->peer.qpack_blocked_streams) != 0)
+                    return H3_ERR_INTERNAL_ERROR;
+                h3_flush_encoder_stream(h3);
                 {
                     size_t si;
                     for (si = 0; si < H3_MAX_STREAMS; si++) {
@@ -1785,8 +1807,14 @@ static uint64_t h3_encode_and_send_headers(H3Conn *h3, uint64_t stream_id,
             loff += h->name_len;
             nf++;
         }
-        if (qpack_encode_section(&h3->qenc, &qsec, fields, nf, 1) != 0 ||
-            h3_frame_encode(&out, H3_FRAME_HEADERS,
+        if (qpack_encode_section_stream(&h3->qenc, stream_id, &qsec, fields,
+                                        nf, 1) != 0) {
+            free(lname);
+            rc = H3_ERR_INTERNAL_ERROR;
+            goto done;
+        }
+        h3_flush_encoder_stream(h3);
+        if (h3_frame_encode(&out, H3_FRAME_HEADERS,
                             (const uint8_t *)qsec.data, qsec.len) != 0) {
             free(lname);
             rc = H3_ERR_INTERNAL_ERROR;
