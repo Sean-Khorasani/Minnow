@@ -132,6 +132,31 @@ check "proxy status passthru" 404 "$(curl -s -o /dev/null -w '%{http_code}' "$BA
 check "proxy 500 passthru"    500 "$(curl -s -o /dev/null -w '%{http_code}' "$BASE/node/status/500")"
 curl -s -o $TMP/bigproxy.out "$BASE/node/big"
 check "proxy large body"      524288 "$(wc -c < $TMP/bigproxy.out | tr -d ' ')"
+# Large chunked and until-EOF upstream responses switch to close-delimited
+# streaming past the buffer threshold instead of growing memory without bound.
+python3 -c "open('$TMP/pat600.bin','wb').write((b'0123456789abcdef'*(600*1024//16)))"
+for ppath in chunked close-delimited; do
+    curl -s -D $TMP/proxy_$ppath.hdr -o $TMP/proxy_$ppath.bin "$BASE/node/$ppath"
+    if cmp -s $TMP/proxy_$ppath.bin $TMP/pat600.bin; then
+        ok "proxy $ppath large streaming body byte-identical"
+    else
+        bad "proxy $ppath large streaming body byte-identical ($(wc -c < $TMP/proxy_$ppath.bin 2>/dev/null || echo missing))"
+    fi
+    if tr -d '\r' < $TMP/proxy_$ppath.hdr | grep -qi '^Connection: close$' && \
+       ! tr -d '\r' < $TMP/proxy_$ppath.hdr | grep -qi '^Content-Length:'; then
+        ok "proxy $ppath streaming head close-delimited"
+    else
+        bad "proxy $ppath streaming head close-delimited"
+    fi
+done
+PROXY_SLOW_T=$(curl -s -o /dev/null -w '%{time_starttransfer} %{time_total}' "$BASE/node/chunked-slow")
+python3 - "$PROXY_SLOW_T" <<'PYEOF' && ok "proxy chunked streaming starts before backend end" || bad "proxy chunked streaming starts before backend end ($PROXY_SLOW_T)"
+import sys
+ttf, total = (float(x) for x in sys.argv[1].split())
+assert ttf < 0.35 and total >= 0.45, (ttf, total)
+PYEOF
+check "proxy oversized response header 502" 502 \
+    "$(curl -s -o /dev/null -w '%{http_code}' "$BASE/node/bighead")"
 # Forwarded headers: Host rewritten to upstream, original Host preserved,
 # X-Forwarded-For chained, X-Real-IP + X-Forwarded-For-Server added, and
 # client-supplied forwarding overrides replaced.
@@ -200,6 +225,61 @@ assert int(names[b"content-length"]) == len(body), (names[b"content-length"], le
 assert body.startswith(b"fcgi-responder ok"), body[:40]
 sys.exit(0)
 PYEOF
+
+# FastCGI upstream keep-alive reuse: two requests over one frontend
+# keep-alive connection share the pooled FastCGI connection.
+curl -s "$BASE/php/reuse1" "$BASE/php/reuse2" > $TMP/fcgi_reuse.txt
+python3 - <<'PYEOF' && ok "fastcgi keep-alive reuse" || bad "fastcgi keep-alive reuse"
+import os, re
+data = open(os.environ["TMP"] + "/fcgi_reuse.txt","rb").read()
+pairs = re.findall(rb"conn_id=(\d+)\nreq_seq=(\d+)", data)
+assert len(pairs) == 2, pairs
+assert pairs[0][0] == pairs[1][0], pairs
+assert int(pairs[1][1]) == int(pairs[0][1]) + 1, pairs
+PYEOF
+
+# Large responses without Content-Length switch to close-delimited streaming
+# past the buffer threshold; large fixed-length responses stream with CL.
+curl -s -D $TMP/fcgi_big.hdr -o $TMP/fcgi_big.bin "$BASE/php/x.php?mode=big"
+curl -s -D $TMP/fcgi_bigcl.hdr -o $TMP/fcgi_bigcl.bin "$BASE/php/x.php?mode=bigcl"
+python3 - <<'PYEOF' && ok "fastcgi large streaming responses" || bad "fastcgi large streaming responses"
+import os, re, sys
+tmp = os.environ["TMP"]
+pat = (b"0123456789abcdef" * (600 * 1024 // 16 + 1))[:600 * 1024]
+big = open(tmp + "/fcgi_big.bin","rb").read()
+bigcl = open(tmp + "/fcgi_bigcl.bin","rb").read()
+h1 = open(tmp + "/fcgi_big.hdr","rb").read().lower()
+h2 = open(tmp + "/fcgi_bigcl.hdr","rb").read().lower()
+assert big == pat and bigcl == pat, (len(big), len(bigcl))
+assert b"connection: close" in h1 and b"content-length" not in h1, h1
+assert b"connection: close" in h2 and b"content-length: 614400" in h2, h2
+assert h1.startswith(b"http/1.1 200 ok") and h2.startswith(b"http/1.1 200 ok")
+sys.exit(0)
+PYEOF
+
+# Streaming must begin before the backend finishes (not buffered until END).
+TIMING=$(curl -s -o /dev/null -w '%{time_starttransfer} %{time_total}' "$BASE/php/x.php?mode=slow")
+python3 - "$TIMING" <<'PYEOF' && ok "fastcgi streaming starts before backend end" || bad "fastcgi streaming starts before backend end ($TIMING)"
+import sys
+ttf, total = (float(x) for x in sys.argv[1].split())
+assert ttf < 0.5 and total >= 0.65, (ttf, total)
+PYEOF
+
+# Stale pooled connection (backend closed after END_REQUEST) is retried on a
+# fresh connection after the next request fails before any response bytes.
+curl -s "$BASE/php/c1" "$BASE/php/c2?mode=close" "$BASE/php/c3" > $TMP/fcgi_close.txt
+python3 - <<'PYEOF' && ok "fastcgi stale pooled connection retry" || bad "fastcgi stale pooled connection retry"
+import os, re
+data = open(os.environ["TMP"] + "/fcgi_close.txt","rb").read()
+pairs = re.findall(rb"conn_id=(\d+)\nreq_seq=(\d+)", data)
+assert data.count(b"fcgi-responder ok") == 3, pairs
+assert len(pairs) == 3, pairs
+assert int(pairs[2][0]) > int(pairs[1][0]), pairs
+assert pairs[2][1] == b"1", pairs
+PYEOF
+
+check "fastcgi oversized header block 502" 502 \
+    "$(curl -s -o /dev/null -w '%{http_code}' "$BASE/php/x.php?mode=bighead")"
 
 # --- multi-site (name vhosts) ---------------------------------------------
 # One process, three server blocks on one port (18090): an unnamed default
@@ -1978,6 +2058,9 @@ if grep -q '"content-length":"200000"' $TMP/h2_post.out; then ok "h2 proxy POST 
 H2_404=$(curl -s -o $TMP/h2_404.out -w '%{http_code} %{http_version}' -m 5 --http2-prior-knowledge http://127.0.0.1:18120/node/status/404)
 check "h2 proxy upstream 404 status preserved" "404 2" "$H2_404"
 if grep -q 'status 404' $TMP/h2_404.out; then ok "h2 proxy upstream 404 body preserved"; else bad "h2 proxy upstream 404 body preserved"; fi
+H2_PROXY_CHUNKED=$(curl -s --http2-prior-knowledge -m 8 -o $TMP/h2_proxy_chunked.bin -w '%{http_code} %{http_version}' http://127.0.0.1:18120/node/chunked)
+check "h2 proxy large chunked streaming status/version" "200 2" "$H2_PROXY_CHUNKED"
+if cmp -s $TMP/h2_proxy_chunked.bin $TMP/pat600.bin; then ok "h2 proxy large chunked streaming body byte-identical"; else bad "h2 proxy large chunked streaming body byte-identical"; fi
 
 # 6. FastCGI over HTTP/2 (GET params + POST body).
 H2_FCGI_GET=$(curl -s --http2-prior-knowledge -m 5 http://127.0.0.1:18120/php/index.php?a=1 || true)
@@ -1990,6 +2073,13 @@ case "$H2_FCGI_POST" in
     *"body_len=10"*) ok "h2 FastCGI POST request body" ;;
     *) bad "h2 FastCGI POST request body (got: $H2_FCGI_POST)" ;;
 esac
+python3 -c "open('$TMP/fcgi_big_expected.bin','wb').write((b'0123456789abcdef' * (600 * 1024 // 16 + 1))[:600 * 1024])"
+H2_FCGI_BIG=$(curl -s --http2-prior-knowledge -m 8 -o $TMP/h2_fcgi_big.bin -w '%{http_code} %{http_version}' http://127.0.0.1:18120/php/x.php?mode=big)
+check "h2 FastCGI large no-CL streaming status/version" "200 2" "$H2_FCGI_BIG"
+if cmp -s $TMP/h2_fcgi_big.bin $TMP/fcgi_big_expected.bin; then ok "h2 FastCGI large no-CL streaming body byte-identical"; else bad "h2 FastCGI large no-CL streaming body byte-identical"; fi
+H2_FCGI_BIGCL=$(curl -s --http2-prior-knowledge -m 8 -o $TMP/h2_fcgi_bigcl.bin -w '%{http_code} %{http_version}' "http://127.0.0.1:18120/php/x.php?mode=bigcl")
+check "h2 FastCGI large Content-Length streaming status/version" "200 2" "$H2_FCGI_BIGCL"
+if cmp -s $TMP/h2_fcgi_bigcl.bin $TMP/fcgi_big_expected.bin; then ok "h2 FastCGI large Content-Length streaming body byte-identical"; else bad "h2 FastCGI large Content-Length streaming body byte-identical"; fi
 
 # 7. Multiprocess workers (workers=2 with SO_REUSEPORT): 8 connections all succeed.
 H2_W2_OK=0
