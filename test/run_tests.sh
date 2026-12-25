@@ -1,9 +1,9 @@
 #!/bin/sh
 # Test suite for Minnow.
-# Usage: sh test/run_tests.sh ./webserver ./webserver.conf
+# Usage: sh test/run_tests.sh ./minnow ./minnow.conf
 set -e
-WS=${1:-./webserver}
-CONF=${2:-./webserver.conf}
+WS=${1:-./minnow}
+CONF=${2:-./minnow.conf}
 DIR=$(cd "$(dirname "$0")/.." && pwd)
 cd "$DIR"
 TMP="${TMPDIR:-/tmp}/minnow-tests"
