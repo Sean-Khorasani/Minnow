@@ -1,4 +1,5 @@
 #include "http.h"
+#include "simd.h"
 
 #include <ctype.h>
 #include <stdio.h>
@@ -6,9 +7,7 @@
 #include <string.h>
 #include <time.h>
 
-#if defined(__x86_64__) || defined(_M_X64)
-ptrdiff_t mf_header_end(const char *data, size_t len);
-#else
+#if !defined(__x86_64__) && !defined(_M_X64) && !defined(__i386__)
 ptrdiff_t mf_header_end(const char *data, size_t len) {
     return mf_header_end_c(data, len);
 }
@@ -464,26 +463,37 @@ int http_decode_path(Slice target, char *output, size_t cap, Slice *query) {
         query->p = NULL;
         query->n = 0;
     }
-    if (!path_len || target.p[0] != '/') return 400;
-    while (i < path_len) {
-        unsigned char c = (unsigned char)target.p[i++];
-        if (c == '%') {
+    if (MF_UNLIKELY(!path_len || target.p[0] != '/')) return 400;
+    while (MF_LIKELY(i < path_len)) {
+        unsigned char c;
+        size_t run = mf_scan_plain(target.p + i, path_len - i);
+        if (MF_LIKELY(run != 0)) {
+            if (MF_UNLIKELY(out + run >= cap)) return 414;
+            memcpy(output + out, target.p + i, run);
+            out += run;
+            i += run;
+            if (i == path_len) break;
+        }
+        c = (unsigned char)target.p[i++];
+        if (MF_UNLIKELY(c == '%')) {
             int hi, lo;
-            if (i + 2 > path_len) return 400;
+            if (MF_UNLIKELY(i + 2 > path_len)) return 400;
             hi = hex_value((unsigned char)target.p[i]);
             lo = hex_value((unsigned char)target.p[i + 1]);
-            if (hi < 0 || lo < 0) return 400;
+            if (MF_UNLIKELY(hi < 0 || lo < 0)) return 400;
             c = (unsigned char)((hi << 4) | lo);
             i += 2;
         }
-        if (!c || c < 0x20 || c == 0x7f || c == '\\') return 400;
+        if (MF_UNLIKELY(!c || c < 0x20 || c == 0x7f || c == '\\')) return 400;
         if (c == '/') {
             size_t start = out;
             while (start && output[start - 1] != '/') start--;
-            if (out - start == 1 && output[start] == '.') return 403;
-            if (out - start == 2 && output[start] == '.' && output[start + 1] == '.') return 403;
+            if (MF_UNLIKELY((out - start == 1 && output[start] == '.') ||
+                            (out - start == 2 && output[start] == '.' &&
+                             output[start + 1] == '.')))
+                return 403;
         }
-        if (out + 1 >= cap) return 414;
+        if (MF_UNLIKELY(out + 1 >= cap)) return 414;
         output[out++] = (char)c;
     }
     if (out && output[out - 1] != '/') {
