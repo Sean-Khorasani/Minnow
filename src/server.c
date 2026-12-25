@@ -4340,7 +4340,8 @@ static void finish_request(Conn *c) {
     c->entry = NULL;
     c->backend = NULL;
     c->state = 0;
-    memset(&c->req, 0, sizeof(c->req));
+    /* http_parse() zero-initializes c->req for the next request; avoid a
+     * second per-request memset here. */
     c->file_off = 0;
     c->file_rem = 0;
     c->mem_body = NULL;
