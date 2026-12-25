@@ -74,6 +74,16 @@ int hpack_encode_str(Buffer *out, const char *s, size_t n, int use_huffman);
 int hpack_decode_str(const uint8_t *data, size_t len, size_t *pos,
                      char **out, size_t *out_len, size_t max_bytes);
 
+/* Generalized N-bit-prefix string literal (RFC 9204 §4.1.2, N in 2..8):
+ * the first (8-N) bits of the first octet hold `high_bits`, the H flag is
+ * bit (N-1), and the encoded length uses an (N-1)-bit prefix integer.
+ * With N=8 and high_bits=0 these are identical to the two helpers above. */
+int hpack_encode_str_nbits(Buffer *out, uint8_t high_bits, unsigned nbits,
+                           const char *s, size_t n, int use_huffman);
+int hpack_decode_str_nbits(const uint8_t *data, size_t len, size_t *pos,
+                           unsigned nbits, char **out, size_t *out_len,
+                           size_t max_bytes);
+
 /* Emit a Dynamic Table Size Update (RFC 7541 §4.2). */
 int hpack_encode_table_size(Buffer *out, size_t new_size);
 
