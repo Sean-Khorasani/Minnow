@@ -15,8 +15,11 @@
 #include "http2.h"
 #include "http3.h"
 #include "logging.h"
+#include "pool.h"
 #include "quic.h"
 #include "quic_recovery.h"
+#include "slab.h"
+#include "uring.h"
 #include "runtime.h"
 #include "tls_api.h"
 #include "util.h"
@@ -126,11 +129,39 @@ struct Conn {
     uint64_t ctl_bytes;    /* response body bytes of that request */
     int ep_ctl_done;
     int watch_out;          /* client fd has EPOLLOUT interest (state 1)? */
+    int sp_r, sp_w;         /* splice pipe for cleartext large files */
+    size_t sp_pending;      /* bytes currently in sp_r waiting for socket */
+    int uring_inflight;     /* async io_uring file->pipe splice pending */
+    int uring_deferred;     /* closing; freed when completion arrives */
     int closing;
     int fake;               /* stack Conn used by HTTP/3 static bridge */
     char req_id[17];        /* unique request ID, empty until assigned */
     Buffer early;           /* interim 1xx responses to flush before final */
 };
+
+static MfUring g_uring;
+static int g_uring_state; /* 0 = uninitialised, 1 = ready, -1 = unavailable */
+static int g_uring_inited;
+
+static MfSlab g_conn_slab;
+static int g_conn_slab_ready;
+
+static Conn *conn_alloc(void) {
+    Conn *c;
+    if (!g_conn_slab_ready) {
+        if (mf_slab_init(&g_conn_slab, sizeof(Conn), 64, 32) != 0) return NULL;
+        g_conn_slab_ready = 1;
+    }
+    c = mf_slab_alloc(&g_conn_slab);
+    if (c) memset(c, 0, sizeof(*c));
+    return c;
+}
+
+static void conn_free(Conn *c) {
+    if (!c) return;
+    if (g_conn_slab_ready) mf_slab_free(&g_conn_slab, c);
+    else free(c);
+}
 
 static Conn *dl_head, *dl_tail;
 /* Connections closed during the current epoll batch. epoll_wait can return
@@ -142,7 +173,7 @@ static Conn *reap_head;
 static void reap_closed(void) {
     while (reap_head) {
         Conn *next = reap_head->dl_next;
-        free(reap_head);
+        conn_free(reap_head);
         reap_head = next;
     }
 }
@@ -223,6 +254,8 @@ static void dl_clear(Conn *c) {
 int ep_fd; /* the worker's epoll instance (non-static: runtime.c registers
             * admin connections and the admin listener on it) */
 static void conn_close(Conn *c);
+static void conn_pipe_close(Conn *c);
+static void handle_write(Conn *c);
 static void send_error(Conn *c, int status);
 static void conn_update(Conn *c);
 
@@ -237,6 +270,82 @@ static const char *req_slice_cstr(char *buf, size_t cap, const Slice *s) {
     memcpy(buf, s->p, s->n);
     buf[s->n] = 0;
     return buf;
+}
+
+static int uring_ready(void) {
+    if (g_uring_state) return g_uring_state == 1;
+    if (g_uring_inited) return 0;
+    g_uring_inited = 1;
+    if (mf_uring_init(&g_uring, 64) != 0) {
+        g_uring_state = -1;
+        return 0;
+    }
+    {
+        struct epoll_event ev;
+        memset(&ev, 0, sizeof(ev));
+        ev.events = EPOLLIN;
+        ev.data.ptr = (void *)(uintptr_t)3u;
+        if (epoll_ctl(ep_fd, EPOLL_CTL_ADD, g_uring.fd, &ev) != 0) {
+            mf_uring_destroy(&g_uring);
+            g_uring_state = -1;
+            return 0;
+        }
+    }
+    g_uring_state = 1;
+    return 1;
+}
+
+static void uring_handle_completions(void) {
+    MfUringCqe cq[16];
+    unsigned n, i;
+    if (g_uring_state != 1) return;
+    n = mf_uring_reap(&g_uring, cq, 16);
+    for (i = 0; i < n; i++) {
+        Conn *c = (Conn *)(uintptr_t)cq[i].user_data;
+        if (!c) continue;
+        c->uring_inflight = 0;
+        if (c->uring_deferred) {
+            /* Cleanup already done by conn_close(); free now. */
+            conn_free(c);
+            continue;
+        }
+        if (c->closing) continue;
+        if (cq[i].res > 0) {
+            size_t got = (size_t)cq[i].res;
+            if ((uint64_t)got > c->file_rem) got = (size_t)c->file_rem;
+            c->file_off += (uint64_t)got;
+            c->file_rem -= (uint64_t)got;
+            c->sp_pending += got;
+        } else if (cq[i].res < 0 && cq[i].res != -EAGAIN &&
+                   cq[i].res != -EINTR) {
+            /* Submission failed asynchronously: fall back to sendfile(). */
+            conn_pipe_close(c);
+        }
+        conn_update(c);
+        if (!c->closing) handle_write(c);
+    }
+}
+
+static int file_uring_submit(Conn *c) {
+    size_t cnt;
+    int rc;
+    if (!c->entry || c->entry->data || c->sp_w < 0 || c->uring_inflight ||
+        c->file_rem == 0)
+        return -1;
+    if (!uring_ready()) return -1;
+    cnt = c->file_rem > 16384u ? 16384u : (size_t)c->file_rem;
+    rc = mf_uring_submit_splice(&g_uring, (int)c->entry->file, c->file_off,
+                                c->sp_w, (uint64_t)-1, (unsigned)cnt,
+                                (uint64_t)(uintptr_t)c);
+    if (rc != 0) return -1;
+    c->uring_inflight = 1;
+    return 0;
+}
+
+static void conn_pipe_close(Conn *c) {
+    if (c->sp_r >= 0) { close(c->sp_r); c->sp_r = -1; }
+    if (c->sp_w >= 0) { close(c->sp_w); c->sp_w = -1; }
+    c->sp_pending = 0;
 }
 
 static void conn_close(Conn *c) {
@@ -278,10 +387,17 @@ static void conn_close(Conn *c) {
     if (c->tls) { mf_tls_conn_destroy(c->tls); c->tls = NULL; }
     if (c->h2s) { h2_session_destroy(c->h2s); c->h2s = NULL; }
     c->be_fd = -1;
+    conn_pipe_close(c);
     buffer_free(&c->in);
     buffer_free(&c->out);
     buffer_free(&c->early);
     if (active_conns) active_conns--;
+    if (c->uring_inflight && g_uring_state == 1) {
+        /* io_uring still references the pipe; the completion reaper will
+         * release the connection once the kernel returns the splice. */
+        c->uring_deferred = 1;
+        return;
+    }
     /* Defer free until the whole epoll batch has been dispatched. */
     c->dl_next = reap_head;
     reap_head = c;
@@ -601,7 +717,10 @@ static void conn_update(Conn *c) {
             if (ww || (pending && !c->tls_out_wait_read))
                 events |= EPOLLOUT;
         } else {
-            events = c->out.len ? EPOLLOUT : EPOLLIN;
+            int pending = c->out.len != 0 || c->sp_pending > 0 ||
+                          (c->entry && !c->entry->data && c->file_rem > 0 &&
+                           !c->uring_inflight);
+            events = pending ? EPOLLOUT : EPOLLIN;
         }
     }
     ev.data.ptr = c;
@@ -4244,10 +4363,76 @@ static void handle_write(Conn *c) {
                     return;
                 }
             }
-            if (c->file_rem == 0) {
+            if (c->file_rem == 0 && c->sp_pending == 0) {
+                conn_pipe_close(c);
                 finish_request(c); /* file/range fully streamed (or HEAD) */
                 return;
             }
+#ifdef __linux__
+            /* Zero-copy kernel splice path: file -> pipe -> socket. On any
+             * splice failure the remaining bytes fall back to sendfile(). */
+            for (;;) {
+                if (c->sp_pending > 0) {
+                    ssize_t m = splice(c->sp_r, NULL, c->fd, NULL,
+                                       c->sp_pending,
+                                       SPLICE_F_MOVE | SPLICE_F_NONBLOCK);
+                    if (m > 0) {
+                        c->sp_pending -= (size_t)m;
+                        if (c->sp_pending == 0 && c->file_rem == 0) {
+                            conn_pipe_close(c);
+                            finish_request(c);
+                            return;
+                        }
+                        continue;
+                    }
+                    if (m < 0 && errno == EINTR) continue;
+                    if (m < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                        conn_update(c);
+                        return;
+                    }
+                    break;
+                }
+                if (c->sp_r < 0) {
+                    int pp[2];
+                    if (pipe2(pp, O_NONBLOCK | O_CLOEXEC) != 0) break;
+                    c->sp_r = pp[0];
+                    c->sp_w = pp[1];
+                }
+                if (file_uring_submit(c) == 0) {
+                    /* Async file->pipe splice queued; epoll on the io_uring
+                     * fd wakes us when the kernel completes it. */
+                    conn_update(c);
+                    return;
+                }
+                {
+                    off_t so = (off_t)c->file_off;
+                    size_t cnt = c->file_rem > (1024u * 1024u)
+                                     ? (1024u * 1024u) : (size_t)c->file_rem;
+                    ssize_t sn = splice((int)c->entry->file, &so, c->sp_w,
+                                        NULL, cnt,
+                                        SPLICE_F_MOVE | SPLICE_F_NONBLOCK);
+                    if (sn > 0) {
+                        c->file_off += (uint64_t)sn;
+                        c->file_rem -= (uint64_t)sn;
+                        c->sp_pending = (size_t)sn;
+                        continue;
+                    }
+                    if (sn < 0 && errno == EINTR) continue;
+                    if (sn < 0 && (errno == EAGAIN ||
+                                   errno == EWOULDBLOCK)) {
+                        conn_update(c);
+                        return;
+                    }
+                }
+                break;
+            }
+            if (c->sp_pending > 0) {
+                /* Pipe still holds bytes after an unexpected error. */
+                conn_pipe_close(c);
+            } else {
+                conn_pipe_close(c);
+            }
+#endif
             {
                 off_t soff = (off_t)c->file_off;
                 size_t cnt = c->file_rem > (1024u * 1024u)
@@ -4256,6 +4441,7 @@ static void handle_write(Conn *c) {
                 if (n > 0) {
                     c->file_off += (uint64_t)n;
                     c->file_rem -= (uint64_t)n;
+                    conn_update(c);
                     continue;
                 }
             }
@@ -4264,7 +4450,10 @@ static void handle_write(Conn *c) {
                 return;
             }
             if (errno == EINTR) continue;
-            if (errno == EAGAIN || errno == EWOULDBLOCK) return;
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                conn_update(c);
+                return;
+            }
             conn_close(c);
             return;
         }
@@ -4795,6 +4984,60 @@ struct QuicHs {
     int have_app_read;
 };
 
+static MfPool g_quic_sent_pool, g_quic_tx_pool, g_quic_dg_pool;
+static int g_quic_pools_state; /* 0 uninit, 1 ready, -1 failed */
+
+static int quic_pools_init(void) {
+    if (g_quic_pools_state) return g_quic_pools_state == 1 ? 0 : -1;
+    if (mf_pool_init(&g_quic_sent_pool, sizeof(QuicSentRec), 64, 32) != 0 ||
+        mf_pool_init(&g_quic_tx_pool, sizeof(QuicTxItem), 64, 64) != 0 ||
+        mf_pool_init(&g_quic_dg_pool, sizeof(QuicDgramItem), 64, 32) != 0) {
+        g_quic_pools_state = -1;
+        return -1;
+    }
+    g_quic_pools_state = 1;
+    return 0;
+}
+
+static QuicSentRec *quic_sent_rec_alloc(void) {
+    if (quic_pools_init() != 0) return NULL;
+    return mf_pool_alloc(&g_quic_sent_pool);
+}
+
+static void quic_sent_rec_free(QuicSentRec *rec) {
+    if (!rec) return;
+    free(rec->payload);
+    rec->payload = NULL;
+    if (g_quic_pools_state == 1) mf_pool_free(&g_quic_sent_pool, rec);
+    else free(rec);
+}
+
+static QuicTxItem *quic_tx_item_alloc(void) {
+    if (quic_pools_init() != 0) return NULL;
+    return mf_pool_alloc(&g_quic_tx_pool);
+}
+
+static void quic_tx_item_free(QuicTxItem *it) {
+    if (!it) return;
+    free(it->base);
+    it->base = NULL;
+    if (g_quic_pools_state == 1) mf_pool_free(&g_quic_tx_pool, it);
+    else free(it);
+}
+
+static QuicDgramItem *quic_dg_item_alloc(void) {
+    if (quic_pools_init() != 0) return NULL;
+    return mf_pool_alloc(&g_quic_dg_pool);
+}
+
+static void quic_dg_item_free(QuicDgramItem *dg) {
+    if (!dg) return;
+    free(dg->data);
+    dg->data = NULL;
+    if (g_quic_pools_state == 1) mf_pool_free(&g_quic_dg_pool, dg);
+    else free(dg);
+}
+
 static void quic_hs_free(QuicHs *hs) {
     int i;
     QuicTxItem *it;
@@ -4805,16 +5048,14 @@ static void quic_hs_free(QuicHs *hs) {
     it = hs->tx_head;
     while (it) {
         QuicTxItem *next = it->next;
-        free(it->base);
-        free(it);
+        quic_tx_item_free(it);
         it = next;
     }
     {
         QuicDgramItem *dg = hs->dg_head;
         while (dg) {
             QuicDgramItem *next = dg->next;
-            free(dg->data);
-            free(dg);
+            quic_dg_item_free(dg);
             dg = next;
         }
     }
@@ -4830,8 +5071,7 @@ static void quic_hs_free(QuicHs *hs) {
     for (i = 0; i < QUIC_REC_MAX_SENT; i++) {
         if (hs->recovery.sent[i].in_use && hs->recovery.sent[i].user) {
             QuicSentRec *rec = (QuicSentRec *)(uintptr_t)hs->recovery.sent[i].user;
-            free(rec->payload);
-            free(rec);
+            quic_sent_rec_free(rec);
             hs->recovery.sent[i].user = 0;
         }
     }
@@ -4953,10 +5193,10 @@ static int quic_h3_send_datagram_cb(void *arg, const uint8_t *data,
     need = 1 + quic_varint_len(len) + len;
     if (need > hs->peer_tp.max_datagram_frame_size) return -1;
     if (len > 1000 || len > 65536 - hs->dg_bytes) return -1;
-    it = calloc(1, sizeof(*it));
+    it = quic_dg_item_alloc();
     if (!it) return -1;
     it->data = malloc(len ? len : 1);
-    if (!it->data) { free(it); return -1; }
+    if (!it->data) { quic_dg_item_free(it); return -1; }
     if (len) memcpy(it->data, data, len);
     it->len = len;
     if (hs->dg_tail) hs->dg_tail->next = it;
@@ -4996,13 +5236,13 @@ static int quic_h3_send_stream(void *arg, uint64_t stream_id,
     if (len > 4u * 1024u * 1024u ||
         hs->tx_bytes > 4u * 1024u * 1024u - len)
         return -1;
-    it = calloc(1, sizeof(*it));
+    it = quic_tx_item_alloc();
     if (!it) return -1;
     off = quic_tx_offset_take(hs, stream_id, len);
-    if (off == UINT64_MAX) { free(it); return -1; }
+    if (off == UINT64_MAX) { quic_tx_item_free(it); return -1; }
     if (len) {
         it->base = malloc(len);
-        if (!it->base) { free(it); return -1; }
+        if (!it->base) { quic_tx_item_free(it); return -1; }
         memcpy(it->base, data, len);
         it->data = it->base;
     }
@@ -5290,12 +5530,6 @@ static void quic_h3_start_if_ready(QuicHs *hs) {
 
 /* ---------- RFC 9002 / CUBIC recovery callbacks ---------- */
 
-static void quic_sent_rec_free(QuicSentRec *rec) {
-    if (!rec) return;
-    free(rec->payload);
-    free(rec);
-}
-
 static void quic_rec_on_acked(void *arg, int space, uint64_t pn, uint64_t user) {
     (void)arg; (void)space; (void)pn;
     quic_sent_rec_free((QuicSentRec *)(uintptr_t)user);
@@ -5338,11 +5572,11 @@ static void quic_rec_on_lost(void *arg, int space, uint64_t pn, uint64_t user) {
                 hs->crypto_retx_head[lvl] = cr;
             hs->crypto_retx_tail[lvl] = cr;
         } else if ((f.type & 0xf8u) == QUIC_FRAME_STREAM) {
-            QuicTxItem *it = calloc(1, sizeof(*it));
+            QuicTxItem *it = quic_tx_item_alloc();
             if (!it) continue;
             if (f.data_len) {
                 it->base = malloc(f.data_len);
-                if (!it->base) { free(it); continue; }
+                if (!it->base) { quic_tx_item_free(it); continue; }
                 memcpy(it->base, f.data, f.data_len);
                 it->data = it->base;
             }
@@ -5382,7 +5616,7 @@ static QuicHs *quic_hs_create(int li, QuicUdpConn *c, const QuicHeader *h) {
     /* Initial keys: client keys read client->server packets, server keys
      * write server->client packets (RFC 9001 §5.2; DCID = post-Retry SCID). */
     if (quic_derive_initial_keys(h->dcid, h->dcid_len, &ik) != 0) return NULL;
-    hs = calloc(1, sizeof(*hs));
+    hs = mf_aligned_calloc(64, sizeof(*hs));
     if (!hs) return NULL;
     for (i = 0; i < 4; i++) quic_crypto_init(&hs->rx[i]);
     for (i = 0; i < 3; i++) quic_ack_init(&hs->ack[i]);
@@ -5741,8 +5975,7 @@ static int quic_hs_build_packet(QuicUdpConn *c, QuicHs *hs, int level, int space
                 if (!hs->dg_head) hs->dg_tail = NULL;
                 hs->dg_bytes = hs->dg_bytes > dg->len
                                    ? hs->dg_bytes - dg->len : 0;
-                free(dg->data);
-                free(dg);
+                quic_dg_item_free(dg);
             }
         }
     }
@@ -5759,8 +5992,7 @@ static int quic_hs_build_packet(QuicUdpConn *c, QuicHs *hs, int level, int space
                 plen += (size_t)n;
                 hs->tx_head = it->next;
                 if (!hs->tx_head) hs->tx_tail = NULL;
-                free(it->base);
-                free(it);
+                quic_tx_item_free(it);
                 continue;
             }
             if (payload_cap - plen <= 24) break;
@@ -5780,8 +6012,7 @@ static int quic_hs_build_packet(QuicUdpConn *c, QuicHs *hs, int level, int space
                 if (chunk == it->len) {
                     hs->tx_head = it->next;
                     if (!hs->tx_head) hs->tx_tail = NULL;
-                    free(it->base);
-                    free(it);
+                    quic_tx_item_free(it);
                 } else {
                     it->data += chunk;
                     it->len -= chunk;
@@ -5820,13 +6051,13 @@ static int quic_hs_build_packet(QuicUdpConn *c, QuicHs *hs, int level, int space
         int ack_eliciting = 0, in_flight = 0;
         quic_payload_flags(payload, plen, pad, &ack_eliciting, &in_flight);
         if (in_flight) {
-            QuicSentRec *rec = calloc(1, sizeof(*rec));
+            QuicSentRec *rec = quic_sent_rec_alloc();
             if (rec) {
                 rec->space = space;
                 rec->level = level;
                 rec->len = plen;
                 rec->payload = malloc(plen ? plen : 1);
-                if (!rec->payload) { free(rec); rec = NULL; }
+                if (!rec->payload) { quic_sent_rec_free(rec); rec = NULL; }
                 else if (plen) memcpy(rec->payload, payload, plen);
             }
             if (quic_recovery_on_packet_sent(&hs->recovery, space, pn,
@@ -6396,7 +6627,7 @@ static void accept_connections(int listener_index) {
             close(fd);
             continue;
         }
-        c = calloc(1, sizeof(Conn));
+        c = conn_alloc();
         if (!c) {
             close(fd);
             continue;
@@ -6404,12 +6635,21 @@ static void accept_connections(int listener_index) {
         c->fd = fd;
         c->state = 0;
         c->be_fd = -1;
+        c->sp_r = -1;
+        c->sp_w = -1;
         c->ctl_slot = UINT32_MAX;
         c->listener = listener_index;
         c->client_io.ctx = c;
         c->client_io.write = client_write_cb;
         c->client_io.read = client_read_cb;
         setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+#ifdef TCP_NOTSENT_LOWAT
+        {
+            int lowat = 16384;
+            setsockopt(fd, IPPROTO_TCP, TCP_NOTSENT_LOWAT, &lowat,
+                       sizeof(lowat));
+        }
+#endif
         addr_to_str((struct sockaddr_storage *)&addr, c->client, sizeof(c->client));
         /* Site resolution is finalized after the TLS handshake (SNI) and
          * Host header; start on the listener's default site. */
@@ -6422,14 +6662,14 @@ static void accept_connections(int listener_index) {
         c->h2s = NULL;
         if (ln->tls) {
             if (!tls_ctx) {
-                free(c);
+                conn_free(c);
                 close(fd);
                 continue;
             }
             c->tls = mf_tls_conn_create(tls_ctx, fd, ln->site_mask,
                                         (int)ln->default_site);
             if (!c->tls) {
-                free(c);
+                conn_free(c);
                 close(fd);
                 continue;
             }
@@ -6612,6 +6852,11 @@ static void worker_loop(void) {
         quic_udp_sweep(now_ms());
         quic_udp_handle_timers();
         for (i = 0; i < n; i++) {
+            if (events[i].data.ptr &&
+                (((uintptr_t)events[i].data.ptr & 7u) == 3u)) {
+                uring_handle_completions();
+                continue;
+            }
             if (events[i].data.ptr && (((uintptr_t)events[i].data.ptr & 7u) == 2u)) {
                 /* Listener socket event: data.ptr is (fd << 8) | 2. The
                  * shifted fd keeps small fd values away from any pointer
