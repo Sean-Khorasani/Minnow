@@ -1344,6 +1344,36 @@ case "$BAD_ADMIN_OUT" in
     *"/tmp/mfws-no-such-$$.sock"*"--admin"*) ok "admin CLI connect failure names socket and --admin hint" ;;
     *) bad "admin CLI connect failure names socket and --admin hint (got: $BAD_ADMIN_OUT)" ;;
 esac
+if "$WS" -h >"$TMP/cli_help.out" 2>&1 && grep -q '^Usage:' "$TMP/cli_help.out" && grep -q -- '--admin' "$TMP/cli_help.out"; then
+    ok "CLI -h prints usage and options"
+else
+    bad "CLI -h prints usage and options"
+fi
+if "$WS" --help >"$TMP/cli_help2.out" 2>&1 && cmp -s "$TMP/cli_help.out" "$TMP/cli_help2.out"; then
+    ok "CLI --help matches -h"
+else
+    bad "CLI --help matches -h"
+fi
+if [ "$("$WS" help 2>&1 | head -n1)" = "Minnow web server" ]; then
+    ok "CLI help command prints local usage"
+else
+    bad "CLI help command prints local usage"
+fi
+if "$WS" --version >"$TMP/cli_version.out" 2>&1 && grep -q '^minnow .*TLS:' "$TMP/cli_version.out"; then
+    ok "CLI --version reports version and TLS backend"
+else
+    bad "CLI --version reports version and TLS backend"
+fi
+if "$WS" --no-such-option >/dev/null 2>"$TMP/cli_bad.err"; then
+    bad "CLI unknown option rejected"
+else
+    rc=$?
+    check "CLI unknown option exits 2" 2 "$rc"
+fi
+case "$(cat "$TMP/cli_bad.err" 2>/dev/null || true)" in
+    *"unknown option"*"--help"*) ok "CLI unknown option suggests --help" ;;
+    *) bad "CLI unknown option suggests --help" ;;
+esac
 fuser -k 18089/tcp >/dev/null 2>&1 || true
 rm -f "$LOG_SOCK"
 
