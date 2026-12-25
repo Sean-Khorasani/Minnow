@@ -170,6 +170,8 @@ struct Conn {
     Conn *dl_prev;
     int state; /* 0 = request, 1 = backend, 2 = sending */
     uint32_t ctl_slot;    /* connection-table row in the SHM block, UINT32_MAX = none */
+    uint32_t ctl_state_synced;   /* last state written to the SHM row */
+    uint64_t ctl_deadline_synced;/* last deadline written to the SHM row */
     int ctl_status;        /* HTTP status of the request being answered
                             * (0 = none); counted once into the SHM stats */
     uint64_t ctl_bytes;    /* response body bytes of that request */
@@ -278,8 +280,13 @@ static void dl_remove(Conn *c) {
 }
 
 static void ctl_sync_conn(Conn *c) {
-    if (c && c->ctl_slot != UINT32_MAX)
-        mf_conn_update(c->ctl_slot, (uint32_t)c->state, c->deadline);
+    if (!c || c->ctl_slot == UINT32_MAX) return;
+    if (c->ctl_state_synced == (uint32_t)c->state &&
+        c->ctl_deadline_synced == c->deadline)
+        return;
+    c->ctl_state_synced = (uint32_t)c->state;
+    c->ctl_deadline_synced = c->deadline;
+    mf_conn_update(c->ctl_slot, (uint32_t)c->state, c->deadline);
 }
 
 static void dl_set(Conn *c, uint64_t deadline) {
