@@ -49,6 +49,13 @@ typedef struct {
     size_t out_dg_len;
     int is_connect;
     char protocol[32];
+    int defer_serve;
+    int connect_calls;
+    int connect_fin;
+    unsigned char connect_buf[64];
+    size_t connect_len;
+    char req_trailer[32];
+    char req_trailer_val[32];
 } TestCtx;
 
 static void ctx_free(TestCtx *ctx) {
@@ -114,6 +121,18 @@ static int test_send_datagram_cb(void *arg, const uint8_t *data, size_t len) {
     return 0;
 }
 
+static void test_connect_data_cb(void *arg, uint64_t stream_id,
+                                 const uint8_t *data, size_t len, int fin) {
+    TestCtx *ctx = (TestCtx *)arg;
+    (void)stream_id;
+    ctx->connect_calls++;
+    if (fin) ctx->connect_fin = 1;
+    if (len && ctx->connect_len + len <= sizeof(ctx->connect_buf)) {
+        memcpy(ctx->connect_buf + ctx->connect_len, data, len);
+        ctx->connect_len += len;
+    }
+}
+
 static int test_serve(void *arg, const H3Request *req, H3Response *resp) {
     TestCtx *ctx = (TestCtx *)arg;
     const char *body = "hello";
@@ -133,6 +152,21 @@ static int test_serve(void *arg, const H3Request *req, H3Response *resp) {
                                                       : sizeof(ctx->body);
     if (ctx->body_len) memcpy(ctx->body, req->body, ctx->body_len);
     ctx->is_connect = req->is_connect;
+    if (req->trailer_count && req->trailers && req->trailers[0].name) {
+        size_t nl = req->trailers[0].name_len < sizeof(ctx->req_trailer) - 1
+                        ? req->trailers[0].name_len : sizeof(ctx->req_trailer) - 1;
+        size_t vl = req->trailers[0].value_len < sizeof(ctx->req_trailer_val) - 1
+                        ? req->trailers[0].value_len : sizeof(ctx->req_trailer_val) - 1;
+        memcpy(ctx->req_trailer, req->trailers[0].name, nl);
+        ctx->req_trailer[nl] = 0;
+        memcpy(ctx->req_trailer_val, req->trailers[0].value, vl);
+        ctx->req_trailer_val[vl] = 0;
+    }
+    if (ctx->defer_serve && !req->is_connect) {
+        resp->status = 0;
+        resp->body = NULL;
+        return H3_SERVE_DEFERRED;
+    }
     ctx->protocol[0] = 0;
     if (req->protocol && req->protocol_len < sizeof(ctx->protocol)) {
         memcpy(ctx->protocol, req->protocol, req->protocol_len);
@@ -171,6 +205,7 @@ static H3Conn *make_conn(TestCtx *ctx, H3Settings *local) {
     cb.arg = ctx;
     cb.send_stream = test_send;
     cb.serve = test_serve;
+    cb.connect_data = test_connect_data_cb;
     cb.wt_stream = test_wt_stream_cb;
     cb.wt_datagram = test_wt_datagram_cb;
     cb.send_datagram = test_send_datagram_cb;
@@ -1088,6 +1123,213 @@ static void test_http3_datagram_errors(void) {
     check(ok, "http3-datagram-webtransport-errors");
 }
 
+static void test_async_response_and_trailers(void) {
+    TestCtx ctx;
+    H3Settings local, cs;
+    H3Conn *h3;
+    static const HpackField fields[] = {
+        { ":method", 7, "POST", 4, 0 },
+        { ":scheme", 7, "https", 5, 0 },
+        { ":authority", 10, "alpha.local", 11, 0 },
+        { ":path", 5, "/async", 6, 0 },
+    };
+    static const HpackField trfields[] = {
+        { "x-trailer", 9, "tv", 2, 0 },
+    };
+    static const HHeader rh1[] = {
+        { (char *)"x-test", 6, (char *)"one", 3 },
+    };
+    static const HHeader rh2[] = {
+        { (char *)"x-end", 5, (char *)"yes", 3 },
+    };
+    static const HHeader rh3[] = {
+        { (char *)"x-sync", 6, (char *)"ok", 2 },
+    };
+    Buffer req1 = {0}, req2 = {0}, resp = {0};
+    size_t pos, body_len = 0;
+    int ok = 1, got_status = 0, got_rh1 = 0, got_tr = 0;
+    unsigned char body[64];
+
+    memset(&ctx, 0, sizeof(ctx));
+    memset(&local, 0, sizeof(local));
+    local.max_field_section_size = 65536;
+    local.has_max_field_section_size = 1;
+    h3 = make_conn(&ctx, &local);
+    ctx.defer_serve = 1;
+    if (!h3 || h3_conn_start(h3) != 0) ok = 0;
+    h3_settings_defaults(&cs);
+    cs.max_field_section_size = 65536;
+    cs.has_max_field_section_size = 1;
+    feed_client_control(h3, &cs, 1);
+
+    if (build_request_block(fields, 4, &req1) != 0) ok = 0;
+    if (h3_frame_encode(&req1, H3_FRAME_DATA,
+                        (const uint8_t *)"abc", 3) != 0) ok = 0;
+    if (build_request_block(trfields, 1, &req1) != 0) ok = 0;
+    if (h3_conn_on_stream(h3, 0, 0, (const uint8_t *)req1.data,
+                          req1.len, 1) != 0) ok = 0;
+    if (ctx.serve_calls != 1 ||
+        strcmp(ctx.req_trailer, "x-trailer") != 0 ||
+        strcmp(ctx.req_trailer_val, "tv") != 0 ||
+        ctx.body_len != 3) ok = 0;
+    {
+        SentChunk *none = NULL;
+        if (find_sent(&ctx, 0, 0, &none)) ok = 0;
+    }
+    if (h3_conn_respond_headers(h3, 0, 200, rh1, 1) != 0) ok = 0;
+    if (h3_conn_send_data(h3, 0, (const uint8_t *)"hello", 5, 0) != 0) ok = 0;
+    if (h3_conn_send_trailers(h3, 0, rh2, 1, 1) != 0) ok = 0;
+    for (int i = 0; i < 32; i++) {
+        SentChunk *c = NULL;
+        if (!find_sent(&ctx, 0, i, &c)) break;
+        if (i == 0 && c->fin) ok = 0;
+        if (c->data.len && buffer_append(&resp, c->data.data, c->data.len) != 0)
+            ok = 0;
+    }
+    {
+        QpackDecoder qd;
+        qpack_decoder_init(&qd, 0);
+        pos = 0;
+        while (pos < resp.len) {
+            H3Frame fr;
+            size_t consumed = 0;
+            if (h3_frame_decode((const uint8_t *)resp.data + pos,
+                                resp.len - pos, &fr, &consumed) != 0) {
+                ok = 0; break;
+            }
+            if (fr.type == H3_FRAME_HEADERS) {
+                HHeader hh[4];
+                size_t nh = 0;
+                if (qpack_decoder_decode_section(&qd, fr.payload, fr.payload_len,
+                                                 hh, 4, &nh, 65536, NULL) != 0) {
+                    ok = 0; break;
+                }
+                for (size_t k = 0; k < nh; k++) {
+                    if (hh[k].name_len == 7 &&
+                        !memcmp(hh[k].name, ":status", 7) &&
+                        hh[k].value_len == 3 &&
+                        !memcmp(hh[k].value, "200", 3)) got_status = 1;
+                    if (hh[k].name_len == 6 &&
+                        !memcmp(hh[k].name, "x-test", 6)) got_rh1 = 1;
+                    if (hh[k].name_len == 5 &&
+                        !memcmp(hh[k].name, "x-end", 5)) got_tr = 1;
+                }
+                hpack_headers_free(hh, nh);
+            } else if (fr.type == H3_FRAME_DATA) {
+                if (body_len + fr.payload_len > sizeof(body)) { ok = 0; break; }
+                memcpy(body + body_len, fr.payload, fr.payload_len);
+                body_len += fr.payload_len;
+            }
+            pos += consumed;
+        }
+        qpack_decoder_destroy(&qd);
+    }
+    if (!got_status || !got_rh1 || !got_tr || body_len != 5 ||
+        memcmp(body, "hello", 5) != 0) ok = 0;
+
+    if (build_request_block(fields, 4, &req2) != 0) ok = 0;
+    if (h3_conn_on_stream(h3, 4, 0, (const uint8_t *)req2.data,
+                          req2.len, 1) != 0) ok = 0;
+    if (h3_conn_respond(h3, 4, 201, rh3, 1,
+                        (const uint8_t *)"ok", 2, 1) != 0) ok = 0;
+    {
+        Buffer all = {0};
+        QpackDecoder qd;
+        int st201 = 0, gotx = 0;
+        for (int i = 0; i < 8; i++) {
+            SentChunk *c = NULL;
+            if (!find_sent(&ctx, 4, i, &c)) break;
+            if (c->data.len && buffer_append(&all, c->data.data, c->data.len))
+                ok = 0;
+        }
+        qpack_decoder_init(&qd, 0);
+        pos = 0;
+        while (pos < all.len) {
+            H3Frame fr;
+            size_t consumed = 0;
+            if (h3_frame_decode((const uint8_t *)all.data + pos,
+                                all.len - pos, &fr, &consumed) != 0) {
+                ok = 0; break;
+            }
+            if (fr.type == H3_FRAME_HEADERS) {
+                HHeader hh[4];
+                size_t nh = 0;
+                if (qpack_decoder_decode_section(&qd, fr.payload,
+                        fr.payload_len, hh, 4, &nh, 65536, NULL) == 0) {
+                    for (size_t k = 0; k < nh; k++) {
+                        if (hh[k].name_len == 7 &&
+                            !memcmp(hh[k].name, ":status", 7) &&
+                            hh[k].value_len == 3 &&
+                            !memcmp(hh[k].value, "201", 3)) st201 = 1;
+                        if (hh[k].name_len == 6 &&
+                            !memcmp(hh[k].name, "x-sync", 6)) gotx = 1;
+                    }
+                    hpack_headers_free(hh, nh);
+                } else ok = 0;
+            }
+            pos += consumed;
+        }
+        qpack_decoder_destroy(&qd);
+        if (!st201 || !gotx) ok = 0;
+        buffer_free(&all);
+    }
+    buffer_free(&req1);
+    buffer_free(&req2);
+    buffer_free(&resp);
+    h3_conn_destroy(h3);
+    ctx_free(&ctx);
+    check(ok, "http3-async-response-trailers");
+
+    {
+        TestCtx c2;
+        H3Settings l2, s2;
+        H3Conn *h;
+        static const HpackField cf[] = {
+            { ":method", 7, "CONNECT", 7, 0 },
+            { ":scheme", 7, "https", 5, 0 },
+            { ":authority", 10, "alpha.local", 11, 0 },
+            { ":path", 5, "/ws", 3, 0 },
+            { ":protocol", 9, "websocket", 9, 0 },
+        };
+        Buffer rb = {0}, db = {0};
+        int cok = 1;
+        size_t off;
+        SentChunk *sc = NULL;
+        memset(&c2, 0, sizeof(c2));
+        memset(&l2, 0, sizeof(l2));
+        l2.max_field_section_size = 65536;
+        l2.has_max_field_section_size = 1;
+        h = make_conn(&c2, &l2);
+        if (!h || h3_conn_start(h) != 0) cok = 0;
+        h3_settings_defaults(&s2);
+        s2.enable_connect_protocol = 1;
+        feed_client_control(h, &s2, 1);
+        if (build_request_block(cf, 5, &rb) != 0) cok = 0;
+        if (h3_conn_on_stream(h, 0, 0, (const uint8_t *)rb.data, rb.len, 0) != 0)
+            cok = 0;
+        if (!h3_conn_peer_settings_received(h)) cok = 0;
+        if (h3_frame_encode(&db, H3_FRAME_DATA,
+                            (const uint8_t *)"wsdata", 6) != 0) cok = 0;
+        off = rb.len;
+        if (h3_conn_on_stream(h, 0, off, (const uint8_t *)db.data,
+                              db.len, 0) != 0) cok = 0;
+        if (c2.connect_calls != 1 || c2.connect_len != 6 ||
+            memcmp(c2.connect_buf, "wsdata", 6) != 0 || c2.connect_fin != 0)
+            cok = 0;
+        if (h3_conn_send_data(h, 0, (const uint8_t *)"reply", 5, 0) != 0)
+            cok = 0;
+        if (!find_sent(&c2, 0, 0, &sc)) cok = 0;
+        if (h3_conn_on_stream(h, 0, off + db.len, NULL, 0, 1) != 0) cok = 0;
+        if (c2.connect_calls != 2 || c2.connect_fin != 1) cok = 0;
+        if (h3_conn_send_data(h, 0, NULL, 0, 1) != 0) cok = 0;
+        buffer_free(&rb);
+        buffer_free(&db);
+        h3_conn_destroy(h);
+        ctx_free(&c2);
+        check(cok, "http3-connect-data-callback");
+    }
+}
+
 int main(void) {
     test_varint_frame_codec();
     test_settings_codec();
@@ -1100,6 +1342,7 @@ int main(void) {
     test_qpack_stream_errors();
     test_http3_datagrams_and_webtransport();
     test_http3_datagram_errors();
+    test_async_response_and_trailers();
     if (failures) {
         fprintf(stderr, "%d HTTP/3 test(s) failed\n", failures);
         return 1;
