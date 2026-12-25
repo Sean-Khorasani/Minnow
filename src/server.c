@@ -185,6 +185,7 @@ struct Conn {
     int closing;
     int fake;               /* stack Conn used by HTTP/3 static bridge */
     char req_id[17];        /* unique request ID, empty until assigned */
+    uint64_t req_start_us;  /* monotonic start of request for log latency */
     Buffer early;           /* interim 1xx responses to flush before final */
     char api_key_id[MF_GW_NAME_LEN]; /* matched gateway API key identity */
     Buffer gw_req_headers;  /* transformed header block for upstream */
@@ -406,6 +407,8 @@ static void conn_close(Conn *c) {
         }
         if (c->req_id[0]) {
             const char *proto = c->req.minor ? "HTTP/1.1" : "HTTP/1.0";
+            uint64_t lat_us = c->req_start_us
+                                  ? now_us() - c->req_start_us : 0;
             mf_log_request(c->req_id, c->client,
                            c->req.method, c->req.target, proto,
                            log_status, log_bytes,
@@ -413,7 +416,8 @@ static void conn_close(Conn *c) {
                            c->site ? c->site->log_level
                                    : (unsigned)MF_LOG_INFO,
                            c->site ? c->site->log_format
-                                   : (unsigned)MF_LOG_FORMAT_COMMON);
+                                   : (unsigned)MF_LOG_FORMAT_COMMON,
+                           lat_us);
         }
     }
     if (c->entry) { cache_release(c->cache, c->entry); c->entry = NULL; }
@@ -2049,6 +2053,7 @@ static void ensure_req_id(Conn *c) {
 static void dispatch_request(Conn *c) {
     /* Assign a unique request ID for tracing (honors a client-supplied
      * X-Request-Id). */
+    c->req_start_us = now_us();
     gateway_reset_request(c);
     ensure_req_id(c);
     Slice query = {NULL, 0};
@@ -2728,12 +2733,14 @@ static void h2_reset_conn_request(Conn *c, int log_and_stat) {
     Backend *backend = c->backend;
     CacheEntry *entry = c->entry;
     if (log_and_stat && c->req_id[0]) {
+        uint64_t lat_us = c->req_start_us ? now_us() - c->req_start_us : 0;
         mf_log_request(c->req_id, c->client, c->req.method, c->req.target,
                        "HTTP/2", c->ctl_status, c->ctl_bytes,
                        c->req.referer, c->req.user_agent,
                        c->site ? c->site->log_level : (unsigned)MF_LOG_INFO,
                        c->site ? c->site->log_format
-                               : (unsigned)MF_LOG_FORMAT_COMMON);
+                               : (unsigned)MF_LOG_FORMAT_COMMON,
+                       lat_us);
     }
     if (log_and_stat && c->ctl_status) {
         mf_stat_request((unsigned)(c->site - cfg.sites), c->ctl_status,
@@ -2750,6 +2757,7 @@ static void h2_reset_conn_request(Conn *c, int log_and_stat) {
     c->state = 0;
     c->closing = 0;
     c->req_id[0] = 0;
+    c->req_start_us = 0;
     c->ctl_status = 0;
     c->ctl_bytes = 0;
     c->file_off = 0;
@@ -4651,14 +4659,18 @@ static void finish_request(Conn *c) {
             want = 1;
         if (want) {
             const char *proto = c->req.minor ? "HTTP/1.1" : "HTTP/1.0";
+            uint64_t lat_us = c->req_start_us
+                                  ? now_us() - c->req_start_us : 0;
             mf_log_request(c->req_id, c->client,
                            c->req.method, c->req.target, proto,
                            c->ctl_status, c->ctl_bytes,
                            c->req.referer, c->req.user_agent,
                            sl, c->site ? c->site->log_format
-                                       : (unsigned)MF_LOG_FORMAT_COMMON);
+                                       : (unsigned)MF_LOG_FORMAT_COMMON,
+                           lat_us);
         }
         c->req_id[0] = 0; /* request is complete; a new one gets a new ID */
+        c->req_start_us = 0;
     }
     c->sent_100_continue = 0;
     c->body_deadline_armed = 0;
@@ -7830,7 +7842,12 @@ static int run_master(void) {
     }
     while (!stopping) {
         int status = 0;
-        pid_t pid = waitpid(-1, &status, 0);
+        pid_t pid;
+        if (mf_log_reopen_requested) {
+            mf_log_handle_reopen();
+            for (i = 0; i < nchildren; i++) kill(children[i], SIGHUP);
+        }
+        pid = waitpid(-1, &status, 0);
         if (pid < 0) {
             if (errno == EINTR) continue;
             break;
@@ -7896,6 +7913,10 @@ static int run_master(void) {
 static void worker_loop(void) {
     struct epoll_event events[128];
     unsigned li;
+    /* Workers log asynchronously after fork; the master stays direct for
+     * startup/error messages. */
+    mf_log_enable_async();
+    mf_log_reopen_requested = 0;
     /* Each forked worker gets its own request-ID sequence. */
     mf_log_reseed();
     if (tls_ctx && mf_tls_context_reseed(tls_ctx)) {
@@ -7997,6 +8018,7 @@ static void worker_loop(void) {
     while (!shutting_down || active_conns > 0) {
         int timeout = -1;
         int n, i;
+        mf_log_handle_reopen();
         if (!shutting_down && stopping) {
             shutting_down = 1;
             shutdown_deadline = now_ms() + 5000;
@@ -8281,6 +8303,7 @@ static void worker_loop(void) {
     if (admin_fd >= 0) { close(admin_fd); admin_fd = -1; }
     if (stopping && server_main_pid && getpid() != server_main_pid)
         kill(server_main_pid, SIGTERM);
+    mf_log_flush(500);
     close(ep_fd);
 }
 
@@ -8355,9 +8378,10 @@ static int cfg_reload_validate_locked(const Config *nc, char *err,
         (nc->max_connections ? nc->max_connections : 10000) !=
             cfg.max_connections ||
         nc->admin_listen != cfg.admin_listen ||
-        strcmp(nc->admin_path, cfg.admin_path)) {
+        strcmp(nc->admin_path, cfg.admin_path) ||
+        strcmp(nc->log_file, cfg.log_file)) {
         snprintf(err, err_len,
-                 "reload: global workers/max_connections/admin config changed; restart required");
+                 "reload: global workers/max_connections/admin/log_file config changed; restart required");
         return -1;
     }
     for (i = 0; i < nc->site_count; i++) {
@@ -8464,6 +8488,7 @@ int mf_cfg_reload(const char *path, char *err, size_t err_len) {
     cfg.max_connections = nc->max_connections;
     cfg.admin_listen = nc->admin_listen;
     memcpy(cfg.admin_path, nc->admin_path, sizeof(cfg.admin_path));
+    memcpy(cfg.log_file, nc->log_file, sizeof(cfg.log_file));
     for (unsigned i = 0; i < old_count; i++) cfg.sites[i] = nc->sites[i];
     cfg.site_count = nc->site_count;
     cfg.site_implicit = nc->site_implicit;
@@ -8487,6 +8512,11 @@ const char *mf_config_path(void) {
 
 /* ---------- main ---------- */
 
+static void on_sighup(int sig) {
+    (void)sig;
+    mf_log_reopen_requested = 1; /* async-signal-safe flag assignment */
+}
+
 static void install_signals(void) {
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));
@@ -8497,6 +8527,8 @@ static void install_signals(void) {
     sigaction(SIGTERM, &sa, NULL);
     /* Admin `quit` signal: graceful stop, same as SIGTERM. */
     sigaction(SIGUSR1, &sa, NULL);
+    sa.sa_handler = on_sighup;
+    sigaction(SIGHUP, &sa, NULL);
     sa.sa_handler = SIG_IGN;
     sigaction(SIGPIPE, &sa, NULL);
 }
@@ -8908,6 +8940,7 @@ static void dump_config(FILE *out, const Config *c) {
                 c->admin_path[0] ? c->admin_path : "(default)");
     else
         fprintf(out, "admin_listen none;\n");
+    if (c->log_file[0]) fprintf(out, "log_file %s;\n", c->log_file);
     for (i = 0; i < c->site_count; i++) {
         const Site *s = &c->sites[i];
         fprintf(out, "server {\n");
@@ -9166,6 +9199,16 @@ int main(int argc, char **argv) {
         fprintf(stderr, "config error: %s\n", err);
         return 1;
     }
+    if (cfg.log_file[0]) {
+        int lfd = open(cfg.log_file,
+                       O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+        if (lfd < 0) {
+            fprintf(stderr, "config error: log_file %s: %s\n",
+                    cfg.log_file, strerror(errno));
+            return 1;
+        }
+        close(lfd);
+    }
     if (test_config || dump_config_out) {
         MfTlsContext *tctx = NULL;
         const MfTlsCapability *tcap = NULL;
@@ -9189,6 +9232,11 @@ int main(int argc, char **argv) {
         MfLogLevel lvl = (MfLogLevel)cfg.sites[0].log_level;
         MfLogFormat fmt = (MfLogFormat)cfg.sites[0].log_format;
         mf_log_init(lvl, fmt, 1); /* to_stderr */
+        if (cfg.log_file[0] && mf_log_set_file(cfg.log_file)) {
+            fprintf(stderr, "minnow: log_file %s: %s\n",
+                    cfg.log_file, strerror(errno));
+            return 1;
+        }
     }
 
     mf_log(MF_LOG_INFO, "minnow/%s starting: workers=%u max_connections=%u",
