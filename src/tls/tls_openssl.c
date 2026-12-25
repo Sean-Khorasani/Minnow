@@ -40,8 +40,12 @@
 #include <unistd.h>
 
 #include <openssl/bio.h>
+#include <openssl/opensslv.h>
 #if OPENSSL_VERSION_NUMBER >= 0x30500000L
 #include <openssl/core_dispatch.h>
+#endif
+#if OPENSSL_VERSION_MAJOR >= 4 && !defined(OPENSSL_NO_ECH)
+#include <openssl/ech.h>
 #endif
 #include <openssl/err.h>
 #include <openssl/opensslv.h>
@@ -112,6 +116,9 @@ struct MfTlsContext {
     int ticket_ready;
     int tickets_enabled;
     int early_data;
+#if OPENSSL_VERSION_MAJOR >= 4 && !defined(OPENSSL_NO_ECH)
+    OSSL_ECHSTORE *ech_store;
+#endif
     unsigned char *alpn_wire;   /* length-prefixed ALPN list (owned) */
     size_t alpn_wire_len;
     unsigned char *ocsp_der;    /* DER OCSP response (owned) */
@@ -469,6 +476,11 @@ const MfTlsCapability *mf_tls_context_create(MfTlsContext **ctx_out,
     cap.early_data = 1;
 #else
     cap.early_data = 0;
+#endif
+#if OPENSSL_VERSION_MAJOR >= 4 && !defined(OPENSSL_NO_ECH)
+    cap.ech = 1;
+#else
+    cap.ech = 0;
 #endif
 #if OPENSSL_VERSION_MAJOR >= 4
     {
@@ -922,6 +934,66 @@ int mf_tls_context_set_early_data(MfTlsContext *ctx, int enabled) {
 #endif
 }
 
+int mf_tls_context_add_ech(MfTlsContext *ctx, const char *path,
+                           char *error, size_t error_len) {
+    if (!ctx || !path || !ctx->ssl_ctx) {
+        if (error && error_len) snprintf(error, error_len, "invalid ECH arguments");
+        return -1;
+    }
+#if OPENSSL_VERSION_MAJOR >= 4 && !defined(OPENSSL_NO_ECH)
+    {
+        BIO *in = NULL;
+        int ok = 0, nkeys = 0;
+        if (!ctx->ech_store)
+            ctx->ech_store = OSSL_ECHSTORE_new(NULL, NULL);
+        if (!ctx->ech_store) {
+            if (error && error_len) snprintf(error, error_len, "ECH store allocation failed");
+            return -1;
+        }
+        in = BIO_new_file(path, "r");
+        if (in) {
+            if (OSSL_ECHSTORE_read_pem(ctx->ech_store, in,
+                                       OSSL_ECH_FOR_RETRY) == 1) {
+                ok = 1;
+            } else {
+                ERR_clear_error();
+                BIO_free(in);
+                in = BIO_new_file(path, "r");
+                if (in &&
+                    OSSL_ECHSTORE_read_echconfiglist(ctx->ech_store, in) == 1)
+                    ok = 1;
+            }
+            BIO_free(in);
+        }
+        if (!ok) {
+            if (error && error_len)
+                snprintf(error, error_len,
+                         "failed to read ECH PEM/ECHConfigList file '%s'",
+                         path);
+            return -1;
+        }
+        if (OSSL_ECHSTORE_num_keys(ctx->ech_store, &nkeys) != 1 || nkeys <= 0) {
+            if (error && error_len)
+                snprintf(error, error_len,
+                         "ECH file '%s' contains no private key", path);
+            return -1;
+        }
+        if (SSL_CTX_set1_echstore(ctx->ssl_ctx, ctx->ech_store) != 1) {
+            if (error && error_len)
+                snprintf(error, error_len, "SSL_CTX_set1_echstore failed");
+            return -1;
+        }
+        return 0;
+    }
+#else
+    (void)path;
+    if (error && error_len)
+        snprintf(error, error_len, "ECH is not supported by this OpenSSL build");
+    return -1;
+#endif
+}
+
+
 
 #if OPENSSL_VERSION_MAJOR >= 4
 /* Compress one CERT_PKEY slot with our own zlib compressor (src/deflate.c) and
@@ -1130,6 +1202,9 @@ void mf_tls_context_destroy(MfTlsContext *ctx) {
     free(ctx->alpn_wire);
     free(ctx->ocsp_der);
     if (ctx->crl) X509_CRL_free(ctx->crl);
+#if OPENSSL_VERSION_MAJOR >= 4 && !defined(OPENSSL_NO_ECH)
+    if (ctx->ech_store) OSSL_ECHSTORE_free(ctx->ech_store);
+#endif
     if (ctx->ssl_ctx) SSL_CTX_free(ctx->ssl_ctx);
     if (ctx->bio_meth) BIO_meth_free(ctx->bio_meth);
     free(ctx);
