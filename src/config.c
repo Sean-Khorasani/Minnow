@@ -67,7 +67,12 @@ static void site_defaults(Site *site) {
 }
 
 void config_defaults(Config *cfg) {
-    memset(cfg, 0, sizeof(*cfg));
+    /* Only touch the scalar header and the active default site.  Config's
+     * inline sites[] array is ~6.8 MiB; zeroing/initializing unused slots
+     * would fault those pages into RSS in every worker (and on every
+     * reload).  Callers provide zeroed storage (global BSS or anonymous
+     * mmap); config_load fills added sites by copying sites[0]. */
+    memset(cfg, 0, offsetof(Config, sites));
     cfg->workers = 1;
     cfg->max_connections = 1024;
     cfg->admin_listen = 1; /* runtime control on by default */
