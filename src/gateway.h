@@ -20,7 +20,7 @@
  * Rate limiting uses an integer milli-token bucket per worker process
  * (capacity = limit, refill = limit tokens per window seconds). */
 
-#define MF_GW_RATE_ENTRIES 256
+#define MF_GW_RATE_ENTRIES 1024
 
 typedef struct {
     int used;
