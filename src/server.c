@@ -9685,6 +9685,32 @@ static int write_pid_file(const char *path) {
     return n == len ? 0 : -1;
 }
 
+static int cache_global_init(void) {
+    unsigned s;
+    if (caches) return 0;
+    caches = calloc(cfg.site_count, sizeof(Cache));
+    if (!caches) {
+        fprintf(stderr, "cache allocation failed\n");
+        return -1;
+    }
+    for (s = 0; s < cfg.site_count; s++) {
+        if (cache_init(&caches[s], &cfg.sites[s])) {
+            fprintf(stderr, "cache allocation failed\n");
+            return -1;
+        }
+    }
+    /* Multi-worker startup: preload the docroot into the master's cache so
+     * forked workers inherit cached body/header pages copy-on-write. Skip
+     * when workers drop uid/gid or chroot (the master must not read files the
+     * worker would be unable to access). */
+    if (cfg.workers > 1 && !cfg.chroot_dir[0] &&
+        !cfg.run_user[0] && !cfg.run_group[0]) {
+        for (s = 0; s < cfg.site_count; s++)
+            (void)cache_preload(&caches[s], &cfg.sites[s]);
+    }
+    return 0;
+}
+
 static pid_t spawn_worker(void) {
     pid_t master = getpid();
     pid_t pid = fork();
@@ -9703,6 +9729,7 @@ static pid_t spawn_worker(void) {
 static int run_master(void) {
     pid_t children[MF_CTL_MAX_WORKERS];
     unsigned nchildren = 0, i;
+    if (cache_global_init() != 0) return 1;
     /* Bind listening sockets once in the master and share them with every
      * worker (inherited descriptors). Workers register the same fds with
      * EPOLLEXCLUSIVE, and tools that stop a listener by port also find the
@@ -9877,19 +9904,7 @@ static void worker_loop(void) {
 #endif
         }
     }
-    caches = calloc(cfg.site_count, sizeof(Cache));
-    if (!caches) {
-        fprintf(stderr, "cache allocation failed\n");
-        exit(1);
-    }
-    {
-        unsigned s;
-        for (s = 0; s < cfg.site_count; s++)
-            if (cache_init(&caches[s], &cfg.sites[s])) {
-                fprintf(stderr, "cache allocation failed\n");
-                exit(1);
-            }
-    }
+    if (cache_global_init() != 0) exit(1);
     {
         struct sockaddr_storage addr;
         socklen_t len = sizeof(addr);
