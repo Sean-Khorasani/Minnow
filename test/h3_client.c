@@ -180,6 +180,53 @@ static SSL *request_start(SSL *conn, const char *method, const char *path,
     return request_send(conn, method, path, extra, nextra, body, body_len, 1);
 }
 
+/* Request with a body and a trailing HEADERS section (request trailers). */
+static SSL *request_send_trailers(SSL *conn, const char *method,
+                                  const char *path,
+                                  const unsigned char *body, size_t body_len,
+                                  const char *tname, const char *tval) {
+    SSL *req = SSL_new_stream(conn, 0);
+    HpackField f[8];
+    size_t nf = 0;
+    QpackEncoder qe;
+    Buffer sec = {0}, out = {0};
+    int bad = 0;
+    char clbuf[32];
+    if (!req) return NULL;
+    f[nf++] = (HpackField){ ":method", 7, method, strlen(method), 0 };
+    f[nf++] = (HpackField){ ":scheme", 7, "https", 5, 0 };
+    f[nf++] = (HpackField){ ":authority", 10, "alpha.local", 11, 0 };
+    f[nf++] = (HpackField){ ":path", 5, path, strlen(path), 0 };
+    snprintf(clbuf, sizeof(clbuf), "%zu", body_len);
+    f[nf++] = (HpackField){ "content-length", 14, clbuf, strlen(clbuf), 0 };
+    qpack_encoder_init(&qe);
+    if (qpack_encode_section(&qe, &sec, f, nf, 1) != 0 ||
+        h3_frame_encode(&out, H3_FRAME_HEADERS,
+                        (const unsigned char *)sec.data, sec.len) != 0)
+        bad = 1;
+    if (!bad && body_len &&
+        h3_frame_encode(&out, H3_FRAME_DATA, body, body_len) != 0)
+        bad = 1;
+    if (!bad) {
+        HpackField tr[1];
+        Buffer ts = {0};
+        tr[0] = (HpackField){ tname, strlen(tname), tval, strlen(tval), 0 };
+        if (qpack_encode_section(&qe, &ts, tr, 1, 1) != 0 ||
+            h3_frame_encode(&out, H3_FRAME_HEADERS,
+                            (const unsigned char *)ts.data, ts.len) != 0)
+            bad = 1;
+        buffer_free(&ts);
+    }
+    qpack_encoder_destroy(&qe);
+    if (!bad && write_all(req, (const unsigned char *)out.data, out.len) != 0)
+        bad = 1;
+    if (!bad && !SSL_stream_conclude(req, 0)) bad = 1;
+    buffer_free(&sec);
+    buffer_free(&out);
+    if (bad) { SSL_free(req); return NULL; }
+    return req;
+}
+
 static int request_finish(SSL *conn, SSL *req, Resp *out) {
     Buffer raw = {0};
     int eof = 0;
@@ -539,6 +586,196 @@ int main(int argc, char **argv) {
         if (q2) SSL_free(q2);
         resp_free(&a);
         resp_free(&b);
+    }
+
+    /* Proxy route over HTTP/3: GET, POST + request trailers, status pass
+     * through, and a >256 KiB streamed response. */
+    {
+        req = request_start(conn, "GET", "/node/echo", NULL, 0, NULL, 0);
+        int ok = req && request_finish(conn, req, &r) == 0 && r.status == 200 &&
+                 resp_body_has(&r, "\"addr\":\"127.0.0.1\"") &&
+                 resp_body_has(&r, "\"url\":\"/node/echo\"");
+        check(ok, "h3-proxy-get");
+        if (req) SSL_free(req);
+        resp_free(&r);
+
+        {
+            const unsigned char pb[] = "h3-proxy-body-data";
+            req = request_send_trailers(conn, "POST", "/node/echo", pb,
+                                        sizeof(pb) - 1, "x-h3-trailer",
+                                        "trailer-ok");
+            ok = req && request_finish(conn, req, &r) == 0 && r.status == 200 &&
+                 resp_body_has(&r, "\"body\":\"h3-proxy-body-data\"") &&
+                 resp_body_has(&r, "\"x-h3-trailer\":\"trailer-ok\"");
+            check(ok, "h3-proxy-post-trailers");
+            if (req) SSL_free(req);
+            resp_free(&r);
+        }
+
+        req = request_start(conn, "GET", "/node/status/404", NULL, 0, NULL, 0);
+        ok = req && request_finish(conn, req, &r) == 0 && r.status == 404 &&
+             resp_body_has(&r, "status 404");
+        check(ok, "h3-proxy-status-passthrough");
+        if (req) SSL_free(req);
+        resp_free(&r);
+
+        req = request_start(conn, "GET", "/node/big", NULL, 0, NULL, 0);
+        ok = req && request_finish(conn, req, &r) == 0 && r.status == 200 &&
+             r.blen == 512u * 1024u;
+        if (ok) {
+            for (size_t i = 0; i < r.blen; i++)
+                if (r.body[i] != 0x5a) { ok = 0; break; }
+        }
+        check(ok, "h3-proxy-streamed-large");
+        if (req) SSL_free(req);
+        resp_free(&r);
+
+        req = request_start(conn, "GET", "/down/x", NULL, 0, NULL, 0);
+        ok = req && request_finish(conn, req, &r) == 0 && r.status == 502;
+        check(ok, "h3-proxy-backend-down-502");
+        if (req) SSL_free(req);
+        resp_free(&r);
+    }
+
+    /* FastCGI route over HTTP/3: GET, POST body echo, streamed large body. */
+    {
+        req = request_start(conn, "GET", "/php/demo?x=1", NULL, 0, NULL, 0);
+        int ok = req && request_finish(conn, req, &r) == 0 && r.status == 200 &&
+                 resp_body_has(&r, "fcgi-responder ok") &&
+                 resp_body_has(&r, "script=/php/demo");
+        check(ok, "h3-fastcgi-get");
+        if (req) SSL_free(req);
+        resp_free(&r);
+
+        {
+            const unsigned char fb[] = "fastcgi-h3-body";
+            req = request_start(conn, "POST", "/php/post", NULL, 0, fb,
+                                sizeof(fb) - 1);
+            ok = req && request_finish(conn, req, &r) == 0 && r.status == 200 &&
+                 resp_body_has(&r, "body_len=15") &&
+                 resp_body_has(&r, "body=fastcgi-h3-body");
+            check(ok, "h3-fastcgi-post-body");
+            if (req) SSL_free(req);
+            resp_free(&r);
+        }
+
+        req = request_start(conn, "GET", "/php/?mode=bigcl", NULL, 0, NULL, 0);
+        ok = req && request_finish(conn, req, &r) == 0 && r.status == 200 &&
+             r.blen == 600u * 1024u;
+        if (ok) {
+            for (size_t i = 0; i < r.blen; i++)
+                if (r.body[i] != "0123456789abcdef"[i % 16]) { ok = 0; break; }
+        }
+        check(ok, "h3-fastcgi-streamed-large");
+        if (req) SSL_free(req);
+        resp_free(&r);
+    }
+
+    /* RFC 9220 WebSocket extended CONNECT over HTTP/3: server opens the ws
+     * backend tunnel and relays DATA frame payloads both ways. */
+    {
+        Extra proto[] = { { ":protocol", "websocket" } };
+        SSL *ws = request_send(conn, "CONNECT", "/ws", proto, 1, NULL, 0, 0);
+        Resp wr;
+        Buffer raw = {0};
+        int got = 0;
+        memset(&wr, 0, sizeof(wr));
+        if (ws) {
+            for (int i = 0; i < 4000 && !got; i++) {
+                unsigned char tmp[4096];
+                size_t n = 0;
+                int rr = SSL_read_ex(ws, tmp, sizeof(tmp), &n);
+                if (rr == 1) {
+                    buffer_append(&raw, tmp, n);
+                    while (raw.len) {
+                        H3Frame fr;
+                        size_t consumed = 0;
+                        if (h3_frame_decode((const unsigned char *)raw.data,
+                                            raw.len, &fr, &consumed) == 0) {
+                            if (fr.type == H3_FRAME_HEADERS) {
+                                QpackDecoder qd;
+                                qpack_decoder_init(&qd, 0);
+                                if (qpack_decoder_decode_section(&qd, fr.payload,
+                                        fr.payload_len, wr.hdrs, 48, &wr.nh,
+                                        65536, NULL) == 0) {
+                                    for (size_t j = 0; j < wr.nh; j++)
+                                        if (!strcmp(wr.hdrs[j].name, ":status"))
+                                            wr.status = atoi(wr.hdrs[j].value);
+                                    got = 1;
+                                }
+                                qpack_decoder_destroy(&qd);
+                            }
+                            if (consumed <= raw.len) {
+                                memmove(raw.data, raw.data + consumed,
+                                        raw.len - consumed);
+                                raw.len -= consumed;
+                                if (raw.data) raw.data[raw.len] = 0;
+                            } else break;
+                            if (got) break;
+                        } else break;
+                    }
+                    continue;
+                }
+                int ec = SSL_get_error(ws, rr);
+                if (ec != SSL_ERROR_WANT_READ && ec != SSL_ERROR_WANT_WRITE)
+                    break;
+                SSL_handle_events(conn);
+                usleep(500);
+            }
+        }
+        check(got && wr.status == 200, "h3-ws-connect-200");
+        resp_free(&wr);
+        if (ws) {
+            Buffer out = {0};
+            const char *msg = "ws-over-h3-echo";
+            int ok = h3_frame_encode(&out, H3_FRAME_DATA,
+                                     (const unsigned char *)msg,
+                                     strlen(msg)) == 0 &&
+                     write_all(ws, (const unsigned char *)out.data,
+                               out.len) == 0;
+            int seen = 0;
+            buffer_free(&out);
+            if (ok) raw.len = 0;
+            for (int i = 0; i < 5000 && ok && !seen; i++) {
+                unsigned char tmp[1024];
+                size_t n = 0;
+                int rr = SSL_read_ex(ws, tmp, sizeof(tmp), &n);
+                if (rr == 1) {
+                    size_t pos = 0;
+                    if (buffer_append(&raw, tmp, n) != 0) { ok = 0; break; }
+                    while (pos < raw.len) {
+                        H3Frame fr;
+                        size_t consumed = 0;
+                        if (h3_frame_decode(
+                                (const unsigned char *)raw.data + pos,
+                                raw.len - pos, &fr, &consumed) != 0)
+                            break;
+                        if (fr.type == H3_FRAME_DATA && fr.payload_len == 15 &&
+                            memcmp(fr.payload, "ws-over-h3-echo", 15) == 0)
+                            seen = 1;
+                        pos += consumed;
+                    }
+                    if (pos) {
+                        size_t left = raw.len - pos;
+                        if (left) memmove(raw.data, raw.data + pos, left);
+                        raw.len = left;
+                    }
+                    continue;
+                }
+                int ec = SSL_get_error(ws, rr);
+                if (ec != SSL_ERROR_WANT_READ && ec != SSL_ERROR_WANT_WRITE)
+                    break;
+                SSL_handle_events(conn);
+                usleep(1000);
+            }
+            check(ok && seen, "h3-ws-data-echo");
+            buffer_free(&raw);
+            SSL_stream_conclude(ws, 0);
+            SSL_free(ws);
+        } else {
+            buffer_free(&raw);
+            check(0, "h3-ws-data-echo");
+        }
     }
 
     /* WebTransport over HTTP/3: extended CONNECT, WT bidi stream echo,
