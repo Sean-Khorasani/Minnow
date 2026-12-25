@@ -1,0 +1,1103 @@
+/* HTTP/3 (RFC 9114) and QPACK integration.
+ *
+ * The connection object is transport-agnostic: callers feed stream bytes in
+ * arbitrary STREAM-frame order via h3_conn_on_stream() and provide a
+ * send_stream callback for responses and server unidirectional streams.
+ * Server control streams (control + QPACK encoder/decoder) are emitted by
+ * h3_conn_start() once 1-RTT keys are available.
+ */
+#include "http3.h"
+
+#include <limits.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define H3_MAX_STREAMS      64
+#define H3_MAX_HEADERS      64
+#define H3_FIELD_SECTION_MAX (64u * 1024u)
+#define H3_STREAM_RX_MAX    (256u * 1024u)
+#define H3_OOO_MAX_CHUNKS   32
+#define H3_OOO_MAX_BYTES    (256u * 1024u)
+#define H3_REQ_BODY_MAX     (1024u * 1024u)
+
+/* ---------- QUIC variable-length integers (RFC 9000 §16) ---------- */
+
+size_t h3_varint_len(uint64_t value) {
+    if (value < 64) return 1;
+    if (value < 16384) return 2;
+    if (value < 1073741824ULL) return 4;
+    if (value < ((uint64_t)1 << 62)) return 8;
+    return 0;
+}
+
+int h3_varint_encode(uint8_t *out, size_t cap, uint64_t value) {
+    size_t n = h3_varint_len(value);
+    size_t i;
+    if (!out || n == 0 || cap < n) return -1;
+    if (n == 1) {
+        out[0] = (uint8_t)value;
+    } else if (n == 2) {
+        out[0] = (uint8_t)(0x40u | (value >> 8));
+        out[1] = (uint8_t)value;
+    } else if (n == 4) {
+        out[0] = (uint8_t)(0x80u | (value >> 24));
+        out[1] = (uint8_t)(value >> 16);
+        out[2] = (uint8_t)(value >> 8);
+        out[3] = (uint8_t)value;
+    } else {
+        out[0] = (uint8_t)(0xc0u | (value >> 56));
+        for (i = 1; i < 8; i++) out[i] = (uint8_t)(value >> ((7 - i) * 8));
+    }
+    return (int)n;
+}
+
+int h3_varint_decode(const uint8_t *buf, size_t len, uint64_t *value,
+                     size_t *consumed) {
+    unsigned prefix;
+    size_t n, i;
+    uint64_t v;
+    if (!buf || !value || !consumed || len == 0) return 1;
+    prefix = (unsigned)(buf[0] >> 6);
+    n = (size_t)1 << prefix;
+    if (len < n) return 1;
+    v = (uint64_t)(buf[0] & 0x3fu);
+    for (i = 1; i < n; i++) v = (v << 8) | buf[i];
+    *value = v;
+    *consumed = n;
+    return 0;
+}
+
+/* ---------- frames ---------- */
+
+int h3_frame_decode(const uint8_t *buf, size_t len, H3Frame *out,
+                    size_t *consumed) {
+    uint64_t type = 0, plen = 0;
+    size_t ct = 0, cl = 0, hdr;
+    int r;
+    if (!buf || !out || !consumed) return -1;
+    r = h3_varint_decode(buf, len, &type, &ct);
+    if (r == 1) return 1;
+    if (r < 0) return -1;
+    r = h3_varint_decode(buf + ct, len - ct, &plen, &cl);
+    if (r == 1) return 1;
+    if (r < 0) return -1;
+    hdr = ct + cl;
+    if (plen > (uint64_t)(len - hdr)) return 1;
+    out->type = type;
+    out->payload = buf + hdr;
+    out->payload_len = (size_t)plen;
+    *consumed = hdr + (size_t)plen;
+    return 0;
+}
+
+int h3_frame_encode(Buffer *out, uint64_t type,
+                    const uint8_t *payload, size_t payload_len) {
+    uint8_t hdr[16];
+    int nt, nl;
+    if (!out || (!payload && payload_len)) return -1;
+    if (payload_len > ((uint64_t)1 << 62) - 1) return -1;
+    nt = h3_varint_encode(hdr, sizeof(hdr), type);
+    if (nt < 0) return -1;
+    nl = h3_varint_encode(hdr + nt, sizeof(hdr) - (size_t)nt,
+                          (uint64_t)payload_len);
+    if (nl < 0) return -1;
+    if (buffer_append(out, hdr, (size_t)nt + (size_t)nl) != 0) return -1;
+    if (payload_len && buffer_append(out, payload, payload_len) != 0)
+        return -1;
+    return 0;
+}
+
+/* ---------- SETTINGS ---------- */
+
+void h3_settings_defaults(H3Settings *s) {
+    if (!s) return;
+    memset(s, 0, sizeof(*s));
+}
+
+static int h3_put_setting(Buffer *payload, uint64_t id, uint64_t value) {
+    uint8_t buf[16];
+    int n = h3_varint_encode(buf, sizeof(buf), id);
+    if (n < 0) return -1;
+    if (buffer_append(payload, buf, (size_t)n) != 0) return -1;
+    n = h3_varint_encode(buf, sizeof(buf), value);
+    if (n < 0) return -1;
+    return buffer_append(payload, buf, (size_t)n);
+}
+
+int h3_settings_encode_frame(Buffer *out, const H3Settings *s) {
+    Buffer payload = {0};
+    int r;
+    if (!out || !s) return -1;
+    if (h3_put_setting(&payload, H3_SETTINGS_QPACK_MAX_TABLE_CAPACITY,
+                       s->qpack_max_table_capacity) != 0 ||
+        h3_put_setting(&payload, H3_SETTINGS_QPACK_BLOCKED_STREAMS,
+                       s->qpack_blocked_streams) != 0)
+        goto fail;
+    if (s->has_max_field_section_size &&
+        h3_put_setting(&payload, H3_SETTINGS_MAX_FIELD_SECTION_SIZE,
+                       s->max_field_section_size) != 0)
+        goto fail;
+    if (s->enable_connect_protocol &&
+        h3_put_setting(&payload, H3_SETTINGS_ENABLE_CONNECT_PROTOCOL,
+                       s->enable_connect_protocol) != 0)
+        goto fail;
+    if (s->h3_datagram &&
+        h3_put_setting(&payload, H3_SETTINGS_H3_DATAGRAM,
+                       s->h3_datagram) != 0)
+        goto fail;
+    if (s->enable_webtransport &&
+        h3_put_setting(&payload, H3_SETTINGS_ENABLE_WEBTRANSPORT,
+                       s->enable_webtransport) != 0)
+        goto fail;
+    /* RFC 9114 §7.2.4.1: include at least one reserved ("grease") setting. */
+    if (h3_put_setting(&payload, 0x21u, 0) != 0) goto fail;
+    r = h3_frame_encode(out, H3_FRAME_SETTINGS, (const uint8_t *)payload.data, payload.len);
+    buffer_free(&payload);
+    return r;
+fail:
+    buffer_free(&payload);
+    return -1;
+}
+
+uint64_t h3_settings_parse(const uint8_t *payload, size_t len,
+                           H3Settings *out) {
+    H3Settings s;
+    size_t pos = 0;
+    uint64_t seen[64];
+    size_t nseen = 0;
+    if (!out || (!payload && len)) return H3_ERR_FRAME_ERROR;
+    h3_settings_defaults(&s);
+    while (pos < len) {
+        uint64_t id = 0, val = 0;
+        size_t ct = 0, cv = 0;
+        size_t i;
+        int dup = 0;
+        if (h3_varint_decode(payload + pos, len - pos, &id, &ct) != 0)
+            return H3_ERR_FRAME_ERROR;
+        pos += ct;
+        if (h3_varint_decode(payload + pos, len - pos, &val, &cv) != 0)
+            return H3_ERR_FRAME_ERROR;
+        pos += cv;
+        for (i = 0; i < nseen; i++)
+            if (seen[i] == id) { dup = 1; break; }
+        if (dup) return H3_ERR_SETTINGS_ERROR;
+        if (nseen >= sizeof(seen) / sizeof(seen[0])) return H3_ERR_SETTINGS_ERROR;
+        seen[nseen++] = id;
+        switch (id) {
+        case H3_SETTINGS_QPACK_MAX_TABLE_CAPACITY:
+            s.qpack_max_table_capacity = val;
+            break;
+        case H3_SETTINGS_QPACK_BLOCKED_STREAMS:
+            s.qpack_blocked_streams = val;
+            break;
+        case H3_SETTINGS_MAX_FIELD_SECTION_SIZE:
+            s.max_field_section_size = val;
+            s.has_max_field_section_size = 1;
+            break;
+        case H3_SETTINGS_ENABLE_CONNECT_PROTOCOL:
+            if (val > 1) return H3_ERR_SETTINGS_ERROR;
+            s.enable_connect_protocol = val;
+            break;
+        case H3_SETTINGS_H3_DATAGRAM:
+            if (val > 1) return H3_ERR_SETTINGS_ERROR;
+            s.h3_datagram = val;
+            break;
+        case H3_SETTINGS_ENABLE_WEBTRANSPORT:
+            if (val > 1) return H3_ERR_SETTINGS_ERROR;
+            s.enable_webtransport = val;
+            break;
+        /* HTTP/2 settings without HTTP/3 equivalents (RFC 9114 §7.2.4.1). */
+        case 0x02: case 0x03: case 0x04: case 0x05:
+            return H3_ERR_SETTINGS_ERROR;
+        default:
+            /* Unknown/reserved settings are ignored. */
+            break;
+        }
+    }
+    *out = s;
+    return 0;
+}
+
+/* ---------- connection / streams ---------- */
+
+typedef struct {
+    uint64_t off;
+    size_t len;
+    uint8_t *data;
+} H3Chunk;
+
+enum {
+    H3_KIND_UNI_UNKNOWN = 0,
+    H3_KIND_CONTROL = 1,
+    H3_KIND_QPACK_ENC = 2,
+    H3_KIND_QPACK_DEC = 3,
+    H3_KIND_REQUEST = 6,
+    H3_KIND_IGNORE = 7
+};
+
+typedef struct {
+    int in_use;
+    uint64_t id;
+    int is_uni;
+    int kind;
+    int kind_done;
+    int finished;
+    int has_fin;
+    uint64_t fin_size;
+    uint64_t in_off;
+    Buffer in;
+    H3Chunk *ooo;
+    size_t ooo_count;
+    size_t ooo_cap;
+    size_t ooo_bytes;
+    int got_settings;
+    int req_headers_done;
+    int req_trailers_done;
+    int req_served;
+    HHeader *req_headers;
+    size_t req_header_count;
+    const char *method;
+    size_t method_len;
+    const char *scheme;
+    size_t scheme_len;
+    const char *authority;
+    size_t authority_len;
+    const char *path;
+    size_t path_len;
+    int has_content_length;
+    uint64_t content_length;
+    Buffer req_body;
+} H3Stream;
+
+struct H3Conn {
+    H3Callbacks cb;
+    H3Settings local;
+    H3Settings peer;
+    int peer_settings_received;
+    QpackDecoder qdec;
+    QpackEncoder qenc;
+    uint64_t error;
+    int started;
+    uint64_t ctrl_id;
+    uint64_t qenc_id;
+    uint64_t qdec_id;
+    int seen_client_control;
+    int seen_client_qenc;
+    int seen_client_qdec;
+    int has_max_push_id;
+    uint64_t max_push_id;
+    H3Stream streams[H3_MAX_STREAMS];
+};
+
+static uint64_t h3_fail(H3Conn *h3, uint64_t code) {
+    if (!h3->error) h3->error = code;
+    return h3->error;
+}
+
+static uint64_t h3_send(H3Conn *h3, uint64_t id, const uint8_t *data,
+                        size_t len, int fin) {
+    if (h3->error) return h3->error;
+    if (!h3->cb.send_stream) return h3_fail(h3, H3_ERR_INTERNAL_ERROR);
+    if (h3->cb.send_stream(h3->cb.arg, id, data, len, fin) != 0)
+        return h3_fail(h3, H3_ERR_INTERNAL_ERROR);
+    return 0;
+}
+
+H3Conn *h3_conn_new(const H3Callbacks *cb, const H3Settings *local_settings) {
+    H3Conn *h3;
+    if (!cb) return NULL;
+    h3 = calloc(1, sizeof(*h3));
+    if (!h3) return NULL;
+    h3->cb = *cb;
+    if (local_settings) h3->local = *local_settings;
+    else h3_settings_defaults(&h3->local);
+    h3_settings_defaults(&h3->peer);
+    qpack_decoder_init(&h3->qdec, (size_t)h3->local.qpack_max_table_capacity);
+    qpack_encoder_init(&h3->qenc);
+    return h3;
+}
+
+void h3_conn_destroy(H3Conn *h3) {
+    size_t i, j;
+    if (!h3) return;
+    for (i = 0; i < H3_MAX_STREAMS; i++) {
+        H3Stream *st = &h3->streams[i];
+        if (!st->in_use) continue;
+        buffer_free(&st->in);
+        buffer_free(&st->req_body);
+        for (j = 0; j < st->ooo_count; j++) free(st->ooo[j].data);
+        free(st->ooo);
+        if (st->req_headers) {
+            hpack_headers_free(st->req_headers, st->req_header_count);
+            free(st->req_headers);
+        }
+    }
+    qpack_decoder_destroy(&h3->qdec);
+    qpack_encoder_destroy(&h3->qenc);
+    free(h3);
+}
+
+uint64_t h3_conn_start(H3Conn *h3) {
+    Buffer ctrl = {0}, settings = {0};
+    uint8_t b;
+    uint64_t rc;
+    if (!h3) return H3_ERR_INTERNAL_ERROR;
+    if (h3->error) return h3->error;
+    if (h3->started) return 0;
+    h3->ctrl_id = 3;
+    h3->qenc_id = 7;
+    h3->qdec_id = 11;
+    if (h3_settings_encode_frame(&settings, &h3->local) != 0) {
+        buffer_free(&settings);
+        return h3_fail(h3, H3_ERR_INTERNAL_ERROR);
+    }
+    b = H3_STREAM_CONTROL;
+    if (buffer_append(&ctrl, &b, 1) != 0 ||
+        buffer_append(&ctrl, settings.data, settings.len) != 0) {
+        buffer_free(&settings);
+        buffer_free(&ctrl);
+        return h3_fail(h3, H3_ERR_INTERNAL_ERROR);
+    }
+    buffer_free(&settings);
+    rc = h3_send(h3, h3->ctrl_id, (const uint8_t *)ctrl.data, ctrl.len, 0);
+    buffer_free(&ctrl);
+    if (rc) return rc;
+    b = H3_STREAM_QPACK_ENCODER;
+    rc = h3_send(h3, h3->qenc_id, &b, 1, 0);
+    if (rc) return rc;
+    b = H3_STREAM_QPACK_DECODER;
+    rc = h3_send(h3, h3->qdec_id, &b, 1, 0);
+    if (rc) return rc;
+    h3->started = 1;
+    return 0;
+}
+
+static H3Stream *h3_find_stream(H3Conn *h3, uint64_t id) {
+    size_t i;
+    for (i = 0; i < H3_MAX_STREAMS; i++)
+        if (h3->streams[i].in_use && h3->streams[i].id == id)
+            return &h3->streams[i];
+    return NULL;
+}
+
+static H3Stream *h3_get_stream(H3Conn *h3, uint64_t id, int is_uni) {
+    H3Stream *st = h3_find_stream(h3, id);
+    size_t i;
+    if (st) return st;
+    for (i = 0; i < H3_MAX_STREAMS; i++) {
+        if (!h3->streams[i].in_use) {
+            st = &h3->streams[i];
+            memset(st, 0, sizeof(*st));
+            st->in_use = 1;
+            st->id = id;
+            st->is_uni = is_uni;
+            st->kind = is_uni ? H3_KIND_UNI_UNKNOWN : H3_KIND_REQUEST;
+            return st;
+        }
+    }
+    return NULL;
+}
+
+static void h3_stream_consume(H3Stream *st, size_t n) {
+    if (n == 0) return;
+    if (n > st->in.len) n = st->in.len;
+    st->in_off += n;
+    if (n < st->in.len)
+        memmove(st->in.data, st->in.data + n, st->in.len - n);
+    st->in.len -= n;
+}
+
+/* Add stream bytes, handling overlap/duplicates and out-of-order chunks. */
+static uint64_t h3_stream_add_data(H3Conn *h3, H3Stream *st, uint64_t off,
+                                   const uint8_t *data, size_t len) {
+    uint64_t expected = st->in_off + st->in.len;
+    (void)h3;
+    if (len == 0) return 0;
+    if (off > UINT64_MAX - len) return H3_ERR_FRAME_ERROR;
+    if (st->has_fin && off + len > st->fin_size)
+        return H3_ERR_GENERAL_PROTOCOL_ERROR;
+    if (off + len <= expected) return 0; /* duplicate */
+    if (off < expected) {
+        size_t skip = (size_t)(expected - off);
+        data += skip;
+        len -= skip;
+        off = expected;
+    }
+    /* Trim any prefix already covered by an out-of-order chunk. */
+    for (;;) {
+        size_t i;
+        int covered = 0;
+        if (len == 0) return 0;
+        for (i = 0; i < st->ooo_count; i++) {
+            H3Chunk *c = &st->ooo[i];
+            uint64_t cend = c->off + c->len;
+            if (off >= c->off && off < cend) {
+                size_t skip = (size_t)(cend - off);
+                if (skip >= len) return 0;
+                data += skip;
+                len -= skip;
+                off += skip;
+                covered = 1;
+                break;
+            }
+        }
+        if (!covered) break;
+    }
+    if (off == expected) {
+        if (st->in.len > H3_STREAM_RX_MAX - len)
+            return H3_ERR_EXCESSIVE_LOAD;
+        if (buffer_append(&st->in, data, len) != 0)
+            return H3_ERR_INTERNAL_ERROR;
+        expected += len;
+        while (st->ooo_count) {
+            H3Chunk *c = &st->ooo[0];
+            uint64_t cend = c->off + c->len;
+            if (c->off > expected) break;
+            if (cend > expected) {
+                size_t skip = (size_t)(expected - c->off);
+                size_t add = c->len - skip;
+                if (st->in.len > H3_STREAM_RX_MAX - add)
+                    return H3_ERR_EXCESSIVE_LOAD;
+                if (buffer_append(&st->in, c->data + skip, add) != 0)
+                    return H3_ERR_INTERNAL_ERROR;
+                expected += add;
+            }
+            st->ooo_bytes -= c->len;
+            free(c->data);
+            if (st->ooo_count > 1)
+                memmove(st->ooo, st->ooo + 1,
+                        (st->ooo_count - 1) * sizeof(*st->ooo));
+            st->ooo_count--;
+        }
+        return 0;
+    }
+    /* off > expected: buffer out of order */
+    if (st->ooo_count >= H3_OOO_MAX_CHUNKS ||
+        st->ooo_bytes > H3_OOO_MAX_BYTES - len)
+        return H3_ERR_EXCESSIVE_LOAD;
+    {
+        size_t idx = 0;
+        H3Chunk *ch;
+        uint8_t *copy = malloc(len);
+        if (!copy) return H3_ERR_INTERNAL_ERROR;
+        memcpy(copy, data, len);
+        while (idx < st->ooo_count && st->ooo[idx].off < off) idx++;
+        if (st->ooo_count == st->ooo_cap) {
+            size_t newcap = st->ooo_cap ? st->ooo_cap * 2 : 4;
+            H3Chunk *ne = realloc(st->ooo, newcap * sizeof(*ne));
+            if (!ne) { free(copy); return H3_ERR_INTERNAL_ERROR; }
+            st->ooo = ne;
+            st->ooo_cap = newcap;
+        }
+        if (idx < st->ooo_count)
+            memmove(st->ooo + idx + 1, st->ooo + idx,
+                    (st->ooo_count - idx) * sizeof(*st->ooo));
+        ch = &st->ooo[idx];
+        ch->off = off;
+        ch->len = len;
+        ch->data = copy;
+        st->ooo_count++;
+        st->ooo_bytes += len;
+    }
+    return 0;
+}
+
+/* ---------- request header helpers ---------- */
+
+static int h3_name_eq(const HHeader *h, const char *name) {
+    size_t n = strlen(name);
+    return h->name_len == n && memcmp(h->name, name, n) == 0;
+}
+
+static int h3_field_char_ok(unsigned char c) {
+    if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) return 1;
+    switch (c) {
+    case '!': case '#': case '$': case '%': case '&': case '\'':
+    case '*': case '+': case '-': case '.': case '^': case '_':
+    case '`': case '|': case '~':
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+static int h3_value_ok(const char *v, size_t n) {
+    size_t i;
+    for (i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)v[i];
+        if (c == '\r' || c == '\n' || c == 0) return 0;
+    }
+    return 1;
+}
+
+static int h3_connection_header(const char *n, size_t nl) {
+    static const char *const bad[] = {
+        "connection", "keep-alive", "proxy-connection",
+        "transfer-encoding", "upgrade"
+    };
+    size_t i;
+    for (i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        size_t bl = strlen(bad[i]);
+        if (nl == bl && memcmp(n, bad[i], bl) == 0) return 1;
+    }
+    return 0;
+}
+
+static int h3_validate_trailers(const HHeader *hdrs, size_t count) {
+    size_t i;
+    for (i = 0; i < count; i++) {
+        const HHeader *h = &hdrs[i];
+        size_t j;
+        if (h->name_len == 0 || h->name[0] == ':') return -1;
+        for (j = 0; j < h->name_len; j++)
+            if (!h3_field_char_ok((unsigned char)h->name[j])) return -1;
+        if (h3_connection_header(h->name, h->name_len)) return -1;
+        if (!h3_value_ok(h->value ? h->value : "", h->value_len)) return -1;
+    }
+    return 0;
+}
+
+static int h3_parse_u64(const char *s, size_t n, uint64_t *out) {
+    size_t i = 0;
+    uint64_t v = 0;
+    while (i < n && (s[i] == ' ' || s[i] == '\t')) i++;
+    if (i == n) return -1;
+    while (i < n && s[i] >= '0' && s[i] <= '9') {
+        unsigned d = (unsigned)(s[i] - '0');
+        if (v > (UINT64_MAX - d) / 10) return -1;
+        v = v * 10 + d;
+        i++;
+    }
+    while (i < n && (s[i] == ' ' || s[i] == '\t')) i++;
+    if (i != n) return -1;
+    *out = v;
+    return 0;
+}
+
+static int h3_streq_ci(const char *a, size_t an, const char *b, size_t bn) {
+    size_t i;
+    if (an != bn) return 0;
+    for (i = 0; i < an; i++) {
+        char x = a[i], y = b[i];
+        if (x >= 'A' && x <= 'Z') x = (char)(x + 32);
+        if (y >= 'A' && y <= 'Z') y = (char)(y + 32);
+        if (x != y) return 0;
+    }
+    return 1;
+}
+
+static uint64_t h3_decode_request_headers(H3Conn *h3, H3Stream *st,
+                                          const uint8_t *payload, size_t len) {
+    HHeader *hdrs;
+    size_t cnt = 0, i;
+    size_t maxlist = h3->local.has_max_field_section_size
+                         ? (size_t)h3->local.max_field_section_size
+                         : H3_FIELD_SECTION_MAX;
+    const char *host = NULL;
+    size_t host_len = 0;
+    uint64_t reqic = 0;
+    int r;
+
+    if (maxlist == 0 || maxlist > H3_FIELD_SECTION_MAX)
+        maxlist = H3_FIELD_SECTION_MAX;
+    if (len > H3_FIELD_SECTION_MAX) return H3_ERR_EXCESSIVE_LOAD;
+    hdrs = calloc(H3_MAX_HEADERS, sizeof(*hdrs));
+    if (!hdrs) return H3_ERR_INTERNAL_ERROR;
+    r = qpack_decoder_decode_section(&h3->qdec, payload, len, hdrs,
+                                     H3_MAX_HEADERS, &cnt, maxlist, &reqic);
+    if (r != 0) {
+        if (cnt) hpack_headers_free(hdrs, cnt);
+        free(hdrs);
+        return H3_ERR_QPACK_DECOMPRESSION_FAILED;
+    }
+    if (reqic > 0) {
+        /* Section Acknowledgement on the server QPACK decoder stream. */
+        Buffer ack = {0};
+        if (h3->started && h3->qdec_id &&
+            qpack_encode_section_ack(&ack, st->id) == 0) {
+            uint64_t rc = h3_send(h3, h3->qdec_id, (const uint8_t *)ack.data,
+                                  ack.len, 0);
+            buffer_free(&ack);
+            if (rc) {
+                hpack_headers_free(hdrs, cnt);
+                free(hdrs);
+                return rc;
+            }
+        } else {
+            buffer_free(&ack);
+        }
+    }
+    if (hpack_validate_request(hdrs, cnt, 0) != 0 || cnt == 0) {
+        hpack_headers_free(hdrs, cnt);
+        free(hdrs);
+        return H3_ERR_MESSAGE_ERROR;
+    }
+    for (i = 0; i < cnt; i++) {
+        HHeader *h = &hdrs[i];
+        if (h3_name_eq(h, ":method")) {
+            st->method = h->value; st->method_len = h->value_len;
+        } else if (h3_name_eq(h, ":scheme")) {
+            st->scheme = h->value; st->scheme_len = h->value_len;
+        } else if (h3_name_eq(h, ":authority")) {
+            st->authority = h->value; st->authority_len = h->value_len;
+        } else if (h3_name_eq(h, ":path")) {
+            st->path = h->value; st->path_len = h->value_len;
+        } else if (h3_name_eq(h, "content-length")) {
+            uint64_t cl;
+            if (h3_parse_u64(h->value, h->value_len, &cl) != 0 ||
+                (st->has_content_length && st->content_length != cl) ||
+                cl > H3_REQ_BODY_MAX) {
+                hpack_headers_free(hdrs, cnt);
+                free(hdrs);
+                return H3_ERR_MESSAGE_ERROR;
+            }
+            st->has_content_length = 1;
+            st->content_length = cl;
+        } else if (h3_name_eq(h, "host")) {
+            host = h->value;
+            host_len = h->value_len;
+        }
+    }
+    /* :authority / Host requirements and agreement (RFC 9114 §4.3.1). */
+    if (st->authority && st->authority_len == 0) {
+        hpack_headers_free(hdrs, cnt); free(hdrs);
+        return H3_ERR_MESSAGE_ERROR;
+    }
+    if (st->authority && host && !h3_streq_ci(st->authority, st->authority_len,
+                                              host, host_len)) {
+        hpack_headers_free(hdrs, cnt); free(hdrs);
+        return H3_ERR_MESSAGE_ERROR;
+    }
+    if (!st->authority && host) {
+        st->authority = host;
+        st->authority_len = host_len;
+    }
+    if (st->method && st->method_len == 7 &&
+        memcmp(st->method, "CONNECT", 7) == 0) {
+        if (!st->authority || st->authority_len == 0 ||
+            st->scheme || st->path) {
+            hpack_headers_free(hdrs, cnt); free(hdrs);
+            return H3_ERR_MESSAGE_ERROR;
+        }
+    } else {
+        if (!st->scheme || st->scheme_len == 0 ||
+            !st->path || st->path_len == 0) {
+            hpack_headers_free(hdrs, cnt); free(hdrs);
+            return H3_ERR_MESSAGE_ERROR;
+        }
+    }
+    if ((!st->scheme || h3_streq_ci(st->scheme, st->scheme_len, "http", 4) ||
+         (st->scheme && h3_streq_ci(st->scheme, st->scheme_len, "https", 5))) &&
+        (!st->authority || st->authority_len == 0)) {
+        hpack_headers_free(hdrs, cnt); free(hdrs);
+        return H3_ERR_MESSAGE_ERROR;
+    }
+    st->req_headers = hdrs;
+    st->req_header_count = cnt;
+    st->req_headers_done = 1;
+    return 0;
+}
+
+static int h3_build_response(H3Conn *h3, H3Stream *st, H3Response *resp) {
+    HpackField *fields;
+    Buffer qsec = {0}, out = {0};
+    char statusbuf[8];
+    size_t i, nf = 0;
+    uint64_t rc = 0;
+    int sn;
+
+    sn = snprintf(statusbuf, sizeof(statusbuf), "%d", resp->status);
+    fields = calloc(resp->header_count + 1, sizeof(*fields));
+    if (!fields) return H3_ERR_INTERNAL_ERROR;
+    fields[nf].name = ":status";
+    fields[nf].name_len = 7;
+    fields[nf].value = statusbuf;
+    fields[nf].value_len = (size_t)sn;
+    fields[nf].no_index = 0;
+    nf++;
+    for (i = 0; i < resp->header_count; i++) {
+        HHeader *h = &resp->headers[i];
+        if (h->name_len == 0 || h->name[0] == ':') continue;
+        if (h3_connection_header(h->name, h->name_len)) continue;
+        fields[nf].name = h->name;
+        fields[nf].name_len = h->name_len;
+        fields[nf].value = h->value ? h->value : "";
+        fields[nf].value_len = h->value ? h->value_len : 0;
+        fields[nf].no_index = 0;
+        nf++;
+    }
+    if (qpack_encode_section(&h3->qenc, &qsec, fields, nf, 1) != 0 ||
+        h3_frame_encode(&out, H3_FRAME_HEADERS, (const uint8_t *)qsec.data,
+                        qsec.len) != 0) {
+        rc = H3_ERR_INTERNAL_ERROR;
+        goto done;
+    }
+    if (resp->body_len) {
+        size_t off = 0;
+        while (off < resp->body_len) {
+            size_t chunk = resp->body_len - off;
+            if (chunk > 16384) chunk = 16384;
+            if (h3_frame_encode(&out, H3_FRAME_DATA, resp->body + off,
+                                chunk) != 0) {
+                rc = H3_ERR_INTERNAL_ERROR;
+                goto done;
+            }
+            off += chunk;
+        }
+    }
+    rc = h3_send(h3, st->id, (const uint8_t *)out.data, out.len, 1);
+done:
+    buffer_free(&qsec);
+    buffer_free(&out);
+    free(fields);
+    return (int)rc;
+}
+
+static uint64_t h3_finalize_request(H3Conn *h3, H3Stream *st) {
+    H3Request req;
+    H3Response resp;
+    uint64_t rc = 0;
+    int r;
+    if (st->req_served) return 0;
+    if (!st->req_headers_done) return H3_ERR_REQUEST_INCOMPLETE;
+    if (st->has_content_length && st->content_length != st->req_body.len)
+        return H3_ERR_MESSAGE_ERROR;
+    memset(&req, 0, sizeof(req));
+    req.headers = st->req_headers;
+    req.header_count = st->req_header_count;
+    req.method = st->method; req.method_len = st->method_len;
+    req.scheme = st->scheme; req.scheme_len = st->scheme_len;
+    req.authority = st->authority; req.authority_len = st->authority_len;
+    req.path = st->path; req.path_len = st->path_len;
+    req.body = (const uint8_t *)st->req_body.data;
+    req.body_len = st->req_body.len;
+    req.stream_id = st->id;
+    memset(&resp, 0, sizeof(resp));
+    r = h3->cb.serve ? h3->cb.serve(h3->cb.arg, &req, &resp) : -1;
+    if (r != 0 || resp.status < 100 || resp.status > 999) {
+        if (resp.headers) {
+            hpack_headers_free(resp.headers, resp.header_count);
+            free(resp.headers);
+        }
+        free(resp.body);
+        memset(&resp, 0, sizeof(resp));
+        resp.status = 500;
+        resp.body = malloc(22);
+        if (resp.body) {
+            memcpy(resp.body, "Internal Server Error", 21);
+            resp.body_len = 21;
+        } else {
+            rc = H3_ERR_INTERNAL_ERROR;
+        }
+    }
+    if (rc == 0)
+        rc = (uint64_t)h3_build_response(h3, st, &resp);
+    if (resp.headers) {
+        hpack_headers_free(resp.headers, resp.header_count);
+        free(resp.headers);
+    }
+    free(resp.body);
+    if (rc) return rc;
+    hpack_headers_free(st->req_headers, st->req_header_count);
+    free(st->req_headers);
+    st->req_headers = NULL;
+    st->req_header_count = 0;
+    buffer_free(&st->req_body);
+    st->req_served = 1;
+    return 0;
+}
+
+static uint64_t h3_process_request(H3Conn *h3, H3Stream *st) {
+    while (st->in.len > 0) {
+        H3Frame f;
+        size_t consumed = 0;
+        int r = h3_frame_decode((const uint8_t *)st->in.data, st->in.len,
+                                &f, &consumed);
+        if (r == 1) break;
+        if (r < 0) return H3_ERR_FRAME_ERROR;
+        switch (f.type) {
+        case H3_FRAME_DATA:
+            if (!st->req_headers_done || st->req_trailers_done)
+                return H3_ERR_FRAME_UNEXPECTED;
+            if (st->req_body.len > H3_REQ_BODY_MAX - f.payload_len)
+                return H3_ERR_EXCESSIVE_LOAD;
+            if (f.payload_len &&
+                buffer_append(&st->req_body, f.payload, f.payload_len) != 0)
+                return H3_ERR_INTERNAL_ERROR;
+            break;
+        case H3_FRAME_HEADERS:
+            if (!st->req_headers_done) {
+                uint64_t rc = h3_decode_request_headers(h3, st, f.payload,
+                                                        f.payload_len);
+                if (rc) return rc;
+            } else if (!st->req_trailers_done) {
+                HHeader *tr = calloc(H3_MAX_HEADERS, sizeof(*tr));
+                size_t cnt = 0;
+                uint64_t reqic = 0;
+                if (!tr) return H3_ERR_INTERNAL_ERROR;
+                r = qpack_decoder_decode_section(&h3->qdec, f.payload,
+                                                 f.payload_len, tr,
+                                                 H3_MAX_HEADERS, &cnt,
+                                                 H3_FIELD_SECTION_MAX, &reqic);
+                if (r != 0 || h3_validate_trailers(tr, cnt) != 0) {
+                    if (cnt) hpack_headers_free(tr, cnt);
+                    free(tr);
+                    return r != 0 ? H3_ERR_QPACK_DECOMPRESSION_FAILED
+                                  : H3_ERR_MESSAGE_ERROR;
+                }
+                hpack_headers_free(tr, cnt);
+                free(tr);
+                st->req_trailers_done = 1;
+            } else {
+                return H3_ERR_FRAME_UNEXPECTED;
+            }
+            break;
+        case H3_FRAME_PUSH_PROMISE:
+        case H3_FRAME_CANCEL_PUSH:
+        case H3_FRAME_SETTINGS:
+        case H3_FRAME_GOAWAY:
+        case H3_FRAME_MAX_PUSH_ID:
+        case 0x02: case 0x06: case 0x08: case 0x09:
+            return H3_ERR_FRAME_UNEXPECTED;
+        default:
+            /* Unknown and reserved extension frames are ignored. */
+            break;
+        }
+        h3_stream_consume(st, consumed);
+    }
+    return 0;
+}
+
+/* ---------- control / unidirectional streams ---------- */
+
+static uint64_t h3_process_control(H3Conn *h3, H3Stream *st) {
+    while (st->in.len > 0) {
+        H3Frame f;
+        size_t consumed = 0;
+        int r = h3_frame_decode((const uint8_t *)st->in.data, st->in.len,
+                                &f, &consumed);
+        if (r == 1) break;
+        if (r < 0) return H3_ERR_FRAME_ERROR;
+        if (!st->got_settings && f.type != H3_FRAME_SETTINGS)
+            return H3_ERR_MISSING_SETTINGS;
+        switch (f.type) {
+        case H3_FRAME_SETTINGS:
+            if (st->got_settings) return H3_ERR_FRAME_UNEXPECTED;
+            {
+                uint64_t rc = h3_settings_parse(f.payload, f.payload_len,
+                                                &h3->peer);
+                if (rc) return rc;
+                h3->peer_settings_received = 1;
+                st->got_settings = 1;
+            }
+            break;
+        case H3_FRAME_CANCEL_PUSH:
+            {
+                uint64_t id = 0;
+                size_t ct = 0;
+                if (h3_varint_decode(f.payload, f.payload_len, &id, &ct) != 0 ||
+                    ct != f.payload_len)
+                    return H3_ERR_FRAME_ERROR;
+                /* Server never promises pushes, so no push ID was promised. */
+                (void)id;
+                return H3_ERR_ID_ERROR;
+            }
+        case H3_FRAME_GOAWAY:
+            {
+                uint64_t id = 0;
+                size_t ct = 0;
+                if (h3_varint_decode(f.payload, f.payload_len, &id, &ct) != 0 ||
+                    ct != f.payload_len)
+                    return H3_ERR_FRAME_ERROR;
+            }
+            break;
+        case H3_FRAME_MAX_PUSH_ID:
+            {
+                uint64_t id = 0;
+                size_t ct = 0;
+                if (h3_varint_decode(f.payload, f.payload_len, &id, &ct) != 0 ||
+                    ct != f.payload_len)
+                    return H3_ERR_FRAME_ERROR;
+                if (h3->has_max_push_id && id < h3->max_push_id)
+                    return H3_ERR_ID_ERROR;
+                h3->has_max_push_id = 1;
+                h3->max_push_id = id;
+            }
+            break;
+        case H3_FRAME_DATA:
+        case H3_FRAME_HEADERS:
+        case H3_FRAME_PUSH_PROMISE:
+        case 0x02: case 0x06: case 0x08: case 0x09:
+            return H3_ERR_FRAME_UNEXPECTED;
+        default:
+            break; /* unknown / reserved extension frames ignored */
+        }
+        h3_stream_consume(st, consumed);
+    }
+    return 0;
+}
+
+static uint64_t h3_process_uni(H3Conn *h3, H3Stream *st) {
+    if (!st->kind_done) {
+        uint64_t type = 0;
+        size_t ct = 0;
+        int r;
+        if (st->in.len == 0) return 0;
+        r = h3_varint_decode((const uint8_t *)st->in.data, st->in.len,
+                             &type, &ct);
+        if (r == 1) {
+            if (st->has_fin && st->ooo_count == 0 &&
+                st->in_off + st->in.len == st->fin_size) {
+                /* Closed before the stream type: tolerate (RFC 9114 §6.2). */
+                st->kind = H3_KIND_IGNORE;
+                st->kind_done = 1;
+                st->finished = 1;
+                h3_stream_consume(st, st->in.len);
+            }
+            return 0;
+        }
+        if (r < 0) return H3_ERR_FRAME_ERROR;
+        h3_stream_consume(st, ct);
+        st->kind_done = 1;
+        if (type == H3_STREAM_CONTROL) {
+            if (h3->seen_client_control) return H3_ERR_STREAM_CREATION_ERROR;
+            h3->seen_client_control = 1;
+            st->kind = H3_KIND_CONTROL;
+        } else if (type == H3_STREAM_PUSH) {
+            return H3_ERR_STREAM_CREATION_ERROR;
+        } else if (type == H3_STREAM_QPACK_ENCODER) {
+            if (h3->seen_client_qenc) return H3_ERR_STREAM_CREATION_ERROR;
+            h3->seen_client_qenc = 1;
+            st->kind = H3_KIND_QPACK_ENC;
+        } else if (type == H3_STREAM_QPACK_DECODER) {
+            if (h3->seen_client_qdec) return H3_ERR_STREAM_CREATION_ERROR;
+            h3->seen_client_qdec = 1;
+            st->kind = H3_KIND_QPACK_DEC;
+        } else {
+            st->kind = H3_KIND_IGNORE;
+        }
+    }
+    if (st->kind == H3_KIND_CONTROL)
+        return h3_process_control(h3, st);
+    if (st->kind == H3_KIND_QPACK_ENC) {
+        if (st->in.len) {
+            if (qpack_decoder_feed_encoder(&h3->qdec,
+                                           (const uint8_t *)st->in.data,
+                                           st->in.len) != 0)
+                return H3_ERR_QPACK_ENCODER_STREAM_ERROR;
+            h3_stream_consume(st, st->in.len);
+        }
+        return 0;
+    }
+    if (st->kind == H3_KIND_QPACK_DEC) {
+        if (st->in.len) {
+            if (qpack_encoder_feed_decoder(&h3->qenc,
+                                           (const uint8_t *)st->in.data,
+                                           st->in.len) != 0)
+                return H3_ERR_QPACK_DECODER_STREAM_ERROR;
+            h3_stream_consume(st, st->in.len);
+        }
+        return 0;
+    }
+    /* Ignored/reserved streams: discard all received data. */
+    if (st->in.len) h3_stream_consume(st, st->in.len);
+    return 0;
+}
+
+uint64_t h3_conn_on_stream(H3Conn *h3, uint64_t stream_id, uint64_t offset,
+                           const uint8_t *data, size_t len, int fin) {
+    H3Stream *st;
+    int is_uni;
+    uint64_t rc;
+    if (!h3) return H3_ERR_INTERNAL_ERROR;
+    if (h3->error) return h3->error;
+    if (!data && len) return h3_fail(h3, H3_ERR_INTERNAL_ERROR);
+    if (offset > UINT64_MAX - len)
+        return h3_fail(h3, H3_ERR_GENERAL_PROTOCOL_ERROR);
+    /* Server-initiated stream IDs (odd) must never arrive from the peer. */
+    if (stream_id & 1) return h3_fail(h3, H3_ERR_STREAM_CREATION_ERROR);
+    is_uni = (stream_id & 2) != 0;
+    st = h3_get_stream(h3, stream_id, is_uni);
+    if (!st) return h3_fail(h3, H3_ERR_EXCESSIVE_LOAD);
+    if (st->is_uni != is_uni) return h3_fail(h3, H3_ERR_STREAM_CREATION_ERROR);
+
+    if (fin) {
+        uint64_t fend = offset + len;
+        if (offset > UINT64_MAX - len)
+            return h3_fail(h3, H3_ERR_GENERAL_PROTOCOL_ERROR);
+        if (st->has_fin) {
+            if (st->fin_size != fend)
+                return h3_fail(h3, H3_ERR_GENERAL_PROTOCOL_ERROR);
+        } else {
+            st->has_fin = 1;
+            st->fin_size = fend;
+        }
+    } else if (st->has_fin && offset + len > st->fin_size) {
+        return h3_fail(h3, H3_ERR_GENERAL_PROTOCOL_ERROR);
+    }
+    if ((int)st->finished) return 0;
+
+    rc = h3_stream_add_data(h3, st, offset, data, len);
+    if (rc) return h3_fail(h3, rc);
+
+    for (;;) {
+        size_t before = st->in.len;
+        uint64_t before_off = st->in_off;
+        if (st->is_uni) {
+            rc = h3_process_uni(h3, st);
+        } else {
+            rc = h3_process_request(h3, st);
+        }
+        if (rc) return h3_fail(h3, rc);
+        if (st->in.len == before && st->in_off == before_off) break;
+    }
+
+    /* Truncated trailing frame/bytes on a stream that reached FIN. */
+    if (st->has_fin && st->ooo_count == 0 &&
+        st->in_off + st->in.len == st->fin_size) {
+        if (st->is_uni) {
+            if (st->kind == H3_KIND_IGNORE ||
+                st->kind == H3_KIND_UNI_UNKNOWN) {
+                st->finished = 1;
+                return 0;
+            }
+            /* Critical streams (control, QPACK encoder/decoder) stay open. */
+            return h3_fail(h3, H3_ERR_CLOSED_CRITICAL_STREAM);
+        }
+        if (st->in.len > 0)
+            return h3_fail(h3, H3_ERR_FRAME_ERROR);
+        rc = h3_finalize_request(h3, st);
+        if (rc) return h3_fail(h3, rc);
+        st->finished = 1;
+    }
+    return 0;
+}
+
+uint64_t h3_conn_error(const H3Conn *h3) {
+    return h3 ? h3->error : H3_ERR_INTERNAL_ERROR;
+}
+
+int h3_conn_peer_settings_received(const H3Conn *h3) {
+    return h3 ? h3->peer_settings_received : 0;
+}
+
+const H3Settings *h3_conn_peer_settings(const H3Conn *h3) {
+    return h3 ? &h3->peer : NULL;
+}
+
+const H3Settings *h3_conn_local_settings(const H3Conn *h3) {
+    return h3 ? &h3->local : NULL;
+}
+
+uint64_t h3_conn_control_stream_id(const H3Conn *h3) {
+    return h3 ? h3->ctrl_id : 0;
+}
+
+uint64_t h3_conn_qpack_encoder_stream_id(const H3Conn *h3) {
+    return h3 ? h3->qenc_id : 0;
+}
+
+uint64_t h3_conn_qpack_decoder_stream_id(const H3Conn *h3) {
+    return h3 ? h3->qdec_id : 0;
+}
