@@ -35,7 +35,8 @@ the C library and the selected TLS implementation.
 ### Build
 
 ```sh
-# Default: statically linked, vendored mbedTLS 3.6.5
+# Default: vendored mbedTLS 3.6.5 linked statically (TLS only; `make release`
+# builds fully static Linux executables)
 make
 
 # OpenSSL backend (system libssl/libcrypto)
@@ -295,6 +296,8 @@ ws      /ws   127.0.0.1:4000
   It rewrites `Host` to the upstream authority, preserves the client Host in
   `X-Forwarded-Host`, appends the client address to `X-Forwarded-For`, and sets
   `X-Real-IP` and `X-Forwarded-For-Server` (the local listener address).
+  Responses larger than 256 KiB with a known Content-Length are streamed to
+  the client instead of being buffered in memory.
 - **`fastcgi`** emits standard CGI-style parameters (`REQUEST_METHOD`,
   `REQUEST_URI`, `QUERY_STRING`, `SCRIPT_NAME`, `SCRIPT_FILENAME`,
   `CONTENT_TYPE`, `CONTENT_LENGTH`, `REMOTE_ADDR`, `SERVER_PORT`).
@@ -510,8 +513,10 @@ release/
 
 ## Architecture
 
-- One level-triggered `epoll` loop per worker process; each worker binds its
-  own listener with `SO_REUSEPORT` (with `EPOLLEXCLUSIVE` where available).
+- One level-triggered `epoll` loop per worker process. The master process binds
+  listening sockets once, supervises and restarts workers, and shares the
+  descriptors with each worker (`EPOLLEXCLUSIVE` where available); every
+  worker also runs the shared-memory admin control thread.
 - Request parsing is incremental with bounded header/body buffers; pipelined
   requests are served on the same connection.
 - Static responses use a bounded LRU cache per worker: small files stay in
