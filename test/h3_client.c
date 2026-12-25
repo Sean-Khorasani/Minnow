@@ -990,6 +990,63 @@ int main(int argc, char **argv) {
     check(g_qenc_off > 1, "server-qpack-dynamic-encoder-stream");
     check(g_dyn_sections > 0, "server-qpack-dynamic-references");
 
+    /* RESET_STREAM cancels an open extended-CONNECT tunnel/stream without
+     * killing the QUIC connection or the next request. */
+    {
+        Extra proto[] = { { ":protocol", "websocket" } };
+        SSL *rs = request_send(conn, "CONNECT", "/ws", proto, 1, NULL, 0, 0);
+        SSL_STREAM_RESET_ARGS ra;
+        int cancelled = 0, after_ok = 0;
+        if (rs) {
+            for (int i = 0; i < 100; i++) {
+                unsigned char tmp[256];
+                size_t n = 0;
+                SSL_handle_events(conn);
+                pump_incoming(conn);
+                if (SSL_read_ex(rs, tmp, sizeof(tmp), &n) == 1) continue;
+                usleep(1000);
+            }
+            memset(&ra, 0, sizeof(ra));
+            ra.quic_error_code = 0x010c;
+            cancelled = SSL_stream_reset(rs, &ra, sizeof(ra)) == 1;
+            SSL_free(rs);
+            usleep(20000);
+        }
+        {
+            SSL *ar = request_start(conn, "GET", "/index.html", NULL, 0, NULL, 0);
+            after_ok = ar && request_finish(conn, ar, &r) == 0 &&
+                       r.status == 200 && r.blen == sizeof(INDEX_BODY) - 1;
+            if (ar) SSL_free(ar);
+            resp_free(&r);
+        }
+        check(cancelled && after_ok, "reset-stream-cancel");
+    }
+
+    /* Client-initiated QUIC key update: update send keys and verify the
+     * connection continues serving requests. */
+    {
+        int ku_ok = 0, req_ok = 0;
+        for (int i = 0; i < 2000 && !ku_ok; i++) {
+            SSL_handle_events(conn);
+            if (SSL_key_update(conn, SSL_KEY_UPDATE_NOT_REQUESTED) == 1) {
+                ku_ok = 1;
+                break;
+            }
+            ERR_clear_error();
+            usleep(1000);
+        }
+        if (ku_ok) {
+            SSL_handle_events(conn);
+            SSL *kr = request_start(conn, "GET", "/index.html", NULL, 0, NULL, 0);
+            int rfr = kr ? request_finish(conn, kr, &r) : -99;
+            req_ok = kr && rfr == 0 && r.status == 200 &&
+                     r.blen == sizeof(INDEX_BODY) - 1;
+            if (kr) SSL_free(kr);
+            resp_free(&r);
+        }
+        check(ku_ok && req_ok, "client-key-update");
+    }
+
     /* Abuse: DATA frame before HEADERS on a request stream must make the
      * server close the connection (H3_FRAME_UNEXPECTED) without crashing. */
     {
