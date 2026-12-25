@@ -312,18 +312,73 @@ static void test_decoder_stream_instructions(void) {
     if (qpack_encode_insert_count_increment(&out, 0) == 0) ok = 0;
 
     /* Long stream id (>=128) uses continuation bytes and round-trips through
-     * the encoder-side decoder-stream validator. */
+     * the encoder-side decoder-stream validator; Section Ack must match a
+     * pending dynamic field section. */
     qpack_encoder_init(&enc);
-    if (qpack_encode_section_ack(&out, 300) != 0) ok = 0;
-    if (qpack_encode_stream_cancel(&out, 12) != 0) ok = 0;
-    if (qpack_encode_insert_count_increment(&out, 5) != 0) ok = 0;
+    if (qpack_encoder_set_peer_settings(&enc, 220, 4) != 0) ok = 0;
     {
+        static const HpackField one[] = {
+            { ":method", 7, "GET", 3, 0 },
+            { "x-inc-test", 10, "value", 5, 0 },
+        };
+        Buffer sec = {0}, es = {0};
         size_t i;
+        if (qpack_encode_section_stream(&enc, 300, &sec, one, 2, 0) != 0)
+            ok = 0;
+        if (qpack_encoder_take_stream(&enc, &es) != 0 || es.len == 0) ok = 0;
+        if (enc.pending_count != 1 || enc.insert_count != 1) ok = 0;
+        if (qpack_encode_section_ack(&out, 300) != 0) ok = 0;
         for (i = 0; i < out.len; i++) {
-            if (qpack_encoder_feed_decoder(&enc, (const uint8_t *)out.data + i, 1) != 0)
-                ok = 0;
+            if (qpack_encoder_feed_decoder(&enc,
+                    (const uint8_t *)out.data + i, 1) != 0) ok = 0;
         }
+        if (enc.known_received != 1 || enc.pending_count != 0) ok = 0;
+        buffer_free(&out);
+        /* Stream cancellation with no pending references is harmless. */
+        out.len = 0;
+        if (qpack_encode_stream_cancel(&out, 12) != 0) ok = 0;
+        if (qpack_encoder_feed_decoder(&enc, (const uint8_t *)out.data,
+                                       out.len) != 0) ok = 0;
+        buffer_free(&out);
+        buffer_free(&sec);
+        buffer_free(&es);
     }
+    qpack_encoder_destroy(&enc);
+
+    /* Insert Count Increment needs acknowledged inserts to exist. */
+    qpack_encoder_init(&enc);
+    if (qpack_encoder_set_peer_settings(&enc, 220, 4) != 0) ok = 0;
+    {
+        static const HpackField one[] = {
+            { ":method", 7, "GET", 3, 0 },
+            { "x-inc-test", 10, "value", 5, 0 },
+        };
+        Buffer sec = {0}, es = {0};
+        size_t i;
+        if (qpack_encode_section_stream(&enc, 4, &sec, one, 2, 0) != 0)
+            ok = 0;
+        if (qpack_encoder_take_stream(&enc, &es) != 0) ok = 0;
+        if (qpack_encode_insert_count_increment(&out, 1) != 0) ok = 0;
+        for (i = 0; i < out.len; i++) {
+            if (qpack_encoder_feed_decoder(&enc,
+                    (const uint8_t *)out.data + i, 1) != 0) ok = 0;
+        }
+        if (enc.known_received != 1 || enc.insert_count != 1) ok = 0;
+        buffer_free(&out);
+        if (qpack_encode_section_ack(&out, 4) != 0) ok = 0;
+        if (qpack_encoder_feed_decoder(&enc, (const uint8_t *)out.data,
+                                       out.len) != 0) ok = 0;
+        buffer_free(&out);
+        buffer_free(&sec);
+        buffer_free(&es);
+    }
+    qpack_encoder_destroy(&enc);
+
+    /* Section Acknowledgment with no pending dynamic section is an error. */
+    qpack_encoder_init(&enc);
+    if (qpack_encode_section_ack(&out, 4) != 0) ok = 0;
+    if (qpack_encoder_feed_decoder(&enc, (const uint8_t *)out.data,
+                                   out.len) == 0) ok = 0;
     buffer_free(&out);
     qpack_encoder_destroy(&enc);
 
@@ -335,6 +390,132 @@ static void test_decoder_stream_instructions(void) {
     }
     qpack_encoder_destroy(&enc);
     check(ok, "qpack-decoder-stream-instructions");
+}
+
+
+static void test_dynamic_encoder(void) {
+    static const HpackField fields[] = {
+        { ":method", 7, "GET", 3, 0 },
+        { "x-custom", 8, "alpha-beta", 10, 0 },
+        { "content-type", 12, "application/x-custom", 20, 0 },
+    };
+    QpackEncoder enc;
+    QpackDecoder dec;
+    Buffer sec = {0}, es = {0}, ds = {0};
+    HHeader h[8];
+    size_t n = 0, pos;
+    int ok = 1, r;
+    static const uint8_t cap220[] = { 0x3f, 0xbd, 0x01 };
+
+    qpack_encoder_init(&enc);
+    qpack_decoder_init(&dec, 220);
+    if (qpack_encoder_set_peer_settings(&enc, 220, 0) != 0) ok = 0;
+    if (qpack_encoder_take_stream(&enc, &es) != 0) ok = 0;
+    if (es.len != sizeof(cap220) || memcmp(es.data, cap220, es.len) != 0)
+        ok = 0;
+    if (qpack_decoder_feed_encoder(&dec, cap220, sizeof(cap220)) != 0)
+        ok = 0;
+    buffer_free(&es);
+
+    /* blocked_streams=0: inserts are sent but not referenced until the
+     * decoder acknowledges them via Insert Count Increment. */
+    if (qpack_encode_section_stream(&enc, 0, &sec, fields, 3, 0) != 0) ok = 0;
+    if (sec.len < 2 || (uint8_t)sec.data[0] != 0 ||
+        (uint8_t)sec.data[1] != 0) ok = 0;
+    if (qpack_encoder_take_stream(&enc, &es) != 0 || es.len == 0) ok = 0;
+    r = qpack_decoder_decode_section(&dec, (const uint8_t *)sec.data, sec.len,
+                                     h, 8, &n, 0, NULL);
+    if (r != 0 || n != 3 || !hdr_eq(&h[0], ":method", "GET") ||
+        !hdr_eq(&h[1], "x-custom", "alpha-beta") ||
+        !hdr_eq(&h[2], "content-type", "application/x-custom")) ok = 0;
+    if (r == 0) hpack_headers_free(h, n);
+    if (qpack_decoder_feed_encoder(&dec, (const uint8_t *)es.data,
+                                   es.len) != 0) ok = 0;
+    if (dec.insert_count != 2) ok = 0;
+    buffer_free(&es);
+    buffer_free(&sec);
+
+    r = qpack_encode_insert_count_increment(&ds, 2);
+    if (r != 0 || qpack_encoder_feed_decoder(&enc, (const uint8_t *)ds.data,
+                                             ds.len) != 0) ok = 0;
+    if (enc.known_received != 2) ok = 0;
+    buffer_free(&ds);
+
+    /* Now the same fields are dynamically indexed with no new inserts. */
+    if (qpack_encode_section_stream(&enc, 4, &sec, fields, 3, 0) != 0) ok = 0;
+    if (qpack_encoder_take_stream(&enc, &es) != 0 || es.len != 0) ok = 0;
+    if (sec.len != 5 || (uint8_t)sec.data[0] != 0x03 ||
+        (uint8_t)sec.data[1] != 0x00 ||
+        (uint8_t)sec.data[2] != 0xd1 ||
+        (uint8_t)sec.data[3] != 0x81 ||
+        (uint8_t)sec.data[4] != 0x80) ok = 0;
+    r = qpack_decoder_decode_section(&dec, (const uint8_t *)sec.data, sec.len,
+                                     h, 8, &n, 0, NULL);
+    if (r != 0 || n != 3 || !hdr_eq(&h[0], ":method", "GET") ||
+        !hdr_eq(&h[1], "x-custom", "alpha-beta") ||
+        !hdr_eq(&h[2], "content-type", "application/x-custom")) ok = 0;
+    if (r == 0) hpack_headers_free(h, n);
+    buffer_free(&sec);
+    buffer_free(&es);
+    qpack_encoder_destroy(&enc);
+    qpack_decoder_destroy(&dec);
+    check(ok, "qpack-dynamic-encoder-acked");
+    ok = 1;
+
+    /* blocked_streams>0: first use inserts and references immediately; the
+     * decoder blocks until the encoder stream insert arrives. */
+    {
+        static const HpackField f2[] = {
+            { ":method", 7, "POST", 4, 0 },
+            { "x-new", 5, "repeat-me", 9, 0 },
+        };
+        QpackDecoder d2;
+        HHeader h2[4];
+        size_t n2 = 0;
+        qpack_encoder_init(&enc);
+        qpack_decoder_init(&d2, 220);
+        if (qpack_encoder_set_peer_settings(&enc, 220, 2) != 0) ok = 0;
+        es.len = 0;
+        if (qpack_encoder_take_stream(&enc, &es) != 0) ok = 0; /* cap */
+        if (qpack_encode_section_stream(&enc, 0, &sec, f2, 2, 0) != 0) ok = 0;
+        if (qpack_encoder_take_stream(&enc, &es) != 0 || es.len == 0) ok = 0;
+        r = qpack_decoder_decode_section(&d2, (const uint8_t *)sec.data,
+                                         sec.len, h2, 4, &n2, 0, NULL);
+        if (r != QPACK_ERR_BLOCKED || n2 != 0) ok = 0;
+        if (qpack_decoder_feed_encoder(&d2, (const uint8_t *)es.data,
+                                       es.len) != 0) ok = 0;
+        r = qpack_decoder_decode_section(&d2, (const uint8_t *)sec.data,
+                                         sec.len, h2, 4, &n2, 0, NULL);
+        if (r != 0 || n2 != 2 || !hdr_eq(&h2[0], ":method", "POST") ||
+            !hdr_eq(&h2[1], "x-new", "repeat-me")) ok = 0;
+        if (r == 0) hpack_headers_free(h2, n2);
+        buffer_free(&sec);
+        buffer_free(&es);
+        /* Section acknowledgement advances known_received. */
+        ds.len = 0;
+        if (qpack_encode_section_ack(&ds, 0) != 0) ok = 0;
+        if (qpack_encoder_feed_decoder(&enc, (const uint8_t *)ds.data,
+                                       ds.len) != 0) ok = 0;
+        if (enc.known_received != enc.insert_count || enc.insert_count == 0)
+            ok = 0;
+        /* Stream cancellation frees a blocked-stream slot. */
+        ds.len = 0;
+        if (qpack_encode_stream_cancel(&ds, 4) != 0) ok = 0;
+        if (qpack_encoder_feed_decoder(&enc, (const uint8_t *)ds.data,
+                                       ds.len) != 0) ok = 0;
+        buffer_free(&ds);
+        /* Increment beyond insert_count is a decoder stream error. */
+        ds.len = 0;
+        if (qpack_encode_insert_count_increment(&ds, 1) != 0) ok = 0;
+        if (qpack_encoder_feed_decoder(&enc, (const uint8_t *)ds.data,
+                                       ds.len) == 0) ok = 0;
+        buffer_free(&ds);
+        qpack_encoder_destroy(&enc);
+        qpack_decoder_destroy(&d2);
+        pos = 0;
+        (void)pos;
+    }
+    check(ok, "qpack-dynamic-encoder-blocked");
 }
 
 static void test_errors(void) {
@@ -416,6 +597,7 @@ int main(void) {
     test_encoder_static_and_roundtrip();
     test_encoder_stream_partial_feed();
     test_decoder_stream_instructions();
+    test_dynamic_encoder();
     test_errors();
     if (failures) {
         fprintf(stderr, "%d QPACK test(s) failed\n", failures);
