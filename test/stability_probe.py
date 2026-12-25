@@ -75,6 +75,8 @@ class BackendHandler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path.startswith('/proxy/slow'):
             time.sleep(4.0)
+        elif self.path.startswith('/proxy/delay'):
+            time.sleep(0.5)
         body = b'backend-ok'
         self.send_response(200)
         self.send_header('Content-Type', 'text/plain')
@@ -1125,7 +1127,17 @@ def main():
               'codes=%s' % (rl_codes,))
 
         dbg('soak')
-        # --- graceful shutdown ---
+        # --- graceful shutdown drains an in-flight request ---
+        drain_result = []
+        def drain_client():
+            try:
+                st, hdr, body, _ = request(p1, path='/proxy/delay', timeout=3)
+                drain_result.append((st, body))
+            except Exception as e:
+                drain_result.append(('error', repr(e)))
+        dt = threading.Thread(target=drain_client)
+        dt.start()
+        time.sleep(0.15)
         try:
             os.killpg(proc.pid, signal.SIGTERM)
             rc = proc.wait(timeout=5)
@@ -1140,6 +1152,10 @@ def main():
         except ProcessLookupError:
             exited = True
             rc = proc.returncode
+        dt.join()
+        check('graceful-drain-inflight',
+              drain_result and drain_result[0] == (200, b'backend-ok'),
+              str(drain_result[:1]))
         check('graceful-sigterm-exit', exited,
               'rc=%s' % rc)
         try:
