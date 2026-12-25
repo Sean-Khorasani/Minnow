@@ -8625,13 +8625,14 @@ static void print_tls_features(void) {
     const MfTlsCapability *tcap = NULL;
     mf_tls_context_create(&tctx, &tcap);
     printf("backend=%s cert_compression_zlib=%d mldsa=%d quic_tls=%d "
-           "early_data=%d ech=%d\n",
+           "early_data=%d ech=%d mtls=%d\n",
            (tcap && tcap->name) ? tcap->name : "none",
            (tcap && tcap->cert_compression) ? 1 : 0,
            (tcap && tcap->mldsa) ? 1 : 0,
            (tcap && tcap->quic_tls) ? 1 : 0,
            (tcap && tcap->early_data) ? 1 : 0,
-           (tcap && tcap->ech) ? 1 : 0);
+           (tcap && tcap->ech) ? 1 : 0,
+           (tcap && tcap->mtls) ? 1 : 0);
     if (tctx) mf_tls_context_destroy(tctx);
 }
 
@@ -8659,8 +8660,6 @@ static int setup_tls_for(const Config *conf, MfTlsContext **ctx_out,
     int first = -1, all13 = 1, all_tickets = 1;
     int any_early = 0, early_site = -1, early_line = 0;
     char err[256];
-    char crl_paths[MF_MAX_SITES][MF_PATH_LEN];
-    unsigned crl_count = 0;
     MfTlsContext *nctx = NULL;
     const MfTlsCapability *ncap = NULL;
 
@@ -8800,33 +8799,15 @@ static int setup_tls_for(const Config *conf, MfTlsContext **ctx_out,
             src.cert_comp_line = (unsigned)(s->tls_cert_compression_line
                                                 ? s->tls_cert_compression_line
                                                 : s->tls_listen_line[0]);
+            snprintf(src.client_ca_path, sizeof(src.client_ca_path), "%s",
+                     s->tls_client_ca);
+            snprintf(src.crl_path, sizeof(src.crl_path), "%s", s->tls_crl);
+            src.verify_client = s->tls_verify_client;
             src.alpn = s->tls_alpn;
             err[0] = 0;
             if (mf_tls_context_add_cert(nctx, &src, err, sizeof(err))) {
                 fprintf(stderr, "tls: site %u: %s\n", i, err);
                 goto fail;
-            }
-        }
-        if (s->tls_crl[0]) {
-            int seen = 0;
-            for (j = 0; j < crl_count; j++) {
-                if (!strcmp(crl_paths[j], s->tls_crl)) {
-                    seen = 1;
-                    break;
-                }
-            }
-            if (!seen) {
-                err[0] = 0;
-                if (mf_tls_context_add_crl(nctx, s->tls_crl,
-                                           err, sizeof(err))) {
-                    fprintf(stderr, "tls: site %u: %s\n", i, err);
-                    goto fail;
-                }
-                if (crl_count < MF_MAX_SITES) {
-                    snprintf(crl_paths[crl_count], sizeof(crl_paths[0]),
-                             "%s", s->tls_crl);
-                    crl_count++;
-                }
             }
         }
         if (s->tls_ocsp_staple[0]) {
@@ -8989,6 +8970,11 @@ static void dump_config(FILE *out, const Config *c) {
                 mf_log_format_name((MfLogFormat)s->log_format));
         if (s->tls_cert[0]) fprintf(out, "    tls_cert %s;\n", s->tls_cert);
         if (s->tls_key[0]) fprintf(out, "    tls_key %s;\n", s->tls_key);
+        if (s->tls_crl[0]) fprintf(out, "    tls_crl %s;\n", s->tls_crl);
+        if (s->tls_client_ca[0])
+            fprintf(out, "    tls_client_ca %s;\n", s->tls_client_ca);
+        if (s->tls_verify_client)
+            fprintf(out, "    tls_verify_client %u;\n", s->tls_verify_client);
         fprintf(out, "    tls_min_version 1.%u;\n", s->tls_min_minor);
         fprintf(out, "    tls_alpn %s;\n", s->tls_alpn);
         for (k = 0; k < s->route_count; k++) {
