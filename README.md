@@ -169,6 +169,8 @@ wildcard, then `default_server`, then the first site on the listener.
 | `cache_entries <n>` | Maximum cached entries (default `512`) |
 | `cache_revalidate <seconds>` | Entry freshness interval in seconds (default `1`; `0` serves cached entries until eviction unless a client requests revalidation) |
 | `cache_max_age <seconds>` | Emits `Cache-Control: public, max-age=...` when non-zero |
+| `health_path <path>` | Built-in JSON health endpoint (`/healthz`); `200` running, `503` paused/draining |
+| `metrics_path <path>` | Built-in Prometheus text metrics endpoint (`/metrics`) |
 
 Static responses include strong `ETag` and `Last-Modified` validators. Minnow
 supports:
@@ -191,6 +193,17 @@ early-hints 1
 early_hint "</style.css>; rel=preload; as=style"
 redirect https://example.com/
 ```
+
+**Built-in health and metrics endpoints** are opt-in per site:
+`health_path /healthz` returns `{"status":"ok","state":"running"}` with `200`
+(or `503` with state `paused`/`draining`), and `metrics_path /metrics` exposes
+Prometheus text metrics (`minnow_up`, `minnow_uptime_seconds`,
+`minnow_workers`, `minnow_build_info`, and per-site `minnow_requests_total`,
+`minnow_requests_4xx_total`, `minnow_requests_5xx_total`,
+`minnow_bytes_sent_total`, `minnow_active_connections`, `minnow_site_state`
+labelled by `site` and `server_name`). They work over HTTP/1.1, HTTP/2 and
+HTTP/3, bypass pause/redirect/response transforms, and still pass through
+configured API gateway auth/rate limits.
 
 ### Compression and precompressed assets
 
