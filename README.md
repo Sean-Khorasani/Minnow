@@ -336,10 +336,11 @@ request header transforms → route/static dispatch → response transforms.
 - **API keys:** constant-time secret comparison across all keys; missing,
   invalid, duplicate or oversized credentials return `401` JSON with
   `WWW-Authenticate: ApiKey`. The matched identity is `$api_key_id`.
-- **Rate limits:** integer milli-token buckets per worker process (capacity
-  `limit`, refill `limit` per `window` seconds, 256-entry bounded table).
-  Denials return `429` JSON with `Retry-After`, `X-RateLimit-Limit` and
-  `X-RateLimit-Remaining: 0`.
+- **Rate limits:** integer milli-token buckets (capacity `limit`, refill
+  `limit` per `window` seconds, 1024-entry bounded table). With `workers > 1`
+  the table is shared across workers through the control block; with a single
+  worker it is process-local. Denials return `429` JSON with `Retry-After`,
+  `X-RateLimit-Limit` and `X-RateLimit-Remaining: 0`.
 - **Request signing (v1):** requires `X-MF-Key-Id`, `X-MF-Timestamp` (Unix
   seconds) and `X-MF-Signature: v1=<64 lowercase hex>`. Canonical string:
 
@@ -587,8 +588,9 @@ See [`examples/README.md`](examples/README.md) for setup details.
   served from precomputed `.br`/`.zst`/`.dcb`/`.dcz` sidecars. Dictionary
   transport validates the embedded dictionary hash and optional ID before
   serving a delta.
-- API gateway rate limits are per worker process (256-entry bounded table) and
-  reset on restart; request signing has no replay cache within the skew window.
+- API gateway rate limits use a bounded 1024-entry table (shared across
+  workers when `workers > 1`) and reset on restart or config reload; request
+  signing has no replay cache within the skew window.
   Secrets are plaintext in the config file and are never logged.
 - TLS 1.2/1.3 suites and groups are fixed for predictable security. mbedTLS
   supports ML-KEM key exchange but not ML-DSA, OCSP stapling, QUIC/HTTP3,
