@@ -10,16 +10,16 @@ HTTPS :8444 (one tls_listen socket, SNI-selected certificates)
 
 | SNI host | Certificate | Minimum TLS | Config |
 |---|---|---|---|
-| `ecdsa.local` (default in `webserver.conf`) | ECDSA P-256 | 1.2 | both |
+| `ecdsa.local` (default in `minnow.conf`) | ECDSA P-256 | 1.2 | both |
 | `ec384.local` | ECDSA P-384 | 1.3 | both |
 | `rsa.local` | RSA-2048 | 1.2 | both |
 | `rsa3072.local` | RSA-3072 | 1.3 | both; per-site JSON logging |
-| `mldsa44.local` (default in `webserver-pq.conf`, plus SNI `localhost`) | ECDSA P-256 + ML-DSA-44 dual cert | 1.2 | `webserver-pq.conf` |
-| `mldsa65.local` | ECDSA P-384 + ML-DSA-65 dual cert | 1.2 | `webserver-pq.conf` |
-| `mldsa87.local` | RSA-3072 + ML-DSA-87 dual cert | 1.2 | `webserver-pq.conf` |
+| `mldsa44.local` (default in `minnow-pq.conf`, plus SNI `localhost`) | ECDSA P-256 + ML-DSA-44 dual cert | 1.2 | `minnow-pq.conf` |
+| `mldsa65.local` | ECDSA P-384 + ML-DSA-65 dual cert | 1.2 | `minnow-pq.conf` |
+| `mldsa87.local` | RSA-3072 + ML-DSA-87 dual cert | 1.2 | `minnow-pq.conf` |
 
-`localhost` is also an SNI alias of `ecdsa.local` in `webserver.conf` and
-of `mldsa44.local` in `webserver-pq.conf`. In `webserver-pq.conf`,
+`localhost` is also an SNI alias of `ecdsa.local` in `minnow.conf` and
+of `mldsa44.local` in `minnow-pq.conf`. In `minnow-pq.conf`,
 `mldsa44.local` is `default_server`, so a browser URL with an IP and no SNI
 (`https://127.0.0.1:8444/`) hits the ML-DSA-44 dual-certificate vhost rather
 than the pure-ECDSA `ecdsa.local` vhost.
@@ -35,7 +35,7 @@ ML-KEM and ML-DSA dual-certificate authentication). Sites with
 `gen-certs.sh` generates all self-signed certificates/keys into `certs/`
 (git-ignored) on first run; `start.sh` calls it automatically. ML-DSA
 material requires an OpenSSL ≥ 3.5 CLI (`PQ_OPENSSL` overrides the search;
-`$HOME/.local/bin/openssl` is tried automatically) and a webserver built with
+`$HOME/.local/bin/openssl` is tried automatically) and a Minnow built with
 `TLS_BACKEND=openssl` against an OpenSSL ≥ 3.5 prefix.
 
 ## Run
@@ -77,7 +77,7 @@ for h in ecdsa ec384 rsa rsa3072; do
 done
 ```
 
-With `webserver-pq.conf` (`sh examples/tls_pq_demo/start.sh pq`) the same
+With `minnow-pq.conf` (`sh examples/tls_pq_demo/start.sh pq`) the same
 works for `mldsa44.local`, `mldsa65.local` and `mldsa87.local`.
 
 Inspect the presented certificate and negotiated group directly. Use an
@@ -149,12 +149,12 @@ Change logging in the config by editing `log_level`/`log_format` globally or
 inside a `server { }` block and restarting (or reload the same config with
 the runtime CLI). **Always target this demo's admin socket**: it uses
 `admin_listen /tmp/minnow-tls-pq-admin.sock`, not the default
-`/tmp/mfws-admin-<uid>.sock`. Running `./webserver log_level debug` without
+`/tmp/mfws-admin-<uid>.sock`. Running `./minnow log_level debug` without
 `--admin` or `MFWS_ADMIN` can fail with `Connection refused` on a stale
 default socket file:
 
 ```sh
-./webserver --admin /tmp/minnow-tls-pq-admin.sock status rsa3072.local | grep -E 'log_|root='
+./minnow --admin /tmp/minnow-tls-pq-admin.sock status rsa3072.local | grep -E 'log_|root='
 ```
 
 Runtime logging changes are shared across both workers through the control
@@ -162,18 +162,18 @@ block and override per-site config for request logs until the server is
 restarted:
 
 ```sh
-./webserver --admin /tmp/minnow-tls-pq-admin.sock log_level          # current runtime level
-./webserver --admin /tmp/minnow-tls-pq-admin.sock log_level debug    # enable verbose request logging
-./webserver --admin /tmp/minnow-tls-pq-admin.sock log_level silent   # silence request logs
-./webserver --admin /tmp/minnow-tls-pq-admin.sock log_level info     # restore info request logs
-./webserver --admin /tmp/minnow-tls-pq-admin.sock log_format         # current runtime format
-./webserver --admin /tmp/minnow-tls-pq-admin.sock log_format json    # all vhosts log JSON
-./webserver --admin /tmp/minnow-tls-pq-admin.sock log_format common  # all vhosts log common format
-./webserver --admin /tmp/minnow-tls-pq-admin.sock ping               # PONG
+./minnow --admin /tmp/minnow-tls-pq-admin.sock log_level          # current runtime level
+./minnow --admin /tmp/minnow-tls-pq-admin.sock log_level debug    # enable verbose request logging
+./minnow --admin /tmp/minnow-tls-pq-admin.sock log_level silent   # silence request logs
+./minnow --admin /tmp/minnow-tls-pq-admin.sock log_level info     # restore info request logs
+./minnow --admin /tmp/minnow-tls-pq-admin.sock log_format         # current runtime format
+./minnow --admin /tmp/minnow-tls-pq-admin.sock log_format json    # all vhosts log JSON
+./minnow --admin /tmp/minnow-tls-pq-admin.sock log_format common  # all vhosts log common format
+./minnow --admin /tmp/minnow-tls-pq-admin.sock ping               # PONG
 
 # Equivalent via environment (must be exported or set on the same command):
 export MFWS_ADMIN=/tmp/minnow-tls-pq-admin.sock
-./webserver log_level debug
+./minnow log_level debug
 ```
 
 Reloading a changed config applies per-site `log_level`/`log_format`, root
@@ -182,8 +182,8 @@ workers/max_connections/admin, listener set, cache/timing and TLS policy
 must stay unchanged):
 
 ```sh
-./webserver --admin /tmp/minnow-tls-pq-admin.sock reload "$PWD/examples/tls_pq_demo/webserver-pq.conf"   # PQ config
-# (in classical mode reload webserver.conf instead; site count/listeners must match)
+./minnow --admin /tmp/minnow-tls-pq-admin.sock reload "$PWD/examples/tls_pq_demo/minnow-pq.conf"   # PQ config
+# (in classical mode reload minnow.conf instead; site count/listeners must match)
 ```
 
 ## Viewing an ML-DSA certificate in a browser
@@ -257,12 +257,12 @@ done
 - **Vendored mbedTLS 3.6.5** (`make`): classical certs on all four SNI
   vhosts, hybrid + raw ML-KEM groups via the patched mbedTLS build; PQ
   certificate auth (`tls_cert_pq`/`tls_key_pq`) fails closed at startup with
-  `pq_auth=0`, so use `webserver.conf` or `start.sh` without `pq`.
+  `pq_auth=0`, so use `minnow.conf` or `start.sh` without `pq`.
 - **OpenSSL 3.0.13** (`make TLS_BACKEND=openssl`): classical certs only (no
   PQ groups/auth); PQ config fails closed.
 - **OpenSSL ≥ 3.5** (tested 4.1.1, `OPENSSL_PREFIX=$HOME/.local/openssl-4.1.1`):
   classical + ML-KEM groups + ML-DSA dual-cert authentication, so both
-  `webserver.conf` and `webserver-pq.conf` (`start.sh pq`) run; the probe
+  `minnow.conf` and `minnow-pq.conf` (`start.sh pq`) run; the probe
   passes all checks including the no-SNI/default and `localhost` ML-DSA-44
   selection, all three ML-DSA parameter sets and six ML-KEM groups.
 
@@ -272,8 +272,8 @@ matrix, fail-closed rules and TLS directives.
 
 ## TLS certificate compression (RFC 8879, zlib-enabled OpenSSL builds)
 
-When `webserver` is linked against an OpenSSL ≥ 4.0 built with `zlib` or
-`zlib-dynamic` (`./webserver --tls-features` prints `cert_compression_zlib=1`),
+When `minnow` is linked against an OpenSSL ≥ 4.0 built with `zlib` or
+`zlib-dynamic` (`./minnow --tls-features` prints `cert_compression_zlib=1`),
 `start.sh` writes a runtime config under `/tmp/minnow/` that adds
 `tls_cert_compression 1` to every TLS vhost above without modifying the tracked
 `.conf` files. All `probe.sh` checks (38/38) continue to pass because clients
