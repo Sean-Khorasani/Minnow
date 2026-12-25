@@ -54,6 +54,8 @@ static void site_defaults(Site *site) {
     site->tls_min_minor = 2;
     site->tls_tickets = 1;
     site->tls_cert_compression = 0;
+    site->tls_verify_client = 0;
+    site->tls_client_ca[0] = 0;
     site->quic_idle_timeout = 30;
     site->http2 = 0;
     site->http2_max_streams = 0;
@@ -598,6 +600,38 @@ static int apply_directive(Parser *ps, char **words, int n) {
             return parser_fail_at(ps, ps->line_no, "tls_crl path is too long");
         site->tls_explicit |= MF_TLS_EXP_CRL;
         site->tls_crl_line = ps->line_no;
+        if (!site->tls_first_line) site->tls_first_line = ps->line_no;
+    } else if (!strcmp(words[0], "tls_client_ca")) {
+        if (!site) site = &cfg->sites[0];
+        if (n != 2 || !words[1][0])
+            return parser_fail_at(ps, ps->line_no,
+                                  "tls_client_ca expects a CA bundle path");
+        if (copy_string(site->tls_client_ca, sizeof(site->tls_client_ca),
+                        words[1]))
+            return parser_fail_at(ps, ps->line_no,
+                                  "tls_client_ca path is too long");
+        site->tls_explicit |= MF_TLS_EXP_CLIENT_CA;
+        site->tls_client_ca_line = ps->line_no;
+        if (!site->tls_first_line) site->tls_first_line = ps->line_no;
+    } else if (!strcmp(words[0], "tls_verify_client")) {
+        unsigned mode;
+        if (!site) site = &cfg->sites[0];
+        if (n != 2)
+            return parser_fail_at(ps, ps->line_no,
+                                  "tls_verify_client expects 0, 1, optional or required");
+        if (!strcmp(words[1], "0") || !strcmp(words[1], "off"))
+            mode = 0;
+        else if (!strcmp(words[1], "optional"))
+            mode = 1;
+        else if (!strcmp(words[1], "1") || !strcmp(words[1], "on") ||
+                 !strcmp(words[1], "required"))
+            mode = 2;
+        else
+            return parser_fail_at(ps, ps->line_no,
+                                  "tls_verify_client expects 0, 1, optional or required");
+        site->tls_verify_client = mode;
+        site->tls_explicit |= MF_TLS_EXP_VERIFY_CLIENT;
+        site->tls_verify_client_line = ps->line_no;
         if (!site->tls_first_line) site->tls_first_line = ps->line_no;
     } else if (!strcmp(words[0], "tls_ocsp_staple")) {
         if (!site) site = &cfg->sites[0];
@@ -1159,6 +1193,14 @@ static int validate(Parser *ps) {
                       "tls_early_data 1 requires quic_listen (QUIC 0-RTT)");
             return -1;
         }
+        if (site->tls_verify_client && !site->tls_client_ca[0]) {
+            set_error(ps->error, ps->error_len, ps->path,
+                      site->tls_verify_client_line
+                          ? site->tls_verify_client_line
+                          : site->tls_listen_line[0],
+                      "tls_verify_client requires tls_client_ca");
+            return -1;
+        }
         if (site->api_auth && site->api_key_count == 0) {
             set_error(ps->error, ps->error_len, ps->path,
                       site->api_auth_line,
@@ -1266,6 +1308,8 @@ static int validate(Parser *ps) {
         if ((site->tls_explicit & (MF_TLS_EXP_CERT | MF_TLS_EXP_KEY |
                                    MF_TLS_EXP_MIN_VER | MF_TLS_EXP_ALPN |
                                    MF_TLS_EXP_TICKETS | MF_TLS_EXP_CRL |
+                                   MF_TLS_EXP_CLIENT_CA |
+                                   MF_TLS_EXP_VERIFY_CLIENT |
                                    MF_TLS_EXP_OCSP | MF_TLS_EXP_CERT_PQ |
                                    MF_TLS_EXP_KEY_PQ |
                                    MF_TLS_EXP_CERT_COMP |
@@ -1550,6 +1594,8 @@ int config_load(const char *path, Config *cfg, char *error, size_t error_len) {
                 cfg->sites[cfg->site_count].tls_cert_pq_line = 0;
                 cfg->sites[cfg->site_count].tls_key_pq_line = 0;
                 cfg->sites[cfg->site_count].tls_crl_line = 0;
+                cfg->sites[cfg->site_count].tls_client_ca_line = 0;
+                cfg->sites[cfg->site_count].tls_verify_client_line = 0;
                 cfg->sites[cfg->site_count].tls_ocsp_line = 0;
                 cfg->sites[cfg->site_count].tls_min_line = 0;
                 cfg->sites[cfg->site_count].tls_alpn_line = 0;
@@ -1651,7 +1697,7 @@ int config_load(const char *path, Config *cfg, char *error, size_t error_len) {
                 return -1;
             }
             {
-                struct { char *field; size_t cap; int line; const char *name; } tf[6];
+                struct { char *field; size_t cap; int line; const char *name; } tf[7];
                 unsigned t;
                 tf[0].field = site->tls_cert; tf[0].cap = sizeof(site->tls_cert);
                 tf[0].line = site->tls_cert_line; tf[0].name = "tls_cert";
@@ -1668,7 +1714,11 @@ int config_load(const char *path, Config *cfg, char *error, size_t error_len) {
                 tf[5].field = site->tls_key_pq;
                 tf[5].cap = sizeof(site->tls_key_pq);
                 tf[5].line = site->tls_key_pq_line; tf[5].name = "tls_key_pq";
-                for (t = 0; t < 6; t++) {
+                tf[6].field = site->tls_client_ca;
+                tf[6].cap = sizeof(site->tls_client_ca);
+                tf[6].line = site->tls_client_ca_line;
+                tf[6].name = "tls_client_ca";
+                for (t = 0; t < 7; t++) {
                     if (!tf[t].field[0]) continue;
                     if (resolve_relative(tf[t].field, tf[t].cap, resolve_path)) {
                         set_error(error, error_len, path,
@@ -1678,7 +1728,7 @@ int config_load(const char *path, Config *cfg, char *error, size_t error_len) {
                     }
                 }
                 if (site->tls_listen_count) {
-                    for (t = 0; t < 6; t++) {
+                    for (t = 0; t < 7; t++) {
                         int line;
                         if (!tf[t].field[0]) continue;
                         line = tf[t].line ? tf[t].line : site->tls_listen_line[0];
