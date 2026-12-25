@@ -4440,6 +4440,9 @@ typedef struct {
     uint64_t site_mask;
 } QuicListener;
 
+typedef struct QuicHs QuicHs;
+static void quic_hs_free(QuicHs *hs);
+
 typedef struct {
     int in_use;
     uint8_t scid[20];       /* server-chosen CID (client's next DCID) */
@@ -4452,6 +4455,7 @@ typedef struct {
     uint64_t idle_ms;
     QuicAntiAmplification aa;
     int address_validated;
+    QuicHs *hs;             /* handshake state after Retry validation */
 } QuicUdpConn;
 
 static QuicListener quic_listeners[16];
@@ -4651,6 +4655,7 @@ static QuicUdpConn *quic_udp_alloc(uint64_t now, uint64_t idle_ms) {
             oldest = &quic_udp_conns[i];
     }
     if (!oldest) return NULL;
+    if (oldest->hs) { quic_hs_free(oldest->hs); oldest->hs = NULL; }
     memset(oldest, 0, sizeof(*oldest));
     oldest->last_ms = now;
     oldest->idle_ms = idle_ms;
@@ -4661,8 +4666,13 @@ static void quic_udp_sweep(uint64_t now) {
     unsigned i;
     for (i = 0; i < MF_QUIC_UDP_MAX_CONNS; i++) {
         if (quic_udp_conns[i].in_use &&
-            now - quic_udp_conns[i].last_ms > quic_udp_conns[i].idle_ms)
+            now - quic_udp_conns[i].last_ms > quic_udp_conns[i].idle_ms) {
+            if (quic_udp_conns[i].hs) {
+                quic_hs_free(quic_udp_conns[i].hs);
+                quic_udp_conns[i].hs = NULL;
+            }
             quic_udp_conns[i].in_use = 0;
+        }
     }
 }
 
@@ -4692,6 +4702,477 @@ static size_t quic_build_vn(uint8_t *out, size_t cap,
     return off;
 }
 
+/* ---------- QUIC TLS 1.3 handshake state (RFC 9001 §4-5) ---------- */
+
+struct QuicHs {
+    MfQuicTls *qtls;
+    int done;
+    int failed;
+    uint8_t peer_scid[20];   /* client's SCID: DCID for our packets */
+    size_t peer_scid_len;
+    /* Packet number spaces: 0 = Initial, 1 = Handshake, 2 = Application */
+    uint64_t next_pn[3];
+    int have_rx_pn[3];
+    uint64_t largest_rx_pn[3];
+    QuicAckState ack[3];
+    /* Protection keys per encryption level (MF_QUIC_ENC_*). */
+    int have_read[4], have_write[4];
+    QuicPacketKeys read_keys[4], write_keys[4];
+    /* CRYPTO streams: receive reassembly + outbound CRYPTO bytes. */
+    QuicCryptoStream rx[4];
+    Buffer tx[4];
+    uint64_t tx_off[4];
+    int send_handshake_done;
+    int handshake_done_sent;
+    int peer_tp_ok;
+};
+
+static void quic_hs_free(QuicHs *hs) {
+    int i;
+    if (!hs) return;
+    if (hs->qtls) mf_quic_tls_destroy(hs->qtls);
+    for (i = 0; i < 4; i++) buffer_free(&hs->tx[i]);
+    free(hs);
+}
+
+static void quic_hs_send_crypto(void *arg, int level, const unsigned char *data,
+                                size_t len) {
+    QuicHs *hs = (QuicHs *)arg;
+    if (!hs || level < 0 || level > 3 || !len) return;
+    if (buffer_append(&hs->tx[level], data, len) != 0) hs->failed = 1;
+}
+
+static void quic_hs_yield_secret(void *arg, int level, int direction, int aead,
+                                 int hash, const unsigned char *secret,
+                                 size_t len) {
+    QuicHs *hs = (QuicHs *)arg;
+    QuicPacketKeys k;
+    if (!hs || level < 0 || level > 3 || (direction != 0 && direction != 1))
+        return;
+    if (quic_derive_packet_keys(hash, aead, secret, len, &k) != 0) {
+        hs->failed = 1;
+        return;
+    }
+    if (direction == 0) { hs->read_keys[level] = k; hs->have_read[level] = 1; }
+    else { hs->write_keys[level] = k; hs->have_write[level] = 1; }
+}
+
+static void quic_hs_got_tp(void *arg, const unsigned char *params, size_t len) {
+    QuicHs *hs = (QuicHs *)arg;
+    QuicTransportParams tp;
+    if (hs && quic_transport_params_decode(params, len, &tp) == 0)
+        hs->peer_tp_ok = 1;
+}
+
+static void quic_hs_alert(void *arg, int code) {
+    QuicHs *hs = (QuicHs *)arg;
+    (void)code;
+    if (hs) hs->failed = 1;
+}
+
+static void quic_init_to_packet_keys(const QuicInitialCrypto *ic,
+                                     QuicPacketKeys *out) {
+    memset(out, 0, sizeof(*out));
+    out->aead = QUIC_AEAD_AES128GCM;
+    out->hp = QUIC_HP_AES;
+    out->key_len = 16;
+    out->hp_key_len = 16;
+    memcpy(out->key, ic->key, 16);
+    memcpy(out->iv, ic->iv, 12);
+    memcpy(out->hp_key, ic->hp, 16);
+}
+
+static int quic_build_local_tp(const QuicUdpConn *c, uint8_t *out, size_t cap,
+                               size_t *out_len) {
+    QuicTransportParams tp;
+    quic_transport_params_defaults(&tp);
+    if (c->odcid_len > 0 && c->odcid_len <= 20) {
+        tp.has_original_dcid = 1;
+        memcpy(tp.original_dcid, c->odcid, c->odcid_len);
+        tp.original_dcid_len = c->odcid_len;
+    }
+    tp.has_initial_scid = 1;
+    memcpy(tp.initial_scid, c->scid, c->scid_len);
+    tp.initial_scid_len = c->scid_len;
+    tp.has_retry_scid = 1;
+    memcpy(tp.retry_scid, c->scid, c->scid_len);
+    tp.retry_scid_len = c->scid_len;
+    tp.max_idle_timeout = c->idle_ms;
+    tp.initial_max_data = 1024u * 1024u;
+    tp.initial_max_stream_data_bidi_local = 256u * 1024u;
+    tp.initial_max_stream_data_bidi_remote = 256u * 1024u;
+    tp.initial_max_stream_data_uni = 256u * 1024u;
+    tp.initial_max_streams_bidi = 64;
+    tp.initial_max_streams_uni = 64;
+    tp.disable_active_migration = 1;
+    return quic_transport_params_encode(&tp, out, cap, out_len);
+}
+
+static QuicHs *quic_hs_create(QuicUdpConn *c, const QuicHeader *h) {
+    QuicHs *hs;
+    uint8_t tp[256];
+    size_t tplen = 0;
+    MfQuicTlsCb cb;
+    char err[128] = "";
+    QuicInitialKeys ik;
+    int i;
+
+    if (!tls_ctx || !c || !h || h->scid_len > 20) return NULL;
+    /* Initial keys: client keys read client->server packets, server keys
+     * write server->client packets (RFC 9001 §5.2; DCID = post-Retry SCID). */
+    if (quic_derive_initial_keys(h->dcid, h->dcid_len, &ik) != 0) return NULL;
+    hs = calloc(1, sizeof(*hs));
+    if (!hs) return NULL;
+    for (i = 0; i < 4; i++) quic_crypto_init(&hs->rx[i]);
+    for (i = 0; i < 3; i++) quic_ack_init(&hs->ack[i]);
+    memcpy(hs->peer_scid, h->scid, h->scid_len);
+    hs->peer_scid_len = h->scid_len;
+    quic_init_to_packet_keys(&ik.client, &hs->read_keys[MF_QUIC_ENC_INITIAL]);
+    quic_init_to_packet_keys(&ik.server, &hs->write_keys[MF_QUIC_ENC_INITIAL]);
+    hs->have_read[MF_QUIC_ENC_INITIAL] = 1;
+    hs->have_write[MF_QUIC_ENC_INITIAL] = 1;
+    if (quic_build_local_tp(c, tp, sizeof(tp), &tplen) != 0) {
+        free(hs);
+        return NULL;
+    }
+    memset(&cb, 0, sizeof(cb));
+    cb.arg = hs;
+    cb.send_crypto = quic_hs_send_crypto;
+    cb.yield_secret = quic_hs_yield_secret;
+    cb.got_transport_params = quic_hs_got_tp;
+    cb.alert = quic_hs_alert;
+    hs->qtls = mf_quic_tls_new(tls_ctx, &cb, tp, tplen, err, sizeof(err));
+    if (!hs->qtls) {
+        free(hs);
+        return NULL;
+    }
+    c->hs = hs;
+    return hs;
+}
+
+static int quic_space_for_level(int level) {
+    return level == MF_QUIC_ENC_INITIAL ? 0
+         : (level == MF_QUIC_ENC_HANDSHAKE ? 1 : 2);
+}
+
+/* Decrypt one protected packet at `level` and feed any CRYPTO frames into the
+ * per-level reassembly stream. Returns 1 when new CRYPTO bytes were queued. */
+static int quic_hs_on_packet(QuicHs *hs, const uint8_t *pkt, size_t pkt_len,
+                             int is_long, int level, size_t pn_offset) {
+    int space = quic_space_for_level(level);
+    uint8_t *work, *plain;
+    size_t pt_len = 0, hdr_len = 0, off;
+    uint64_t pn = 0;
+    int new_crypto = 0;
+
+    if (!hs || pkt_len < 2 || pkt_len > 4096) return 0;
+    if (!hs->have_read[level]) return 0;
+    work = (uint8_t *)malloc(pkt_len);
+    plain = (uint8_t *)malloc(pkt_len);
+    if (!work || !plain) { free(work); free(plain); return 0; }
+    memcpy(work, pkt, pkt_len);
+    if (quic_packet_unprotect(&hs->read_keys[level], is_long,
+                              hs->have_rx_pn[space] ? hs->largest_rx_pn[space] : UINT64_MAX,
+                              work, pkt_len, (int)pn_offset, plain, pkt_len,
+                              &pt_len, &pn, &hdr_len) != 0) {
+        free(work);
+        free(plain);
+        return 0;
+    }
+    (void)quic_ack_record(&hs->ack[space], pn);
+    if (!hs->have_rx_pn[space] || pn > hs->largest_rx_pn[space]) {
+        hs->largest_rx_pn[space] = pn;
+        hs->have_rx_pn[space] = 1;
+    }
+    off = 0;
+    while (off < pt_len) {
+        QuicFrame f;
+        size_t consumed = 0;
+        if (quic_frame_decode(plain + off, pt_len - off, &f, &consumed) != 0)
+            break;
+        off += consumed;
+        if (f.type == QUIC_FRAME_CRYPTO) {
+            if (f.data_len == 0) continue;
+            if (quic_crypto_receive(&hs->rx[level], f.offset, f.data, f.data_len) != 0) {
+                hs->failed = 1;
+                break;
+            }
+            new_crypto = 1;
+        } else if (f.type == QUIC_FRAME_CONNECTION_CLOSE ||
+                   f.type == QUIC_FRAME_CONNECTION_CLOSE_APP) {
+            hs->failed = 1;
+            break;
+        }
+    }
+    free(work);
+    free(plain);
+    return new_crypto;
+}
+
+/* Process coalesced QUIC packets in one UDP datagram. */
+static void quic_hs_process_datagram(QuicHs *hs, const QuicUdpConn *c,
+                                     const uint8_t *buf, size_t len) {
+    size_t off = 0;
+    while (off < len) {
+        QuicHeader hx;
+        if (quic_header_parse(buf + off, len - off, c->scid_len, &hx) != 0)
+            break;
+        if (hx.is_long) {
+            size_t pkt_len;
+            if (hx.version != QUIC_VERSION_V1) break;
+            if (hx.length > len - off - hx.header_len) break;
+            pkt_len = hx.header_len + (size_t)hx.length;
+            if (hx.packet_type == QUIC_PKT_INITIAL)
+                quic_hs_on_packet(hs, buf + off, pkt_len, 1,
+                                  MF_QUIC_ENC_INITIAL, hx.pn_offset);
+            else if (hx.packet_type == QUIC_PKT_HANDSHAKE)
+                quic_hs_on_packet(hs, buf + off, pkt_len, 1,
+                                  MF_QUIC_ENC_HANDSHAKE, hx.pn_offset);
+            off += pkt_len;
+        } else {
+            if (hs->have_read[MF_QUIC_ENC_APPDATA])
+                quic_hs_on_packet(hs, buf + off, len - off, 0,
+                                  MF_QUIC_ENC_APPDATA, 1 + c->scid_len);
+            break;
+        }
+    }
+}
+
+/* Feed contiguous CRYPTO bytes to the TLS engine and drive the handshake. */
+static void quic_hs_drive(QuicHs *hs) {
+    uint8_t tmp[2048];
+    int lvl;
+
+    if (!hs || !hs->qtls || hs->failed) return;
+    for (lvl = 0; lvl < 4; lvl++) {
+        for (;;) {
+            size_t avail = quic_crypto_available(&hs->rx[lvl]);
+            size_t want, got;
+            if (avail == 0) break;
+            want = avail < sizeof(tmp) ? avail : sizeof(tmp);
+            got = quic_crypto_consume(&hs->rx[lvl], tmp, want);
+            if (got == 0) break;
+            if (mf_quic_tls_feed(hs->qtls, lvl, tmp, got) != 0) {
+                hs->failed = 1;
+                return;
+            }
+        }
+    }
+    if (mf_quic_tls_done(hs->qtls)) {
+        if (!hs->done) { hs->done = 1; hs->send_handshake_done = 1; }
+        return;
+    }
+    {
+        int r = mf_quic_tls_handshake(hs->qtls);
+        if (r < 0) hs->failed = 1;
+        else if (r == 1 && !hs->done) {
+            hs->done = 1;
+            hs->send_handshake_done = 1;
+        }
+    }
+}
+
+/* Build one protected packet for (level, space) if it has ACK/CRYPTO/done
+ * content. `pad` appends PADDING frames (used for the 1200-byte Initial
+ * requirement). Returns 1 if a packet was written, 0 if nothing to send,
+ * -1 on error. */
+static int quic_hs_build_packet(QuicUdpConn *c, QuicHs *hs, int level, int space,
+                                size_t pad, uint8_t *out, size_t cap,
+                                size_t *out_len) {
+    uint8_t payload[1400], hdr[64], ackbuf[64];
+    size_t plen = 0, hdr_len = 0;
+    const int pn_len = 2;
+    const int is_long = (level != MF_QUIC_ENC_APPDATA);
+    const int ptype = (level == MF_QUIC_ENC_INITIAL) ? QUIC_PKT_INITIAL
+                                                      : QUIC_PKT_HANDSHAKE;
+    uint64_t pn = hs->next_pn[space];
+
+    *out_len = 0;
+    if (!hs->have_write[level]) return 0;
+    if (hs->ack[space].ack_needed && hs->ack[space].nranges > 0) {
+        int an = quic_ack_build_frame(&hs->ack[space], ackbuf, sizeof(ackbuf));
+        if (an > 0) { memcpy(payload + plen, ackbuf, (size_t)an); plen += (size_t)an; }
+    }
+    if (hs->tx[level].len > 0) {
+        size_t frame_hdr = quic_varint_len(hs->tx_off[level]) + 3;
+        size_t max_chunk = sizeof(payload) - plen - frame_hdr - 4;
+        size_t chunk = hs->tx[level].len;
+        int cn;
+        if (chunk > max_chunk) chunk = max_chunk;
+        /* Keep TLS ServerHello (can be ~1.2 KiB with PQ key shares) whole in
+         * one Initial packet so the peer has Handshake keys before it reads
+         * a coalesced Handshake packet. */
+        {
+            size_t cap_chunk = (level == MF_QUIC_ENC_INITIAL) ? 1250 : 900;
+            if (chunk > cap_chunk) chunk = cap_chunk;
+        }
+        cn = quic_frame_encode_crypto(payload + plen, sizeof(payload) - plen,
+                                      hs->tx_off[level],
+                                      (const uint8_t *)hs->tx[level].data, chunk);
+        if (cn > 0) {
+            plen += (size_t)cn;
+            hs->tx_off[level] += chunk;
+            memmove(hs->tx[level].data, hs->tx[level].data + chunk,
+                    hs->tx[level].len - chunk);
+            hs->tx[level].len -= chunk;
+        }
+    }
+    if (level == MF_QUIC_ENC_APPDATA && hs->send_handshake_done &&
+        !hs->handshake_done_sent) {
+        payload[plen++] = QUIC_FRAME_HANDSHAKE_DONE;
+        hs->handshake_done_sent = 1;
+        hs->send_handshake_done = 0;
+    }
+    if (plen == 0 && pad == 0) return 0;
+    if (plen + pad > sizeof(payload)) return -1;
+    if (pad) { memset(payload + plen, 0, pad); plen += pad; }
+    {
+        uint64_t length = (uint64_t)(pn_len + plen + 16);
+        if (is_long) {
+            int hl = quic_header_build_long(hdr, sizeof(hdr), ptype, QUIC_VERSION_V1,
+                                            hs->peer_scid, hs->peer_scid_len,
+                                            c->scid, c->scid_len, NULL, 0,
+                                            length, pn_len);
+            hdr_len = (size_t)hl;
+        } else {
+            int hl = quic_header_build_short(hdr, sizeof(hdr), hs->peer_scid,
+                                             hs->peer_scid_len, pn_len);
+            if (hl < 0) return -1;
+            hdr_len = (size_t)hl;
+        }
+    }
+    if (quic_pn_encode(hdr + hdr_len, sizeof(hdr) - hdr_len, pn, pn_len) != pn_len)
+        return -1;
+    if (quic_packet_protect(&hs->write_keys[level], is_long, pn, pn_len,
+                            hdr, hdr_len + (size_t)pn_len, (int)hdr_len,
+                            payload, plen, out, cap, out_len) != 0) {
+        return -1;
+    }
+    hs->next_pn[space] = pn + 1;
+    return 1;
+}
+
+static size_t quic_hs_initial_plen(const QuicHs *hs) {
+    uint8_t tmp[2048];
+    size_t plen = 0;
+    if (hs->ack[0].ack_needed && hs->ack[0].nranges > 0) {
+        int an = quic_ack_build_frame(&hs->ack[0], tmp, sizeof(tmp));
+        if (an > 0) plen += (size_t)an;
+    }
+    if (hs->tx[MF_QUIC_ENC_INITIAL].len > 0) {
+        size_t chunk = hs->tx[MF_QUIC_ENC_INITIAL].len;
+        int cn;
+        if (chunk > 1250) chunk = 1250;
+        cn = quic_frame_encode_crypto(tmp, sizeof(tmp),
+                                      hs->tx_off[MF_QUIC_ENC_INITIAL],
+                                      (const uint8_t *)hs->tx[MF_QUIC_ENC_INITIAL].data,
+                                      chunk);
+        if (cn > 0) plen += (size_t)cn;
+    }
+    return plen;
+}
+
+/* Send any pending handshake flights / ACKs. Initial CRYPTO/ACK goes in its
+ * own datagram (padded to >=1200 bytes when it has ack-eliciting content) and
+ * Handshake/1-RTT packets follow in a second datagram, so a peer that needs
+ * ServerHello to install Handshake keys is not asked to decrypt a coalesced
+ * Handshake packet from the same datagram. */
+static void quic_hs_flush(int li, QuicUdpConn *c, QuicHs *hs) {
+    uint8_t initpkt[1600], tail[2048];
+    size_t init_len = 0, tail_len = 0, hlen;
+    int built[3] = {0, 0, 0};
+    int spaces[3] = {0, 1, 2};
+    int k;
+
+    if (!hs || hs->failed || !c->address_validated) return;
+
+    if (hs->have_write[MF_QUIC_ENC_HANDSHAKE]) {
+        int r = quic_hs_build_packet(c, hs, MF_QUIC_ENC_HANDSHAKE, 1, 0,
+                                     tail + tail_len, sizeof(tail) - tail_len, &hlen);
+        if (r == 1) { tail_len += hlen; built[1] = 1; }
+    }
+    if (hs->have_write[MF_QUIC_ENC_APPDATA]) {
+        int r = quic_hs_build_packet(c, hs, MF_QUIC_ENC_APPDATA, 2, 0,
+                                     tail + tail_len, sizeof(tail) - tail_len, &hlen);
+        if (r == 1) { tail_len += hlen; built[2] = 1; }
+    }
+    if (hs->have_write[MF_QUIC_ENC_INITIAL]) {
+        size_t plen = quic_hs_initial_plen(hs);
+        if (plen > 0) {
+            const int pn_len = 2;
+            size_t pad = 0, hdr_len = 0;
+            uint8_t hdr[64];
+            int it;
+            for (it = 0; it < 8; it++) {
+                uint64_t length = (uint64_t)(pn_len + plen + pad + 16);
+                int hl = quic_header_build_long(hdr, sizeof(hdr), QUIC_PKT_INITIAL,
+                                                QUIC_VERSION_V1, hs->peer_scid,
+                                                hs->peer_scid_len, c->scid,
+                                                c->scid_len, NULL, 0, length, pn_len);
+                size_t tot;
+                if (hl < 0) { hdr_len = 0; break; }
+                hdr_len = (size_t)hl;
+                tot = hdr_len + (size_t)pn_len + plen + pad + 16;
+                /* Pad to at least 1200; iterate because a wider Length
+                 * varint shifts the total by one byte. */
+                if (tot < 1200) { pad += 1200 - tot; continue; }
+                if (tot > 1200 && pad >= tot - 1200) {
+                    pad -= tot - 1200;
+                    continue;
+                }
+                break;
+            }
+            if (hdr_len > 0) {
+                int r = quic_hs_build_packet(c, hs, MF_QUIC_ENC_INITIAL, 0, pad,
+                                             initpkt, sizeof(initpkt), &init_len);
+                if (r == 1) built[0] = 1;
+            }
+        }
+    }
+    if (built[0] && init_len > 0) {
+        if (quic_aa_can_send(&c->aa, init_len)) {
+            quic_send_to(quic_listeners[li].fd, &c->peer, c->peer_len,
+                         initpkt, init_len);
+            quic_aa_on_sent(&c->aa, init_len);
+        }
+    }
+    if (tail_len > 0) {
+        if (quic_aa_can_send(&c->aa, tail_len)) {
+            quic_send_to(quic_listeners[li].fd, &c->peer, c->peer_len,
+                         tail, tail_len);
+            quic_aa_on_sent(&c->aa, tail_len);
+        }
+    }
+    for (k = 0; k < 3; k++)
+        if (built[k]) hs->ack[spaces[k]].ack_needed = 0;
+}
+
+static QuicUdpConn *quic_udp_find_scid(const uint8_t *cid, size_t len) {
+    unsigned i;
+    for (i = 0; i < MF_QUIC_UDP_MAX_CONNS; i++) {
+        QuicUdpConn *k = &quic_udp_conns[i];
+        if (k->in_use && k->scid_len == len && memcmp(k->scid, cid, len) == 0)
+            return k;
+    }
+    return NULL;
+}
+
+static void quic_hs_after_rx(int li, QuicUdpConn *c, int new_crypto) {
+    if (!c->hs) return;
+    if (c->hs->failed) {
+        quic_hs_free(c->hs);
+        c->hs = NULL;
+        return;
+    }
+    if (new_crypto || !c->hs->done) quic_hs_drive(c->hs);
+    if (c->hs && c->hs->failed) {
+        quic_hs_free(c->hs);
+        c->hs = NULL;
+        return;
+    }
+    if (c->hs) quic_hs_flush(li, c, c->hs);
+}
+
 static void quic_handle_datagram(int li, const uint8_t *buf, size_t len,
                                  const struct sockaddr_storage *src,
                                  socklen_t srclen) {
@@ -4705,6 +5186,20 @@ static void quic_handle_datagram(int li, const uint8_t *buf, size_t len,
     unsigned i;
 
     if (len == 0) return;
+
+    /* Short header (1-RTT) on an established connection. */
+    if ((buf[0] & 0x80) == 0) {
+        if (len < 1 + MF_QUIC_SCID_LEN) return;
+        c = quic_udp_find_scid(buf + 1, MF_QUIC_SCID_LEN);
+        if (!c || !c->address_validated || !c->hs) return;
+        if (!quic_peer_equal(&c->peer, src)) return;
+        c->last_ms = now;
+        quic_aa_on_received(&c->aa, len);
+        quic_hs_process_datagram(c->hs, c, buf, len);
+        quic_hs_after_rx(li, c, 1);
+        return;
+    }
+
     if (quic_header_parse(buf, len, 0, &h) != 0) return;
     if (!h.is_long || h.version == 0) return;
 
@@ -4718,10 +5213,8 @@ static void quic_handle_datagram(int li, const uint8_t *buf, size_t len,
         quic_send_to(lfd, src, srclen, out, vn);
         return;
     }
-    if (h.packet_type != QUIC_PKT_INITIAL) return;
-    /* RFC 9000 §14.1: servers MUST discard Initial packets in UDP datagrams
-     * smaller than the minimum 1200-byte maximum datagram size. */
-    if (len < 1200) return;
+    if (h.packet_type != QUIC_PKT_INITIAL && h.packet_type != QUIC_PKT_HANDSHAKE)
+        return;
 
     /* Existing connection by server-chosen SCID (client's post-Retry DCID)
      * or by the original client-chosen DCID (retransmitted Initial). */
@@ -4745,6 +5238,20 @@ static void quic_handle_datagram(int li, const uint8_t *buf, size_t len,
         c->peer = *src;
         c->peer_len = srclen;
     }
+
+    if (h.packet_type == QUIC_PKT_HANDSHAKE) {
+        if (!c || !c->address_validated || !c->hs) return;
+        c->last_ms = now;
+        quic_aa_on_received(&c->aa, len);
+        quic_hs_process_datagram(c->hs, c, buf, len);
+        quic_hs_after_rx(li, c, 1);
+        return;
+    }
+
+    /* Initial packet. RFC 9000 §14.1: servers MUST discard Initial packets in
+     * UDP datagrams smaller than the 1200-byte minimum. */
+    if (len < 1200) return;
+
     if (c) {
         c->last_ms = now;
         quic_aa_on_received(&c->aa, len);
@@ -4753,10 +5260,6 @@ static void quic_handle_datagram(int li, const uint8_t *buf, size_t len,
                              src, now, MF_QUIC_RETRY_MAX_AGE_MS)) {
             c->address_validated = 1;
             c->aa.address_validated = 1;
-            /* TLS 1.3 Initial handling (ServerHello flight over CRYPTO
-             * stream using connection Initial keys) is wired above this
-             * ingress layer; nothing else to send at the transport gate. */
-            return;
         }
     } else {
         c = quic_udp_alloc(now, idle_ms);
@@ -4774,6 +5277,15 @@ static void quic_handle_datagram(int li, const uint8_t *buf, size_t len,
         c->address_validated = 0;
         quic_aa_init(&c->aa);
         quic_aa_on_received(&c->aa, len);
+    }
+
+    if (c->address_validated) {
+        if (!c->hs) {
+            if (!quic_hs_create(c, &h)) return; /* backend lacks QUIC TLS */
+        }
+        quic_hs_process_datagram(c->hs, c, buf, len);
+        quic_hs_after_rx(li, c, 1);
+        return;
     }
 
     /* Unvalidated (or wrong/absent token): send Retry if the 3x
@@ -5557,7 +6069,7 @@ static int setup_tls(void) {
 
     for (i = 0; i < cfg.site_count; i++) {
         Site *s = &cfg.sites[i];
-        if (!s->tls_listen_count) continue;
+        if (!s->tls_listen_count && !s->quic_listen_count) continue;
         if (first < 0) first = (int)i;
         if (s->tls_min_minor != 3) all13 = 0;
         if (!s->tls_tickets) all_tickets = 0;
@@ -5584,7 +6096,7 @@ static int setup_tls(void) {
     }
     for (i = 0; i < cfg.site_count; i++) {
         Site *s = &cfg.sites[i];
-        if (!s->tls_listen_count) continue;
+        if (!s->tls_listen_count && !s->quic_listen_count) continue;
         if ((s->tls_cert_pq[0] || s->tls_key_pq[0]) &&
             (!tls_cap || !tls_cap->mldsa)) {
             int line = s->tls_cert_pq[0] ? s->tls_cert_pq_line
@@ -5706,10 +6218,11 @@ int main(int argc, char **argv) {
         MfTlsContext *tctx = NULL;
         const MfTlsCapability *tcap = NULL;
         mf_tls_context_create(&tctx, &tcap);
-        printf("backend=%s cert_compression_zlib=%d mldsa=%d\n",
+        printf("backend=%s cert_compression_zlib=%d mldsa=%d quic_tls=%d\n",
                (tcap && tcap->name) ? tcap->name : "none",
                (tcap && tcap->cert_compression) ? 1 : 0,
-               (tcap && tcap->mldsa) ? 1 : 0);
+               (tcap && tcap->mldsa) ? 1 : 0,
+               (tcap && tcap->quic_tls) ? 1 : 0);
         if (tctx) mf_tls_context_destroy(tctx);
         return 0;
     }
