@@ -5479,6 +5479,11 @@ static int make_quic_listener(const Address *address) {
 #ifdef SO_REUSEPORT
     setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &one, sizeof(one));
 #endif
+    {
+        int bufsz = 1024 * 1024;
+        setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &bufsz, sizeof(bufsz));
+        setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &bufsz, sizeof(bufsz));
+    }
     if (bind(fd, (struct sockaddr *)&storage, addrlen)) {
         perror("bind(udp)");
         exit(1);
