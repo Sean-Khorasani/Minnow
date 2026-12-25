@@ -134,12 +134,10 @@ void mf_stat_request(unsigned idx, int status, uint64_t bytes) {
                            __ATOMIC_RELAXED);
 }
 
-/* Process-shared spinlock protecting the connection free list and counters.
- * The previous lock-free Treiber stack was vulnerable to ABA/lost slots under
- * multi-worker churn (leaked conn_count/active counters and stale rows). */
-static inline void ctl_conn_lock(MfCtl *ctl) {
-    while (__atomic_exchange_n(&ctl->conn_lock, 1u, __ATOMIC_ACQUIRE)) {
-        while (__atomic_load_n(&ctl->conn_lock, __ATOMIC_RELAXED)) {
+/* Process-shared spinlocks (short critical sections only). */
+static inline void ctl_spin_lock(volatile uint32_t *lock) {
+    while (__atomic_exchange_n(lock, 1u, __ATOMIC_ACQUIRE)) {
+        while (__atomic_load_n(lock, __ATOMIC_RELAXED)) {
 #if defined(__x86_64__) || defined(__i386__)
             __asm__ __volatile__("pause");
 #endif
@@ -147,8 +145,20 @@ static inline void ctl_conn_lock(MfCtl *ctl) {
     }
 }
 
+static inline void ctl_spin_unlock(volatile uint32_t *lock) {
+    __atomic_store_n(lock, 0u, __ATOMIC_RELEASE);
+}
+
+/* Protects the connection free list, row lifecycle and per-site active
+ * counters across workers.  The previous lock-free Treiber stack was
+ * vulnerable to ABA/lost slots under multi-worker churn (leaked
+ * conn_count/active counters and stale rows). */
+static inline void ctl_conn_lock(MfCtl *ctl) {
+    ctl_spin_lock(&ctl->conn_lock);
+}
+
 static inline void ctl_conn_unlock(MfCtl *ctl) {
-    __atomic_store_n(&ctl->conn_lock, 0u, __ATOMIC_RELEASE);
+    ctl_spin_unlock(&ctl->conn_lock);
 }
 
 uint32_t mf_conn_add(uint32_t fd, unsigned site, uint64_t now) {
@@ -172,7 +182,7 @@ uint32_t mf_conn_add(uint32_t fd, unsigned site, uint64_t now) {
         __atomic_store_n(&row->opened_ms, now, __ATOMIC_RELAXED);
         __atomic_store_n(&row->deadline, 0u, __ATOMIC_RELAXED);
         __atomic_store_n(&row->in_use, 1u, __ATOMIC_RELEASE);
-        mf_ctl->conn_count++;
+        __atomic_fetch_add(&mf_ctl->conn_count, 1u, __ATOMIC_RELAXED);
         if (site < cfg.site_count)
             __atomic_fetch_add(&mf_ctl->sites[site].active, 1u,
                                __ATOMIC_RELAXED);
@@ -196,14 +206,20 @@ void mf_conn_set_site(uint32_t slot, unsigned site) {
     uint32_t old;
     if (!mf_ctl || slot >= MF_CTL_MAX_CONNS || site >= cfg.site_count) return;
     row = &mf_ctl->conns[slot];
-    if (!__atomic_load_n(&row->in_use, __ATOMIC_ACQUIRE)) return;
-    old = __atomic_exchange_n(&row->site,
-                              site < cfg.site_count ? site : UINT32_MAX,
-                              __ATOMIC_ACQ_REL);
-    if (old == site) return;
-    if (old < cfg.site_count)
-        __atomic_fetch_sub(&mf_ctl->sites[old].active, 1u, __ATOMIC_RELAXED);
-    __atomic_fetch_add(&mf_ctl->sites[site].active, 1u, __ATOMIC_RELAXED);
+    ctl_conn_lock(mf_ctl);
+    if (!__atomic_load_n(&row->in_use, __ATOMIC_ACQUIRE)) {
+        ctl_conn_unlock(mf_ctl);
+        return;
+    }
+    old = __atomic_exchange_n(&row->site, site, __ATOMIC_ACQ_REL);
+    if (old != site) {
+        if (old < cfg.site_count)
+            __atomic_fetch_sub(&mf_ctl->sites[old].active, 1u,
+                               __ATOMIC_RELAXED);
+        __atomic_fetch_add(&mf_ctl->sites[site].active, 1u,
+                           __ATOMIC_RELAXED);
+    }
+    ctl_conn_unlock(mf_ctl);
 }
 
 /* Copies the client address into the connection-table row (best effort). */
@@ -211,9 +227,12 @@ void mf_conn_set_client(uint32_t slot, const char *client) {
     struct ConnRow *row;
     if (!mf_ctl || !client || slot >= MF_CTL_MAX_CONNS) return;
     row = &mf_ctl->conns[slot];
-    if (!__atomic_load_n(&row->in_use, __ATOMIC_ACQUIRE)) return;
-    strncpy(row->client, client, sizeof(row->client) - 1);
-    row->client[sizeof(row->client) - 1] = 0;
+    ctl_conn_lock(mf_ctl);
+    if (__atomic_load_n(&row->in_use, __ATOMIC_ACQUIRE)) {
+        strncpy(row->client, client, sizeof(row->client) - 1);
+        row->client[sizeof(row->client) - 1] = 0;
+    }
+    ctl_conn_unlock(mf_ctl);
 }
 
 void mf_conn_del(uint32_t slot) {
@@ -232,8 +251,9 @@ void mf_conn_del(uint32_t slot) {
         if (site < cfg.site_count)
             __atomic_fetch_sub(&mf_ctl->sites[site].active, 1u,
                                __ATOMIC_RELAXED);
-        if (mf_ctl->conn_count)
-            mf_ctl->conn_count--;
+        if (__atomic_load_n(&mf_ctl->conn_count, __ATOMIC_RELAXED))
+            __atomic_fetch_sub(&mf_ctl->conn_count, 1u, __ATOMIC_RELAXED);
+        row->client[0] = 0;
     }
     head = mf_ctl->conn_free_head;
     mf_ctl->free_list[slot] = head;
@@ -287,6 +307,7 @@ void mf_admin_set_path(const char *path) {
 void mf_ctl_set_config(const char *path) {
     MfCtl *ctl = mf_ctl;
     if (!ctl || !path || !path[0]) return;
+    ctl_spin_lock(&ctl->config_lock);
     {
         size_t n = strlen(path);
         if (n >= sizeof(ctl->config_path)) n = sizeof(ctl->config_path) - 1;
@@ -294,9 +315,28 @@ void mf_ctl_set_config(const char *path) {
         ctl->config_path[n] = 0;
     }
     {
-        uint64_t g = __atomic_load_n(&ctl->config_gen, __ATOMIC_ACQUIRE);
+        uint64_t g = __atomic_load_n(&ctl->config_gen, __ATOMIC_RELAXED);
         __atomic_store_n(&ctl->config_gen, g + 1, __ATOMIC_RELEASE);
     }
+    ctl_spin_unlock(&ctl->config_lock);
+}
+
+uint64_t mf_ctl_config_snapshot(char *out, size_t cap) {
+    MfCtl *ctl = mf_ctl;
+    uint64_t gen;
+    if (!out || !cap) return 0;
+    out[0] = 0;
+    if (!ctl) return 0;
+    ctl_spin_lock(&ctl->config_lock);
+    gen = __atomic_load_n(&ctl->config_gen, __ATOMIC_RELAXED);
+    if (ctl->config_path[0]) {
+        size_t n = strlen(ctl->config_path);
+        if (n >= cap) n = cap - 1;
+        memcpy(out, ctl->config_path, n);
+        out[n] = 0;
+    }
+    ctl_spin_unlock(&ctl->config_lock);
+    return gen;
 }
 
 const char *mf_admin_socket_path(void) {
@@ -535,24 +575,28 @@ int mf_admin_command(const char *line, int argc, char **argv, Buffer *out) {
         buffer_puts(out, "slot fd site state age_ms deadline client\n");
         for (i = 0; i < MF_CTL_MAX_CONNS; i++) {
             const struct ConnRow *row = &mf_ctl->conns[i];
+            uint64_t opened, dl;
+            uint32_t site, fd, state;
+            char client[48];
             if (!__atomic_load_n(&row->in_use, __ATOMIC_ACQUIRE)) continue;
-            {
-                uint64_t opened =
-                    __atomic_load_n(&row->opened_ms, __ATOMIC_RELAXED);
-                uint64_t dl = __atomic_load_n(&row->deadline, __ATOMIC_RELAXED);
-                uint32_t site = __atomic_load_n(&row->site, __ATOMIC_RELAXED);
-                char client[48];
-                memcpy(client, row->client, sizeof(client));
-                client[sizeof(client) - 1] = 0;
-                buffer_printf(out, "%u %u %s %u %llu %s %s\n", i,
-                              (unsigned)__atomic_load_n(&row->fd,
-                                                        __ATOMIC_RELAXED),
-                              site < cfg.site_count ? "" : "?",
-                              (unsigned)__atomic_load_n(&row->state,
-                                                        __ATOMIC_RELAXED),
-                              (unsigned long long)(now - opened),
-                              dl ? "set" : "-", client);
+            ctl_conn_lock(mf_ctl);
+            if (!__atomic_load_n(&row->in_use, __ATOMIC_ACQUIRE)) {
+                ctl_conn_unlock(mf_ctl);
+                continue;
             }
+            fd = __atomic_load_n(&row->fd, __ATOMIC_RELAXED);
+            state = __atomic_load_n(&row->state, __ATOMIC_RELAXED);
+            site = __atomic_load_n(&row->site, __ATOMIC_RELAXED);
+            opened = __atomic_load_n(&row->opened_ms, __ATOMIC_RELAXED);
+            dl = __atomic_load_n(&row->deadline, __ATOMIC_RELAXED);
+            memcpy(client, row->client, sizeof(client));
+            client[sizeof(client) - 1] = 0;
+            ctl_conn_unlock(mf_ctl);
+            buffer_printf(out, "%u %u %s %u %llu %s %s\n", i,
+                          (unsigned)fd, site < cfg.site_count ? "" : "?",
+                          (unsigned)state,
+                          (unsigned long long)(now - opened),
+                          dl ? "set" : "-", client);
         }
     } else if (!strcmp(word, "pause") || !strcmp(word, "resume") ||
                !strcmp(word, "enable") || !strcmp(word, "drain") ||
