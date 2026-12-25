@@ -91,15 +91,19 @@ test: $(TARGET)
 	@sh test/run_tests.sh ./$(TARGET) ./$(CONF)
 
 # Standalone RFC 7541 HPACK + RFC 9113 frame codec unit tests (no TLS needed).
-test-codecs: test/test_hpack_h2 test/test_deflate
+test-codecs: test/test_hpack_h2 test/test_deflate test/test_quic
 	./test/test_hpack_h2
 	./test/test_deflate
+	./test/test_quic
 
 test/test_hpack_h2: test/test_hpack_h2.c test/hpack_vectors.h src/hpack.c src/hpack.h src/http2.c src/http2.h src/util.c src/util.h
 	$(CC) $(CFLAGS) -Isrc -o $@ test/test_hpack_h2.c src/hpack.c src/http2.c src/util.c
 
 test/test_deflate: test/test_deflate.c src/deflate.c src/deflate.h src/util.c src/util.h
 	$(CC) $(CFLAGS) -Isrc -o $@ test/test_deflate.c src/deflate.c src/util.c
+
+test/test_quic: test/test_quic.c src/quic.c src/quic.h
+	$(CC) $(CFLAGS) -Isrc -o $@ test/test_quic.c src/quic.c
 
 # ML-KEM known-answer test against the reduced NIST ACVP vector subset.
 test-pq: test/pq/test_pq
@@ -128,5 +132,5 @@ install: $(TARGET)
 	install -m 644 $(CONF) $(DESTDIR)$(PREFIX)/etc/$(TARGET)/$(CONF)
 
 clean:
-	rm -f $(OBJS) src/tls/tls_mbedtls.o src/tls/tls_openssl.o src/header_end_x86_64.o test/pq/test_pq test/pq/test_dsa test/test_hpack_h2 test/test_deflate $(TARGET) $(TLS_STAMP)
+	rm -f $(OBJS) src/tls/tls_mbedtls.o src/tls/tls_openssl.o src/header_end_x86_64.o test/pq/test_pq test/pq/test_dsa test/test_hpack_h2 test/test_deflate test/test_quic $(TARGET) $(TLS_STAMP)
 	$(MAKE) -C $(MBEDTLS_DIR) clean
