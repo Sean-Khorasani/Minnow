@@ -291,9 +291,10 @@ fastcgi /php  127.0.0.1:9000 /srv/app/index.php
 ws      /ws   127.0.0.1:4000
 ```
 
-- **`proxy`** forwards HTTP/1.1 requests (including POST bodies and trailers)
-  with `X-Forwarded-For`, `X-Forwarded-For-Server`, `X-Real-IP` and rewritten
-  `Host`/`X-Forwarded-Host`.
+- **`proxy`** forwards HTTP/1.1 requests (including POST bodies and trailers).
+  It rewrites `Host` to the upstream authority, preserves the client Host in
+  `X-Forwarded-Host`, appends the client address to `X-Forwarded-For`, and sets
+  `X-Real-IP` and `X-Forwarded-For-Server` (the local listener address).
 - **`fastcgi`** emits standard CGI-style parameters (`REQUEST_METHOD`,
   `REQUEST_URI`, `QUERY_STRING`, `SCRIPT_NAME`, `SCRIPT_FILENAME`,
   `CONTENT_TYPE`, `CONTENT_LENGTH`, `REMOTE_ADDR`, `SERVER_PORT`).
@@ -537,7 +538,7 @@ examples/       runnable demos and sample applications
 
 ## Examples
 
-Fourteen runnable examples live under [`examples/`](examples/README.md), each
+Fifteen runnable examples live under [`examples/`](examples/README.md), each
 with its own README and start scripts.
 
 | Port | Example | Shows |
@@ -551,6 +552,7 @@ with its own README and start scripts.
 | 8086 | `examples/fastapi-inventory/` | FastAPI/Uvicorn + SQLite behind reverse proxy |
 | 8087 | `examples/sinatra-linkloom/` | Ruby Sinatra + SQLite behind reverse proxy |
 | 8092 | `examples/zero_downtime_reload/` | Live config reload without dropped requests |
+| 8443 | `examples/tls_demo/` | HTTPS + SNI certificate selection |
 | 8094, 8444 | `examples/tls_pq_demo/` | TLS/SNI, HTTP→HTTPS redirect, ML-KEM/ML-DSA showcase |
 | 8095, 8445 | `examples/microservices_gateway/` | TLS API gateway with SNI vhosts and live reload |
 | 8096, 8446 | `examples/http2_demo/` | h2c + TLS ALPN HTTP/2, gzip and precompressed assets |
