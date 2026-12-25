@@ -209,9 +209,10 @@ static void build_header(Cache *cache, CacheEntry *entry) {
     buffer_printf(&buf, "ETag: %s\r\n", entry->etag);
     buffer_printf(&buf, "Last-Modified: %s\r\n", date);
     /* No trailing blank line and no Connection header here: those are
-     * request-dependent and appended per request by serve_static(). */
-    if (cache->cache_max_age)
-        buffer_printf(&buf, "Cache-Control: public, max-age=%u\r\n", cache->cache_max_age);
+     * request-dependent and appended per request by serve_static(). Cache-Control
+     * is also appended per response so a reloaded cache_max_age applies to
+     * already-cached entries. */
+    (void)cache;
     free(entry->header);
     entry->header = buf.data;
     entry->header_len = buf.len;
