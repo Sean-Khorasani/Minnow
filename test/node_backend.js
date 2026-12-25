@@ -17,7 +17,8 @@ http.createServer((req, res) => {
                 method: req.method, url: req.url, addr,
                 body: body.slice(0, 256),
                 trailers: req.trailers || {},
-                headers: {'content-length': req.headers['content-length'] || null}
+                headers: {'content-length': req.headers['content-length'] || null},
+                req_headers: req.headers
             }));
         });
     } else if (path.startsWith('/big')) {
