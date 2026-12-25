@@ -630,13 +630,14 @@ static int apply_directive(Parser *ps, char **words, int n) {
                               "tls_sct (certificate transparency) is not "
                               "supported by this build");
     } else if (!strcmp(words[0], "tls_early_data")) {
+        if (!site) site = &cfg->sites[0];
         if (n != 2 || (strcmp(words[1], "0") && strcmp(words[1], "1")))
             return parser_fail_at(ps, ps->line_no,
                                   "tls_early_data expects 0 or 1");
-        if (words[1][0] == '1')
-            return parser_fail_at(ps, ps->line_no,
-                                  "tls_early_data 1 is not supported "
-                                  "(0-RTT is off by default)");
+        site->tls_early_data = words[1][0] == '1' ? 1 : 0;
+        site->tls_early_data_line = ps->line_no;
+        site->tls_explicit |= MF_TLS_EXP_EARLY_DATA;
+        if (!site->tls_first_line) site->tls_first_line = ps->line_no;
     } else if (!strcmp(words[0], "early-hints")) {
         if (!site) site = &cfg->sites[0]; /* flat file: implicit site */
         if (n != 2 || (strcmp(words[1], "0") && strcmp(words[1], "1")))
@@ -946,6 +947,12 @@ static int validate(Parser *ps) {
                       "quic_listen requires TLS 1.3 (tls_min_version 1.3)");
             return -1;
         }
+        if (site->tls_early_data && !site->quic_listen_count) {
+            set_error(ps->error, ps->error_len, ps->path,
+                      site->tls_early_data_line,
+                      "tls_early_data 1 requires quic_listen (QUIC 0-RTT)");
+            return -1;
+        }
         {
             unsigned k;
             for (k = 0; k < site->name_count; k++) {
@@ -968,7 +975,8 @@ static int validate(Parser *ps) {
                                    MF_TLS_EXP_TICKETS | MF_TLS_EXP_CRL |
                                    MF_TLS_EXP_OCSP | MF_TLS_EXP_CERT_PQ |
                                    MF_TLS_EXP_KEY_PQ |
-                                   MF_TLS_EXP_CERT_COMP)) &&
+                                   MF_TLS_EXP_CERT_COMP |
+                                   MF_TLS_EXP_EARLY_DATA)) &&
             !site->tls_listen_count && !site->quic_listen_count) {
             int line = site->tls_first_line;
             set_error(ps->error, ps->error_len, ps->path, line,
@@ -1233,6 +1241,7 @@ int config_load(const char *path, Config *cfg, char *error, size_t error_len) {
                 cfg->sites[cfg->site_count].tls_alpn_line = 0;
                 cfg->sites[cfg->site_count].tls_tickets_line = 0;
                 cfg->sites[cfg->site_count].tls_cert_compression_line = 0;
+                cfg->sites[cfg->site_count].tls_early_data_line = 0;
                 cfg->sites[cfg->site_count].tls_first_line = 0;
                 cfg->site_count++;
                 ps.cur = &cfg->sites[cfg->site_count - 1];
