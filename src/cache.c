@@ -185,7 +185,16 @@ static void evict_lru(Cache *cache, size_t need) {
 /* ---------- response header block ---------- */
 
 static void build_etag(char out[48], const MfStat *st) {
-    uint64_t hash = fnv1a(st, sizeof(*st));
+    /* Hash fields explicitly: struct padding must never leak into ETags. */
+    MfStat copy;
+    uint64_t hash;
+    memset(&copy, 0, sizeof(copy));
+    copy.size = st->size;
+    copy.mtime_sec = st->mtime_sec;
+    copy.mtime_nsec = st->mtime_nsec;
+    copy.device = st->device;
+    copy.inode = st->inode;
+    hash = fnv1a(&copy, sizeof(copy));
     snprintf(out, 48, "\"%016llx\"", (unsigned long long)hash);
 }
 
