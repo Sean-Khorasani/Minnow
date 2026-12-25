@@ -207,4 +207,49 @@ int quic_frame_encode_connection_close(uint8_t *out, size_t cap,
                                        uint64_t error_code, uint64_t frame_type,
                                        const uint8_t *reason, size_t reason_len);
 
+/* --- Packet headers (RFC 9000 §17) --- */
+
+/* Parsed header view. For short headers, dcid_len must be supplied by the
+ * caller (it is not encoded on the wire). header_len is the byte offset of
+ * the packet number; pn_offset == header_len. */
+typedef struct {
+    int is_long;
+    int packet_type;      /* long: 0..3 (Initial/0-RTT/Handshake/Retry);
+                             -1 for Version Negotiation or short header */
+    uint32_t version;     /* long only (0 for short) */
+    uint8_t first_byte;
+    uint8_t dcid[20];
+    size_t dcid_len;
+    uint8_t scid[20];     /* long only */
+    size_t scid_len;
+    const uint8_t *token; /* Initial/Retry token points into input; else NULL */
+    size_t token_len;
+    uint64_t length;      /* Length field (long headers except Retry) */
+    size_t header_len;    /* bytes before packet number */
+    size_t pn_offset;     /* == header_len (short: 1 + dcid_len) */
+} QuicHeader;
+
+/* Parse a QUIC packet header.
+ * - Rejects non-v1-wire truncation: for Initial/Handshake/0-RTT the Length
+ *   field must not exceed the remaining bytes.
+ * - Version 0 is parsed as Version Negotiation (fixed-bit/unused checks).
+ * - Retry: token is everything before the 16-byte integrity tag.
+ * Returns 0 on success, -1 on malformed input. */
+int quic_header_parse(const uint8_t *buf, size_t len, size_t short_dcid_len,
+                      QuicHeader *out);
+
+/* Build a long header. For Initial the token length field and token bytes are
+ * written; for Retry the token is written raw (caller appends the 16-byte
+ * integrity tag) and length is ignored; for Handshake/0-RTT only Length is
+ * written. Returns total header bytes or -1 on error/capacity. */
+int quic_header_build_long(uint8_t *out, size_t cap, int type, uint32_t version,
+                           const uint8_t *dcid, size_t dcid_len,
+                           const uint8_t *scid, size_t scid_len,
+                           const uint8_t *token, size_t token_len,
+                           uint64_t length, int pn_len);
+
+/* Build a short header (fixed bit set, spin 0, reserved 0, key phase 0). */
+int quic_header_build_short(uint8_t *out, size_t cap, const uint8_t *dcid,
+                            size_t dcid_len, int pn_len);
+
 #endif /* MF_QUIC_H */
