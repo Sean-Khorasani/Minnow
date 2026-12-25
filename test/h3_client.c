@@ -604,6 +604,33 @@ int main(int argc, char **argv) {
         }
     }
 
+    /* Abuse: DATA frame before HEADERS on a request stream must make the
+     * server close the connection (H3_FRAME_UNEXPECTED) without crashing. */
+    {
+        SSL *bad = SSL_new_stream(conn, 0);
+        int closed = 0;
+        if (bad) {
+            const unsigned char badframe[] = { 0x00, 0x01, 'x' };
+            if (write_all(bad, badframe, sizeof(badframe)) != 0 ||
+                !SSL_stream_conclude(bad, 0))
+                closed = 0;
+            for (int i = 0; i < 4000 && !closed; i++) {
+                unsigned char tmp[64];
+                size_t nread = 0;
+                int r = SSL_read_ex(bad, tmp, sizeof(tmp), &nread);
+                if (r == 1) continue;
+                int ec = SSL_get_error(bad, r);
+                if (ec == SSL_ERROR_ZERO_RETURN) closed = 1;
+                else if (ec != SSL_ERROR_WANT_READ && ec != SSL_ERROR_WANT_WRITE)
+                    closed = 1;
+                SSL_handle_events(conn);
+                usleep(500);
+            }
+            SSL_free(bad);
+        }
+        check(closed, "malformed-data-before-headers-closes");
+    }
+
     for (int i = 0; i < nins; i++) {
         SSL_free(ins[i].ssl);
         buffer_free(&ins[i].data);
