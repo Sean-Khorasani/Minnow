@@ -48,6 +48,9 @@ void http_header_iter_init(const HttpRequest *request, const char *data,
 int http_header_next(HttpHeaderIter *iter, Slice *name, Slice *value);
 int slice_ieq(Slice slice, const char *text);
 int http_header_hop(Slice name);
+/* True when a Cache-Control field triggers origin revalidation
+ * (no-cache, no-store, or max-age=0, quote-aware). */
+int http_cache_control_no_cache(Slice value);
 
 /* RFC 9110 §12.5.3 Accept-Encoding weights (q * 1000, 0..1000; -1 = unset). */
 typedef struct {
