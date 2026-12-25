@@ -18,12 +18,14 @@ repository root; optional tools are explicitly skipped when absent.
     make compare                 # Minnow vs nginx vs Caddy via ab
     sh test/install_qa_tools.sh  # install Hypothesis + h2spec into user paths
 
-Latest `sh test/run_qa.sh ./webserver` result:
+Latest `PATH=/tmp/opencode/AFLplusplus:$PATH sh test/run_qa.sh ./webserver`
+result (AFL++ built from source into /tmp for this run; on hosts without
+AFL++ the runner prints `QA-SKIP fuzz-afl` and continues):
 
     QA-PASS unit-codecs
     QA-PASS fuzz-lite
     QA-PASS fuzz-libfuzzer
-    QA-SKIP fuzz-afl (afl-fuzz/afl-clang-fast not installed; libFuzzer covered)
+    QA-PASS fuzz-afl
     QA-PASS hypothesis-properties
     QA-PASS conformance-h2spec
     QA-PASS benchmark-regression
@@ -32,7 +34,7 @@ Latest `sh test/run_qa.sh ./webserver` result:
     QA-PASS asan-live-server
     QA-PASS static-analysis
     QA-PASS dependency-osv
-    QA summary: 11 passed, 0 failed, 1 skipped
+    QA summary: 12 passed, 0 failed, 0 skipped
 
 ## Fuzz testing
 
@@ -51,7 +53,9 @@ Latest `sh test/run_qa.sh ./webserver` result:
   `AFL_USE_ASAN=1 afl-clang-fast -DMF_AFL_DRIVER` (persistent `__AFL_LOOP` +
   stdin driver). `run_qa.sh` runs a 3-second `afl-fuzz` smoke test when
   `afl-fuzz`/`afl-clang-fast` are installed and otherwise emits an explicit
-  `QA-SKIP` (not installed on the current host; no false pass).
+  `QA-SKIP` (no false pass). With AFL++ 4.x built from source locally:
+  `QA-PASS fuzz-afl`, 3-second run found 887 corpus items, **27.76% coverage,
+  0 crashes, 0 timeouts** (`test/fuzz_target_afl` executed ~5-8 us/input).
 
 ## Property-based testing (Hypothesis)
 
@@ -65,7 +69,9 @@ Hypothesis strategies (`MF_PROP_EXAMPLES` overrides examples, default 50):
 - random methods/headers/paths produce well-formed HTTP/1 responses with
   matching Content-Length (HEAD has no body);
 - HMAC-SHA256 request signing: generated valid signatures pass, target
-  tampering and body tampering are rejected with `401 invalid_signature`.
+  tampering and body tampering are rejected with `401 invalid_signature`
+  (gateway auth/signing runs before path-error responses so a tampered
+  dot-segment target still returns `401` rather than `403`).
 
 Local result: `property probe: 5 passed, 0 failed`.
 
