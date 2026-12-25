@@ -112,6 +112,7 @@ inheriting those defaults:
 workers 2
 max_connections 1024
 admin_listen /run/minnow-admin.sock
+log_file /var/log/minnow/access.log
 
 server {
     listen 0.0.0.0:8080
@@ -125,8 +126,9 @@ Rules and conventions:
 
 - One level of `server { }` blocks is supported (no nesting). A flat file
   without blocks is one implicit site.
-- Relative paths in `root`, `tls_*`, `tls_crl`, `tls_ocsp_staple` and `tls_ech_*`
-  resolve against the config file’s directory.
+- Relative paths in `root`, `tls_*`, `tls_crl`, `tls_ocsp_staple`,
+  `tls_ech_*`, `tls_client_ca` and `log_file` resolve against the config
+  file’s directory.
 - Invalid configs and conflicting directives fail closed at startup with
   `path:line` errors.
 - `max_connections` is per worker. Each worker process has its own static cache
@@ -139,6 +141,7 @@ Rules and conventions:
 | `workers <n>` | Worker processes to fork (default `1`) |
 | `max_connections <n>` | Per-worker connection limit (default `1024`) |
 | `admin_listen <path>\|none` | Runtime control Unix socket; enabled by default at `/tmp/mfws-admin-<uid>.sock` |
+| `log_file <path>` | Global append-only log destination (default stderr); `SIGHUP` reopens after rotation |
 | `listen <addr:port>` | Plaintext HTTP listener (repeatable per site) |
 | `tls_listen <addr:port>` | HTTPS listener; requires `tls_cert` and `tls_key` in the same scope |
 | `quic_listen <addr:port>` | HTTP/3 over UDP listener; requires TLS material and a QUIC-capable backend |
@@ -381,15 +384,25 @@ emits one line per completed request unless suppressed by `log_level`; request
 IDs are 16 hex characters (a client `X-Request-Id` up to 16 characters is
 echoed).
 
+Logs go to stderr by default; set the global `log_file <path>` directive to
+append to a file (relative paths resolve against the config directory). In
+worker processes log lines are enqueued to a bounded asynchronous queue drained
+by a dedicated writer thread, so a slow disk or full pipe never blocks the
+event loop; sustained overflow drops lines and writes a warning. Send `SIGHUP`
+to the master process (or process group) to reopen the log file after rotating
+it.
+
 ```text
 127.0.0.1 [24/Dec/2026:12:00:00 -0700] "GET / HTTP/1.1" 200 4375 "https://example.test/" "curl/8.5.0" req_id=3f2a9c01
-{"ts":"[24/Dec/2026:12:00:00 -0700]","level":"info","req_id":"3f2a9c01","client":"127.0.0.1","method":"GET","target":"/","proto":"HTTP/1.1","status":200,"bytes":4375,"referer":"https://example.test/","ua":"curl/8.5.0"}
+{"ts":"[24/Dec/2026:12:00:00 -0700]","level":"info","req_id":"3f2a9c01","client":"127.0.0.1","method":"GET","target":"/","proto":"HTTP/1.1","status":200,"bytes":4375,"referer":"https://example.test/","ua":"curl/8.5.0","latency_us":1234,"latency_ms":1.234}
 ```
 
 The `common` layout is
 `client [local-time offset] "METHOD target proto" status bytes "referer" "user-agent" req_id=<id>`.
-Absent headers are logged as `""`; quoted fields are escaped and bounded so
-headers cannot forge log lines.
+JSON logs carry the same fields plus numeric `latency_us`/`latency_ms` request
+durations. Absent headers are logged as `""`; quoted fields are escaped and
+bounded so headers cannot forge log lines, and JSON strings are emitted as
+valid UTF-8 with invalid byte sequences replaced by U+FFFD.
 
 ## Operations
 
@@ -458,8 +471,10 @@ be changed live.
 - Each worker owns its own cache and gateway rate-limit state; choose `workers`
   for available CPU cores and capacity, and use a shared cache/rate-limit layer
   externally if strict cross-worker limits are required.
-- Keep `log_level` at `info` or lower in hot paths; use a reverse proxy or log
-  collector for long-term retention.
+- Keep `log_level` at `info` or lower in hot paths. Use `log_file` plus
+  `SIGHUP` rotation (rename the old file and signal the master) instead of
+  piping through a blocking consumer; the async queue keeps the event loop
+  responsive and drops lines when full.
 - `admin_listen` should point to a protected runtime directory owned by the
   service account.
 - Send `SIGTERM` or use `./minnow quit` for graceful shutdown.
