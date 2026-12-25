@@ -99,10 +99,10 @@ int quic_varint_decode(const uint8_t *buf, size_t len, uint64_t *v, size_t *cons
     uint8_t prefix;
     size_t n;
     uint64_t val;
-    if (!buf || !v || len == 0) return -1;
+    if (MF_UNLIKELY(!buf || !v || len == 0)) return -1;
     prefix = buf[0] >> 6;
     n = (size_t)1u << prefix;
-    if (len < n) return -1;
+    if (MF_UNLIKELY(len < n)) return -1;
     val = (uint64_t)(buf[0] & 0x3f);
     if (n == 2) {
         val = (val << 8) | buf[1];
@@ -676,7 +676,8 @@ int quic_transport_params_decode(const uint8_t *buf, size_t len,
 static int qf_varint(const uint8_t *buf, size_t len, size_t *off, uint64_t *out) {
     size_t n = 0;
     if (*off >= len) return -1;
-    if (quic_varint_decode(buf + *off, len - *off, out, &n) != 0) return -1;
+    if (MF_UNLIKELY(quic_varint_decode(buf + *off, len - *off, out, &n) != 0))
+        return -1;
     *off += n;
     return 0;
 }
