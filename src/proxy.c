@@ -26,6 +26,7 @@
  * buffered in memory (response transforms/gzip only apply to buffered
  * responses). */
 #define PROXY_STREAM_THRESHOLD (256u * 1024u)
+#define PROXY_MAX_HEADER (64u * 1024u)
 #define PROXY_POOL_MAX 32
 #define PROXY_POOL_IDLE_MS 30000ull
 
@@ -237,6 +238,13 @@ static void finish(Proxy *p, int status) {
  * arrive. Returns 0 = all accepted, 1 = buffered (client queue full),
  * -1 = fatal (client gone); finish() has been called for -1. */
 static int stream_to_client(Proxy *p, const char *data, size_t len) {
+    if (p->pending.len) {
+        if (buffer_append(&p->pending, data, len)) {
+            finish(p, 502);
+            return -1;
+        }
+        return 1;
+    }
     while (len) {
         ssize_t w = p->client->write(p->client->ctx, data, len);
         if (w > 0) {
@@ -304,7 +312,14 @@ static int parse_status(const char *raw, size_t header_len) {
 /* Consume a complete header block from recv; sets body framing. */
 static void parse_headers(Proxy *p) {
     ptrdiff_t end = mf_header_end(p->recv.data, p->recv.len);
-    if (end < 0) return;
+    if (end < 0) {
+        if (p->recv.len > PROXY_MAX_HEADER) finish(p, 502);
+        return;
+    }
+    if ((size_t)end > PROXY_MAX_HEADER) {
+        finish(p, 502);
+        return;
+    }
     p->headers_done = 1;
     p->status = parse_status(p->recv.data, (size_t)end);
     {
@@ -368,6 +383,32 @@ static void parse_headers(Proxy *p) {
         if (rem) memmove(p->recv.data, p->recv.data + end, rem);
         p->recv.len = rem;
     }
+}
+
+/* Switch a buffered response to close-delimited streaming once its body
+ * grows past the streaming threshold (chunked or EOF-delimited upstreams
+ * without an upfront Content-Length). */
+static int proxy_start_stream_late(Proxy *p) {
+    if (p->streaming) return 0;
+    if (buffer_puts(&p->response, "Connection: close\r\n\r\n")) {
+        finish(p, 502);
+        return -1;
+    }
+    p->streaming = 1;
+    p->stream_with_length = 0;
+    if (stream_to_client(p, p->response.data, p->response.len) < 0) {
+        buffer_free(&p->response);
+        return -1;
+    }
+    buffer_free(&p->response);
+    if (p->body.len) {
+        if (stream_to_client(p, p->body.data, p->body.len) < 0) {
+            buffer_free(&p->body);
+            return -1;
+        }
+        buffer_free(&p->body);
+    }
+    return 0;
 }
 
 /* Parse the next chunk-size line from recv[parsed..]. */
@@ -462,6 +503,10 @@ static void pump_body(Proxy *p) {
                             finish(p, 502);
                             return;
                         }
+                        if (p->body.len > PROXY_STREAM_THRESHOLD) {
+                            if (proxy_start_stream_late(p) < 0) return;
+                            buffered = p->pending.len ? 1 : 0;
+                        }
                     }
                     p->body_done += take;
                     p->chunk_remaining -= take;
@@ -496,13 +541,19 @@ static void pump_body(Proxy *p) {
          * chunk bytes (and possibly the terminal chunk) are still in recv. */
         if (p->eof && !blocked) finish(p, 502);
     } else { /* body_mode == 2: body runs until the backend closes */
+        size_t avail = p->recv.len - p->parsed;
         if (p->streaming) {
-            if (stream_to_client(p, p->recv.data + p->parsed,
-                                 p->recv.len - p->parsed) < 0)
+            if (stream_to_client(p, p->recv.data + p->parsed, avail) < 0)
                 return;
         } else {
-            buffer_append(&p->body, p->recv.data + p->parsed,
-                          p->recv.len - p->parsed);
+            if (avail && buffer_append(&p->body, p->recv.data + p->parsed,
+                                       avail)) {
+                finish(p, 502);
+                return;
+            }
+            if (p->body.len > PROXY_STREAM_THRESHOLD) {
+                if (proxy_start_stream_late(p) < 0) return;
+            }
         }
         p->parsed = 0;
         p->recv.len = 0;
@@ -671,7 +722,7 @@ Backend *backend_create_proxy(const Route *route,
 }
 
 static int proxy_try_retry(Proxy *p) {
-    if (p->retried || !p->from_pool) return -1;
+    if (p->retried || !p->from_pool || p->streaming) return -1;
     p->retried = 1;
     if (p->fd >= 0) close(p->fd);
     p->fd = connect_backend(&p->address);
@@ -713,12 +764,17 @@ static int proxy_want(const Backend *b) {
     return BEV_READ;
 }
 
+static int proxy_result(const Proxy *p) {
+    if (p->streaming) return 1; /* response already started: close/drain */
+    return p->status ? -1 : 1;
+}
+
 static int proxy_event(Backend *b, int event) {
     Proxy *p = (Proxy *)b;
     if (event == BEV_TIMEOUT) {
-        if (p->done) return p->status ? -1 : 1;
+        if (p->done) return proxy_result(p);
         finish(p, 504);
-        return -1;
+        return proxy_result(p);
     }
     if (event == BEV_FLUSH) {
         /* The client sink became writable again: drain the pending body
@@ -735,7 +791,7 @@ static int proxy_event(Backend *b, int event) {
             }
             if (w == 0) break;
             finish(p, 502);
-            return -1;
+            return proxy_result(p);
         }
         if (off) {
             memmove(p->pending.data, p->pending.data + off,
@@ -747,12 +803,12 @@ static int proxy_event(Backend *b, int event) {
             /* Resume parsing any body bytes already read into p->recv;
              * the backend may have nothing further to send. */
             pump_body(p);
-            if (p->done) return p->status ? -1 : 1;
+            if (p->done) return proxy_result(p);
             return 0;
         }
-        return p->status ? -1 : 1;
+        return proxy_result(p);
     }
-    if (p->done) return p->status ? -1 : 1;
+    if (p->done) return proxy_result(p);
     if (event == BEV_WRITE) {
         if (!p->connected) {
             int error = 0;
@@ -761,7 +817,7 @@ static int proxy_event(Backend *b, int event) {
             if (error) {
                 if (proxy_try_retry(p) == 0) return BEV_RECONNECT;
                 finish(p, 502);
-                return -1;
+                return proxy_result(p);
             }
             p->connected = 1;
         }
@@ -778,7 +834,7 @@ static int proxy_event(Backend *b, int event) {
                 if (!p->headers_done && proxy_try_retry(p) == 0)
                     return BEV_RECONNECT;
                 finish(p, 502);
-                return -1;
+                return proxy_result(p);
             }
         }
         return 0;
@@ -791,16 +847,16 @@ static int proxy_event(Backend *b, int event) {
         ssize_t n;
         if (buffer_reserve(&p->recv, 16384)) {
             finish(p, 502);
-            return -1;
+            return proxy_result(p);
         }
         n = read(p->fd, p->recv.data + p->recv.len, p->recv.cap - p->recv.len - 1);
         if (n > 0) {
             p->recv.len += (size_t)n;
             p->recv.data[p->recv.len] = 0;
             if (!p->headers_done) parse_headers(p);
-            if (p->done) return p->status ? -1 : 1;
+            if (p->done) return proxy_result(p);
             if (p->headers_done) pump_body(p);
-            if (p->done) return p->status ? -1 : 1;
+            if (p->done) return proxy_result(p);
             if (p->streaming && p->pending.len) return 0;
             continue;
         }
@@ -809,19 +865,19 @@ static int proxy_event(Backend *b, int event) {
             if (!p->headers_done) {
                 if (proxy_try_retry(p) == 0) return BEV_RECONNECT;
                 finish(p, 502);
-                return -1;
+                return proxy_result(p);
             }
             pump_body(p);
-            if (p->done) return p->status ? -1 : 1;
+            if (p->done) return proxy_result(p);
             if (p->streaming && p->pending.len) return 0;
             finish(p, 502);
-            return -1;
+            return proxy_result(p);
         }
         if (errno == EINTR) continue;
         if (errno == EAGAIN || errno == EWOULDBLOCK) break;
         if (!p->headers_done && proxy_try_retry(p) == 0) return BEV_RECONNECT;
         finish(p, 502);
-        return -1;
+        return proxy_result(p);
     }
     return 0;
 }
