@@ -20,7 +20,6 @@
 #include "quic.h"
 #include "quic_recovery.h"
 #include "slab.h"
-#include "uring.h"
 #include "runtime.h"
 #include "tls_api.h"
 #include "util.h"
@@ -172,10 +171,6 @@ struct Conn {
     uint32_t ep_events;     /* last registered client epoll event mask */
     int write_active;       /* inline write pump recursion guard */
     int watch_out;          /* client fd has EPOLLOUT interest (state 1)? */
-    int sp_r, sp_w;         /* splice pipe for cleartext large files */
-    size_t sp_pending;      /* bytes currently in sp_r waiting for socket */
-    int uring_inflight;     /* async io_uring file->pipe splice pending */
-    int uring_deferred;     /* closing; freed when completion arrives */
     int closing;
     int fake;               /* stack Conn used by HTTP/3 static bridge */
     char req_id[17];        /* unique request ID, empty until assigned */
@@ -187,10 +182,6 @@ struct Conn {
 };
 
 static MfGateway g_gateway;
-
-static MfUring g_uring;
-static int g_uring_state; /* 0 = uninitialised, 1 = ready, -1 = unavailable */
-static int g_uring_inited;
 
 static MfSlab g_conn_slab;
 static int g_conn_slab_ready;
@@ -306,7 +297,6 @@ static void dl_clear(Conn *c) {
 int ep_fd; /* the worker's epoll instance (non-static: runtime.c registers
             * admin connections and the admin listener on it) */
 static void conn_close(Conn *c);
-static void conn_pipe_close(Conn *c);
 static void handle_write(Conn *c);
 static void send_error(Conn *c, int status);
 static void conn_update(Conn *c);
@@ -332,81 +322,6 @@ static const char *req_slice_cstr(char *buf, size_t cap, const Slice *s) {
     memcpy(buf, s->p, s->n);
     buf[s->n] = 0;
     return buf;
-}
-
-static int uring_ready(void) {
-    if (g_uring_state) return g_uring_state == 1;
-    if (g_uring_inited) return 0;
-    g_uring_inited = 1;
-    if (mf_uring_init(&g_uring, 64) != 0) {
-        g_uring_state = -1;
-        return 0;
-    }
-    {
-        struct epoll_event ev;
-        memset(&ev, 0, sizeof(ev));
-        ev.events = EPOLLIN;
-        ev.data.ptr = (void *)(uintptr_t)3u;
-        if (epoll_ctl(ep_fd, EPOLL_CTL_ADD, g_uring.fd, &ev) != 0) {
-            mf_uring_destroy(&g_uring);
-            g_uring_state = -1;
-            return 0;
-        }
-    }
-    g_uring_state = 1;
-    return 1;
-}
-
-static void uring_handle_completions(void) {
-    MfUringCqe cq[16];
-    unsigned n, i;
-    if (g_uring_state != 1) return;
-    n = mf_uring_reap(&g_uring, cq, 16);
-    for (i = 0; i < n; i++) {
-        Conn *c = (Conn *)(uintptr_t)cq[i].user_data;
-        if (!c) continue;
-        c->uring_inflight = 0;
-        if (c->uring_deferred) {
-            /* Cleanup already done by conn_close(); free now. */
-            conn_free(c);
-            continue;
-        }
-        if (c->closing) continue;
-        if (cq[i].res > 0) {
-            size_t got = (size_t)cq[i].res;
-            if ((uint64_t)got > c->file_rem) got = (size_t)c->file_rem;
-            c->file_off += (uint64_t)got;
-            c->file_rem -= (uint64_t)got;
-            c->sp_pending += got;
-        } else if (cq[i].res < 0 && cq[i].res != -EAGAIN &&
-                   cq[i].res != -EINTR) {
-            /* Submission failed asynchronously: fall back to sendfile(). */
-            conn_pipe_close(c);
-        }
-        conn_update(c);
-    }
-}
-
-static int file_uring_submit(Conn *c) {
-    size_t cnt;
-    int rc;
-    if (!c->entry || c->entry->data || c->sp_w < 0 || c->uring_inflight ||
-        c->file_rem == 0)
-        return -1;
-    if (!uring_ready()) return -1;
-    cnt = c->file_rem > 16384u ? 16384u : (size_t)c->file_rem;
-    rc = mf_uring_submit_splice(&g_uring, (int)c->entry->file, c->file_off,
-                                c->sp_w, (uint64_t)-1, (unsigned)cnt,
-                                (uint64_t)(uintptr_t)c);
-    if (rc != 0) return -1;
-    c->uring_inflight = 1;
-    return 0;
-}
-
-static void conn_pipe_close(Conn *c) {
-    if (c->sp_r >= 0) { close(c->sp_r); c->sp_r = -1; }
-    if (c->sp_w >= 0) { close(c->sp_w); c->sp_w = -1; }
-    c->sp_pending = 0;
 }
 
 static void conn_close(Conn *c) {
@@ -448,18 +363,11 @@ static void conn_close(Conn *c) {
     if (c->tls) { mf_tls_conn_destroy(c->tls); c->tls = NULL; }
     if (c->h2s) { h2_session_destroy(c->h2s); c->h2s = NULL; }
     c->be_fd = -1;
-    conn_pipe_close(c);
     buffer_free(&c->in);
     buffer_free(&c->out);
     buffer_free(&c->early);
     buffer_free(&c->gw_req_headers);
     if (active_conns) active_conns--;
-    if (c->uring_inflight && g_uring_state == 1) {
-        /* io_uring still references the pipe; the completion reaper will
-         * release the connection once the kernel returns the splice. */
-        c->uring_deferred = 1;
-        return;
-    }
     /* Defer free until the whole epoll batch has been dispatched. */
     c->dl_next = reap_head;
     reap_head = c;
@@ -959,10 +867,9 @@ static void conn_update(Conn *c) {
             if (ww || (pending && !c->tls_out_wait_read))
                 events |= EPOLLOUT;
         } else {
-            int pending = c->out.len != 0 || c->sp_pending > 0 ||
+            int pending = c->out.len != 0 ||
                           (c->mem_body && c->mem_body_off < c->mem_body_len) ||
-                          (c->entry && !c->entry->data && c->file_rem > 0 &&
-                           !c->uring_inflight);
+                          (c->entry && !c->entry->data && c->file_rem > 0);
             events = pending ? EPOLLOUT : EPOLLIN;
         }
     }
@@ -4822,99 +4729,42 @@ static void handle_write_body(Conn *c) {
                     return;
                 }
             }
-            if (c->file_rem == 0 && c->sp_pending == 0) {
-                conn_pipe_close(c);
+            if (c->file_rem == 0) {
                 finish_request(c); /* file/range fully streamed (or HEAD) */
                 return;
             }
-#ifdef __linux__
-            /* Zero-copy kernel splice path: file -> pipe -> socket. On any
-             * splice failure the remaining bytes fall back to sendfile(). */
-            for (;;) {
-                if (c->sp_pending > 0) {
-                    ssize_t m = splice(c->sp_r, NULL, c->fd, NULL,
-                                       c->sp_pending,
-                                       SPLICE_F_MOVE | SPLICE_F_NONBLOCK);
-                    if (m > 0) {
-                        c->sp_pending -= (size_t)m;
-                        if (c->sp_pending == 0 && c->file_rem == 0) {
-                            conn_pipe_close(c);
+            {
+                /* Direct nonblocking sendfile loop: the kernel copies from
+                 * the cached fd to the socket without per-chunk pipe
+                 * round trips. On EAGAIN resume when EPOLLOUT fires. */
+                for (;;) {
+                    off_t soff = (off_t)c->file_off;
+                    size_t cnt = c->file_rem > (4u * 1024u * 1024u)
+                                     ? (4u * 1024u * 1024u)
+                                     : (size_t)c->file_rem;
+                    n = sendfile(c->fd, (int)c->entry->file, &soff, cnt);
+                    if (MF_LIKELY(n > 0)) {
+                        c->file_off += (uint64_t)n;
+                        c->file_rem -= (uint64_t)n;
+                        if (c->file_rem == 0) {
                             finish_request(c);
                             return;
                         }
                         continue;
                     }
-                    if (m < 0 && errno == EINTR) continue;
-                    if (m < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                    if (MF_UNLIKELY(n == 0)) {
+                        finish_request(c);
+                        return;
+                    }
+                    if (errno == EINTR) continue;
+                    if (errno == EAGAIN || errno == EWOULDBLOCK) {
                         conn_update(c);
                         return;
                     }
-                    break;
-                }
-                if (c->sp_r < 0) {
-                    int pp[2];
-                    if (pipe2(pp, O_NONBLOCK | O_CLOEXEC) != 0) break;
-                    c->sp_r = pp[0];
-                    c->sp_w = pp[1];
-                }
-                if (file_uring_submit(c) == 0) {
-                    /* Async file->pipe splice queued; epoll on the io_uring
-                     * fd wakes us when the kernel completes it. */
-                    conn_update(c);
+                    conn_close(c);
                     return;
                 }
-                {
-                    off_t so = (off_t)c->file_off;
-                    size_t cnt = c->file_rem > (1024u * 1024u)
-                                     ? (1024u * 1024u) : (size_t)c->file_rem;
-                    ssize_t sn = splice((int)c->entry->file, &so, c->sp_w,
-                                        NULL, cnt,
-                                        SPLICE_F_MOVE | SPLICE_F_NONBLOCK);
-                    if (sn > 0) {
-                        c->file_off += (uint64_t)sn;
-                        c->file_rem -= (uint64_t)sn;
-                        c->sp_pending = (size_t)sn;
-                        continue;
-                    }
-                    if (sn < 0 && errno == EINTR) continue;
-                    if (sn < 0 && (errno == EAGAIN ||
-                                   errno == EWOULDBLOCK)) {
-                        conn_update(c);
-                        return;
-                    }
-                }
-                break;
             }
-            if (c->sp_pending > 0) {
-                /* Pipe still holds bytes after an unexpected error. */
-                conn_pipe_close(c);
-            } else {
-                conn_pipe_close(c);
-            }
-#endif
-            {
-                off_t soff = (off_t)c->file_off;
-                size_t cnt = c->file_rem > (1024u * 1024u)
-                                 ? (1024u * 1024u) : (size_t)c->file_rem;
-                n = sendfile(c->fd, (int)c->entry->file, &soff, cnt);
-                if (MF_LIKELY(n > 0)) {
-                    c->file_off += (uint64_t)n;
-                    c->file_rem -= (uint64_t)n;
-                    conn_update(c);
-                    continue;
-                }
-            }
-            if (MF_UNLIKELY(n == 0)) {
-                finish_request(c);
-                return;
-            }
-            if (errno == EINTR) continue;
-            if (errno == EAGAIN || errno == EWOULDBLOCK) {
-                conn_update(c);
-                return;
-            }
-            conn_close(c);
-            return;
         }
         if (c->state == 1) {
             if (c->backend && backend_streams(c->backend)) {
@@ -7208,8 +7058,6 @@ static void accept_connections(int listener_index) {
         c->fd = fd;
         c->state = 0;
         c->be_fd = -1;
-        c->sp_r = -1;
-        c->sp_w = -1;
         c->ctl_slot = UINT32_MAX;
         c->listener = listener_index;
         c->client_io.ctx = c;
@@ -7441,11 +7289,6 @@ static void worker_loop(void) {
         quic_udp_sweep(now_ms());
         quic_udp_handle_timers();
         for (i = 0; i < n; i++) {
-            if (events[i].data.ptr &&
-                (((uintptr_t)events[i].data.ptr & 7u) == 3u)) {
-                uring_handle_completions();
-                continue;
-            }
             if (events[i].data.ptr && (((uintptr_t)events[i].data.ptr & 7u) == 2u)) {
                 /* Listener socket event: data.ptr is (fd << 8) | 2. The
                  * shifted fd keeps small fd values away from any pointer
