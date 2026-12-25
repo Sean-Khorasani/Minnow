@@ -1683,6 +1683,26 @@ uint64_t h3_conn_on_stream(H3Conn *h3, uint64_t stream_id, uint64_t offset,
     return 0;
 }
 
+void h3_conn_on_stream_reset(H3Conn *h3, uint64_t stream_id,
+                             uint64_t error_code) {
+    H3Stream *st;
+    if (!h3 || h3->error) return;
+    st = h3_find_stream(h3, stream_id);
+    if (!st || !st->in_use || st->is_uni) return;
+    if (st->wt_active) {
+        h3_wt_deactivate_session(h3, st->wt_session);
+        st->wt_active = 0;
+    }
+    if (st->resp_body_fd >= 0) {
+        close(st->resp_body_fd);
+        st->resp_body_fd = -1;
+    }
+    h3_stream_release_request(st);
+    st->finished = 1;
+    if (h3->cb.stream_reset)
+        h3->cb.stream_reset(h3->cb.arg, stream_id, error_code);
+}
+
 uint64_t h3_conn_error(const H3Conn *h3) {
     return h3 ? h3->error : H3_ERR_INTERNAL_ERROR;
 }
