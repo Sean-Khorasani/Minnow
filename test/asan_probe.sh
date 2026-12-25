@@ -7,7 +7,7 @@ ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 cd "$ROOT" || exit 2
 CC=${CC:-gcc}
 TMP=$(mktemp -d "${TMPDIR:-/tmp}/minnow-asan-XXXXXX")
-BIN="$TMP/webserver-asan"
+BIN="$TMP/minnow-asan"
 PORT=18200
 PASS=0
 FAIL=0
