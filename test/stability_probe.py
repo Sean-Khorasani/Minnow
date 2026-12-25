@@ -226,7 +226,7 @@ def admin_cmd(sock, line):
 
 
 def make_config(path, workers, admin, p1, p2, p3, root, backend_port,
-                version='v1', vary=True, max_conns=64):
+                version='v1', vary=True, max_conns=64, rate_limit=1000000):
     conf = '''workers %d
 max_connections %d
 admin_listen %s
@@ -254,7 +254,7 @@ server {
     api_auth 1
     api_key soak secret-soak
     api_key soak2 secret-soak2
-    rate_limit 1000000 60 api_key
+    rate_limit %d 60 api_key
     request_signing 1
     signing_key soak-sign sign-secret
     signing_max_skew 300
@@ -270,7 +270,7 @@ server {
     precompressed %d
 }
 ''' % (workers, max_conns, admin, p1, root, backend_port, p2, root,
-       version, p3, root, 1 if vary else 0, 1 if vary else 0)
+       rate_limit, version, p3, root, 1 if vary else 0, 1 if vary else 0)
     tmp = path + '.tmp'
     with open(tmp, 'w') as f:
         f.write(conf)
@@ -1109,6 +1109,20 @@ def main():
                   code == 200,
                   'before=%s after=%s status=%d' %
                   (before, proc_tree_pids(proc.pid), code))
+        # --- shared rate limit across workers ---
+        make_config(conf, args.workers, admin, p1, p2, p3, root,
+                    backend_port, version='v3', vary=False, rate_limit=5)
+        rep = admin_cmd(admin, 'reload ' + conf)
+        time.sleep(0.5)
+        rl_codes = []
+        for _ in range(12):
+            h = signed_headers() + [('X-API-Key', 'secret-soak')]
+            rl_codes.append(request(p2, path='/', headers=h)[0])
+        check('shared-rate-limit-across-workers',
+              rep.startswith('OK') and rl_codes.count(200) == 5 and
+              rl_codes.count(429) == 7,
+              'codes=%s' % (rl_codes,))
+
         dbg('soak')
         # --- graceful shutdown ---
         try:
