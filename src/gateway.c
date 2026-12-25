@@ -843,13 +843,16 @@ int mf_gateway_filter_response(const Site *site, Buffer *resp,
         return 0;
     }
     {
-        const char *bptr = body_modified ? (body.data ? body.data : "")
-                                         : (base + hdr_end);
+        const char *bptr;
         size_t blen = body_modified ? body.len : body_len;
         size_t total = ho.len + blen;
         if (total > resp->len) {
             if (buffer_reserve(resp, total - resp->len)) goto fail;
         }
+        /* resp->data may have moved during buffer_reserve; derive the body
+         * source from the new buffer, not the pre-reserve base pointer. */
+        bptr = body_modified ? (body.data ? body.data : "")
+                             : (resp->data + hdr_end);
         if (blen) memmove(resp->data + ho.len, bptr, blen);
         memcpy(resp->data, ho.data, ho.len);
         resp->len = total;
