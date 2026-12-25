@@ -1,7 +1,7 @@
 # PHP Guestbook
 
 A classic PHP 8.3 guestbook served through php-fpm / FastCGI, with a static
-landing page and the C webserver as front door.
+landing page and the Minnow as front door.
 
 ```
 browser ──► Minnow :8081
@@ -41,7 +41,7 @@ Requirements: the C server built from the repo root (`make`), `php-fpm8.3`
 ```sh
 # from the repository root
 sh examples/php-guestbook/start-backend.sh   # php-fpm on 127.0.0.1:9001
-sh examples/php-guestbook/start-frontend.sh  # C webserver on :8081
+sh examples/php-guestbook/start-frontend.sh  # Minnow on :8081
 # open http://127.0.0.1:8081/guestbook/
 ```
 
@@ -50,7 +50,7 @@ Both scripts are idempotent and only replace their own port. Logs:
 `/tmp/minnow/`. PHP sessions are stored in
 `/tmp/minnow/php-sessions`.
 
-`webserver.conf` matches `/guestbook` longest-prefix and passes the relative
+`minnow.conf` matches `/guestbook` longest-prefix and passes the relative
 FastCGI script path `public/index.php`; the C server resolves it against the
 config file's directory, so the example folder is relocatable. Note: php-fpm
 rejects SCRIPT_FILENAME values that still contain `..` components ("Primary
@@ -66,7 +66,7 @@ php-guestbook/
 ├── public/index.php      # front controller (page, sign/upload, API, env, avatar)
 ├── data/                 # runtime storage for entries.json, avatars (git-ignored)
 ├── php-fpm.conf          # php-fpm pool (127.0.0.1:9001, unprivileged)
-├── webserver.conf        # C front door (:8081, fastcgi /guestbook -> :9001)
+├── minnow.conf        # C front door (:8081, fastcgi /guestbook -> :9001)
 ├── start-backend.sh      # start php-fpm
 ├── start-frontend.sh     # start C front door
 └── README.md
