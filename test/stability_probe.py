@@ -237,14 +237,18 @@ backend_timeout 2
 log_level silent
 server {
     listen 127.0.0.1:%d
+    server_name site1.local
     root %s
     log_level silent
     gzip 1
     precompressed 1
+    http2 1
+    http2_prior_knowledge 1
     proxy /proxy 127.0.0.1:%d
 }
 server {
     listen 127.0.0.1:%d
+    server_name site2.local
     root %s
     log_level silent
     api_auth 1
@@ -259,6 +263,7 @@ server {
 }
 server {
     listen 127.0.0.1:%d
+    server_name site3.local
     root %s
     log_level silent
     gzip %d
@@ -343,6 +348,10 @@ def main():
         st, hdr, body, _ = request(p1, path='/index.html')
         check('static-index-200', st == 200 and body == INDEX,
               'status=%d len=%d' % (st, len(body)))
+        check('date-header-present',
+              hdr.get('date', '').endswith(' GMT') and
+              len(hdr.get('date', '')) == 29,
+              'date=%s' % hdr.get('date'))
         st, hdr, body, _ = request(p1, path='/nope.txt')
         check('static-missing-404', st == 404, 'status=%d' % st)
         st, hdr, body, _ = request(p1, method='HEAD', path='/small.txt')
@@ -471,6 +480,70 @@ def main():
             idle_closed = True
         s.close()
         check('idle-keepalive-timeout', idle_closed)
+
+        # --- HTTP/2 idle timeout + no busy spin with a blocked active stream ---
+        try:
+            hs = socket.create_connection(('127.0.0.1', p1), timeout=2)
+            hs.sendall(b'PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n')
+            hs.sendall(b'\x00\x00\x00\x04\x00\x00\x00\x00\x00')
+            blk = b'\x82\x86\x84\x01\x01x'
+            hs.sendall(len(blk).to_bytes(3, 'big') +
+                       bytes([0x01, 0x05]) + (1).to_bytes(4, 'big') + blk)
+            hs.settimeout(1.0)
+            got = b''
+            try:
+                while len(got) < 200:
+                    d = hs.recv(4096)
+                    if not d:
+                        break
+                    got += d
+            except socket.timeout:
+                pass
+            time.sleep(2.6)
+            hs.settimeout(0.5)
+            try:
+                tail = hs.recv(64)
+                h2_idle_closed = (tail == b'')
+            except (ConnectionResetError, BrokenPipeError, OSError):
+                h2_idle_closed = True
+            hs.close()
+            check('h2-idle-timeout', h2_idle_closed and len(got) > 0,
+                  'response_bytes=%d closed=%s' % (len(got), h2_idle_closed))
+        except Exception as e:
+            bad('h2-idle-timeout', repr(e))
+
+        # Blocked stream + ready stream must not spin the event loop.
+        try:
+            def tree_cpu_seconds(root_pid):
+                total = 0
+                for pid in proc_tree_pids(root_pid):
+                    try:
+                        st = open('/proc/%d/stat' % pid, 'rb').read().decode('latin1')
+                        f = st[st.rfind(')') + 2:].split()
+                        total += int(f[11]) + int(f[12])
+                    except OSError:
+                        pass
+                return total / float(os.sysconf('SC_CLK_TCK'))
+            hs = socket.create_connection(('127.0.0.1', p1), timeout=2)
+            hs.sendall(b'PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n')
+            hs.sendall(b'\x00\x00\x00\x04\x00\x00\x00\x00\x00')
+            def h2_req(sid, path):
+                b = path.encode()
+                blk = b'\x82\x86\x04' + bytes([len(b)]) + b + b'\x01\x01x'
+                return (len(blk).to_bytes(3, 'big') + bytes([0x01, 0x05]) +
+                        sid.to_bytes(4, 'big') + blk)
+            hs.sendall(h2_req(1, '/proxy/slow'))
+            time.sleep(0.1)
+            hs.sendall(h2_req(3, '/index.html'))
+            time.sleep(0.1)
+            c0 = tree_cpu_seconds(proc.pid)
+            time.sleep(0.5)
+            c1 = tree_cpu_seconds(proc.pid)
+            hs.close()
+            check('h2-no-epoll-spin', (c1 - c0) < 0.15,
+                  'cpu=%.2fs over 0.5s' % (c1 - c0))
+        except Exception as e:
+            bad('h2-no-epoll-spin', repr(e))
 
         # --- trickled body timeout ---
         s = socket.create_connection(('127.0.0.1', p1), timeout=2)
@@ -692,6 +765,31 @@ def main():
         check('conn-table-clean-after-churn',
               kv.get('conns') == '0' and kv.get('active') == '0',
               'conns=%s active=%s' % (kv.get('conns'), kv.get('active')))
+        listout = admin_cmd(admin, 'list')
+        check('admin-list-names',
+              all(n in listout for n in ('site1.local', 'site2.local',
+                                          'site3.local')),
+              listout.strip().splitlines()[0][:80] if listout else 'empty')
+
+        # Request IDs must be unique across all worker processes.
+        rid_ids = set()
+        rid_dup = 0
+        rid_lock = threading.Lock()
+        def rid_worker():
+            nonlocal rid_dup
+            for _ in range(25):
+                st, hdr, body, _ = request(p1, path='/small.txt')
+                rid = hdr.get('x-request-id', '')
+                with rid_lock:
+                    if len(rid) != 16 or rid in rid_ids:
+                        rid_dup += 1
+                    rid_ids.add(rid)
+        rts = [threading.Thread(target=rid_worker) for _ in range(8)]
+        for t in rts: t.start()
+        for t in rts: t.join()
+        check('request-id-unique-across-workers',
+              rid_dup == 0 and len(rid_ids) == 200,
+              'unique=%d duplicates=%d' % (len(rid_ids), rid_dup))
 
         dbg('admin')
         # --- max_connections pressure ---
