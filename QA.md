@@ -22,7 +22,7 @@ repository root; optional tools are explicitly skipped when absent.
     sh test/install_qa_tools.sh  # install Hypothesis + h2spec into user paths
 
 Latest `TLS_BACKEND=openssl OPENSSL_PREFIX=$HOME/.local/openssl-4.1.1
-PATH=/tmp/opencode/AFLplusplus:$PATH sh test/run_qa.sh ./webserver` result
+PATH=/tmp/opencode/AFLplusplus:$PATH sh test/run_qa.sh ./minnow` result
 (AFL++ built from source into /tmp; on hosts without AFL++ the runner prints
 `QA-SKIP fuzz-afl` and continues):
 
@@ -66,7 +66,7 @@ PATH=/tmp/opencode/AFLplusplus:$PATH sh test/run_qa.sh ./webserver` result
 
 ## Property-based testing (Hypothesis)
 
-`python3 test/test_properties.py ./webserver` starts a live server and runs
+`python3 test/test_properties.py ./minnow` starts a live server and runs
 Hypothesis strategies (`MF_PROP_EXAMPLES` overrides examples, default 50):
 
 - percent-encoded filename round-trip serving (`200`, exact body,
@@ -84,7 +84,7 @@ Local result: `property probe: 5 passed, 0 failed`.
 
 ## HTTP/2 conformance (h2spec)
 
-`python3 test/conformance_probe.py ./webserver` starts an h2c prior-knowledge
+`python3 test/conformance_probe.py ./minnow` starts an h2c prior-knowledge
 listener and runs `h2spec 2.0.0` (`h2spec -h 127.0.0.1 -p 18220 -o 2`):
 
     CONF-PASS h2spec-http2 145/145 passed (0 skipped, 0 failed)
@@ -101,19 +101,19 @@ terminates the TCP connection without an HTTP/1 response.
 See `BENCHMARKS.md` for the research basis, scenario definitions, matrix
 results, worker scaling, wrk tail-latency observations and caveats.
 
-`python3 test/bench_regression.py ./webserver --count 800` runs
+`python3 test/bench_regression.py ./minnow --count 800` runs
 `test/bench_probe.py` and compares against `test/bench_baseline.json`:
 throughput floor, latency ceiling, binary-size/RSS ceilings, QUIC handshake
 success and server liveness. Local result: passing (baseline refreshed for
 the final OpenSSL 4.1.1 build).
 
-Latest probe (`make bench` -> `bench_probe.py ./webserver 800`, OpenSSL 4.1.1,
+Latest probe (`make bench` -> `bench_probe.py ./minnow 800`, OpenSSL 4.1.1,
 1 worker, 4 Python client threads, 1 KiB file):
 binary 422,960 B unstripped / 383,136 B stripped; idle RSS 9,284 KiB (full
 TLS/QUIC probe config; plain perf suite 5,592 KiB); HTTP/1.1 17,447 req/s
 (18.4 MiB/s); TLS 1.3 17,062 req/s (18.0 MiB/s); QUIC 84.8 ms avg 10/10 OK.
 
-Comprehensive performance suite (`make perf` -> `perf_suite.py ./webserver
+Comprehensive performance suite (`make perf` -> `perf_suite.py ./minnow
 --requests 5000`):
 
 | scenario | result |
@@ -133,7 +133,7 @@ Comprehensive performance suite (`make perf` -> `perf_suite.py ./webserver
 | plain-suite idle / active RSS (1 worker) | 5,592 / 7,340 KiB |
 
 Broad benchmark matrix (`WRK=/path/to/wrk python3 test/bench_matrix.py
-./webserver --workers-sweep 1,2,4`, full results in `BENCHMARKS.md`):
+./minnow --workers-sweep 1,2,4`, full results in `BENCHMARKS.md`):
 
 | scenario | result |
 |---|---:|
@@ -152,7 +152,7 @@ Broad benchmark matrix (`WRK=/path/to/wrk python3 test/bench_matrix.py
 Caddy is optional (`CADDY=/path/to/caddy`); if absent the probes print
 `COMPARE-SKIP caddy`/`MATRIX-SKIP compare-caddy` and continue.
 
-Stability (`make stability` -> `test/stability_probe.py ./webserver`):
+Stability (`make stability` -> `test/stability_probe.py ./minnow`):
 multi-worker live server exercising static/gzip/range/304/HEAD/404, proxy
 fast path and timeout, gateway auth/signing/template key changes, slowloris
 header timeout, idle keep-alive timeout, slow-body timeout, malformed
@@ -182,7 +182,7 @@ Performance/stability highlights (one-file-per-commit):
 
 ## Memory leak & dynamic analysis
 
-- **Valgrind**: `python3 test/leak_probe.py ./webserver` runs the live server
+- **Valgrind**: `python3 test/leak_probe.py ./minnow` runs the live server
   under `valgrind --leak-check=full --show-leak-kinds=definite,indirect
   --errors-for-leak-kinds=definite,indirect --error-exitcode=99` with static,
   auth, rate-limit, transform, signed, HEAD, 256 KiB direct-sendfile,
