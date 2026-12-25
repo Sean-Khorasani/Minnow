@@ -473,19 +473,25 @@ int main(int argc, char **argv) {
         check(many_ok, "get-80-sequential-streams");
     }
 
-    /* Request body above the initial per-stream QUIC receive window. */
+    /* Request bodies above the initial per-stream QUIC receive window
+     * (256 KiB advertised) and above the initial connection window (1 MiB). */
     {
-        unsigned char *big = malloc(100000);
+        const size_t blen = 400000;
+        unsigned char *big = malloc(blen);
         int ok = big != NULL;
         if (ok) {
-            for (int i = 0; i < 100000; i++) big[i] = (unsigned char)(i & 0xff);
-            req = request_start(conn, "POST", "/index.html", NULL, 0, big,
-                                 100000);
-            ok = req && request_finish(conn, req, &r) == 0 && r.status == 405;
+            for (size_t i = 0; i < blen; i++)
+                big[i] = (unsigned char)(i & 0xff);
+            for (int rep = 0; rep < 3 && ok; rep++) {
+                req = request_start(conn, "POST", "/index.html", NULL, 0, big,
+                                     blen);
+                ok = req && request_finish(conn, req, &r) == 0 &&
+                     r.status == 405;
+                if (req) SSL_free(req);
+                resp_free(&r);
+            }
         }
-        check(ok, "post-100k-body-flow-control");
-        if (req) SSL_free(req);
-        resp_free(&r);
+        check(ok, "post-3x400k-body-flow-control");
         free(big);
     }
 
