@@ -891,3 +891,170 @@ int quic_frame_encode_connection_close(uint8_t *out, size_t cap,
     off += reason_len;
     return (int)off;
 }
+
+/* --- Packet headers (RFC 9000 §17) --- */
+
+int quic_header_parse(const uint8_t *buf, size_t len, size_t short_dcid_len,
+                      QuicHeader *out) {
+    size_t off = 0;
+    uint32_t version;
+
+    if (!buf || !out || len < 1) return -1;
+    memset(out, 0, sizeof(*out));
+    out->first_byte = buf[0];
+    out->is_long = quic_is_long_header(buf[0]);
+
+    if (!out->is_long) {
+        /* Short header: fixed bit must be 1 (RFC 9000 §17.3). */
+        if ((buf[0] & 0x40) == 0) return -1;
+        if (short_dcid_len > sizeof(out->dcid)) return -1;
+        if (1 + short_dcid_len > len) return -1;
+        if (short_dcid_len) memcpy(out->dcid, buf + 1, short_dcid_len);
+        out->dcid_len = short_dcid_len;
+        out->packet_type = -1;
+        out->version = 0;
+        out->header_len = 1 + short_dcid_len;
+        out->pn_offset = out->header_len;
+        return 0;
+    }
+
+    /* Long header: first byte + 4-byte version + CID length octets. */
+    if (len < 6) return -1;
+    version = ((uint32_t)buf[1] << 24) | ((uint32_t)buf[2] << 16) |
+              ((uint32_t)buf[3] << 8) | (uint32_t)buf[4];
+    out->version = version;
+    off = 5;
+
+    if (version == 0) {
+        /* Version Negotiation (RFC 9000 §17.2.1): unused 7 bits must be 0. */
+        if ((buf[0] & 0x7f) != 0) return -1;
+        out->packet_type = -1;
+    } else {
+        /* Fixed bit must be 1 for QUIC v1 (RFC 9000 §17.2). */
+        if ((buf[0] & 0x40) == 0) return -1;
+        out->packet_type = (buf[0] >> 4) & 0x03;
+    }
+
+    /* Destination Connection ID */
+    {
+        uint8_t dlen = buf[off++];
+        if (dlen > 20 || off + dlen > len) return -1;
+        if (dlen) memcpy(out->dcid, buf + off, dlen);
+        out->dcid_len = dlen;
+        off += dlen;
+    }
+    /* Source Connection ID */
+    {
+        uint8_t slen;
+        if (off >= len) return -1;
+        slen = buf[off++];
+        if (slen > 20 || off + slen > len) return -1;
+        if (slen) memcpy(out->scid, buf + off, slen);
+        out->scid_len = slen;
+        off += slen;
+    }
+
+    if (version == 0) {
+        /* Version Negotiation header ends after SCID; remaining is versions. */
+        out->header_len = off;
+        out->pn_offset = off;
+        return 0;
+    }
+
+    if (out->packet_type == QUIC_PKT_RETRY) {
+        /* Retry: token then 16-byte integrity tag (rest of the packet). */
+        if (len - off < 16) return -1;
+        out->token = buf + off;
+        out->token_len = len - off - 16;
+        out->header_len = len;
+        out->pn_offset = len;
+        return 0;
+    }
+
+    if (out->packet_type == QUIC_PKT_INITIAL) {
+        uint64_t tlen = 0;
+        size_t n = 0;
+        if (quic_varint_decode(buf + off, len - off, &tlen, &n) != 0) return -1;
+        off += n;
+        if (tlen > len - off) return -1;
+        out->token = tlen ? (buf + off) : NULL;
+        out->token_len = (size_t)tlen;
+        off += (size_t)tlen;
+    }
+
+    /* Length (payload + packet number + tag) */
+    {
+        uint64_t plen = 0;
+        size_t n = 0;
+        if (quic_varint_decode(buf + off, len - off, &plen, &n) != 0) return -1;
+        off += n;
+        out->length = plen;
+        out->header_len = off;
+        out->pn_offset = off;
+        /* A packet shorter than its own Length field is truncated. */
+        if (plen > len - off) return -1;
+    }
+    return 0;
+}
+
+int quic_header_build_long(uint8_t *out, size_t cap, int type, uint32_t version,
+                           const uint8_t *dcid, size_t dcid_len,
+                           const uint8_t *scid, size_t scid_len,
+                           const uint8_t *token, size_t token_len,
+                           uint64_t length, int pn_len) {
+    size_t off = 0;
+    uint8_t first;
+
+    if (!out || type < 0 || type > 3) return -1;
+    if (dcid_len > 20 || scid_len > 20) return -1;
+    if (pn_len < 1 || pn_len > 4) return -1;
+    if (cap < 6 + dcid_len + 1 + scid_len) return -1;
+
+    if (type == QUIC_PKT_RETRY) {
+        first = (uint8_t)(0xc0 | (QUIC_PKT_RETRY << 4)); /* 0xf0 */
+    } else {
+        first = (uint8_t)(0xc0 | (type << 4) | (pn_len - 1));
+    }
+    out[off++] = first;
+    out[off++] = (uint8_t)(version >> 24);
+    out[off++] = (uint8_t)(version >> 16);
+    out[off++] = (uint8_t)(version >> 8);
+    out[off++] = (uint8_t)version;
+    out[off++] = (uint8_t)dcid_len;
+    if (dcid_len) { memcpy(out + off, dcid, dcid_len); off += dcid_len; }
+    out[off++] = (uint8_t)scid_len;
+    if (scid_len) { memcpy(out + off, scid, scid_len); off += scid_len; }
+
+    if (type == QUIC_PKT_RETRY) {
+        /* Raw token; caller appends the 16-byte Retry Integrity Tag. */
+        if (token_len > cap - off) return -1;
+        if (token_len) memcpy(out + off, token, token_len);
+        off += token_len;
+        return (int)off;
+    }
+    if (type == QUIC_PKT_INITIAL) {
+        int n = quic_varint_encode(out + off, cap - off, (uint64_t)token_len);
+        if (n < 0) return -1;
+        off += (size_t)n;
+        if (token_len) {
+            if (token_len > cap - off) return -1;
+            memcpy(out + off, token, token_len);
+            off += token_len;
+        }
+    }
+    {
+        int n = quic_varint_encode(out + off, cap - off, length);
+        if (n < 0) return -1;
+        off += (size_t)n;
+    }
+    return (int)off;
+}
+
+int quic_header_build_short(uint8_t *out, size_t cap, const uint8_t *dcid,
+                            size_t dcid_len, int pn_len) {
+    if (!out || dcid_len > 20 || pn_len < 1 || pn_len > 4) return -1;
+    if (cap < 1 + dcid_len) return -1;
+    out[0] = (uint8_t)(0x40 | (pn_len - 1));
+    if (dcid_len) memcpy(out + 1, dcid, dcid_len);
+    return (int)(1 + dcid_len);
+}
