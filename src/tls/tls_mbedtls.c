@@ -44,6 +44,11 @@
 typedef struct {
     mbedtls_x509_crt crt;
     mbedtls_pk_context pk;
+    mbedtls_x509_crt client_ca;
+    mbedtls_x509_crl client_crl;
+    int has_client_ca;
+    int has_client_crl;
+    unsigned verify_client;
     SiteName names[MF_MAX_NAMES];
     unsigned name_count;
     unsigned min_minor;
@@ -207,9 +212,25 @@ static int cert_callback(mbedtls_ssl_context *ssl) {
         idx = select_site(ctx, NULL, conn->site_mask, conn->default_site);
     }
     if (idx < 0) return MBEDTLS_ERR_SSL_HANDSHAKE_FAILURE;
-    if (mbedtls_ssl_set_hs_own_cert(ssl, &ctx->site_mat[idx].crt,
-                                    &ctx->site_mat[idx].pk) != 0)
-        return MBEDTLS_ERR_SSL_ALLOC_FAILED;
+    {
+        SiteTlsMaterial *mat = &ctx->site_mat[idx];
+        if (mbedtls_ssl_set_hs_own_cert(ssl, &mat->crt, &mat->pk) != 0)
+            return MBEDTLS_ERR_SSL_ALLOC_FAILED;
+        if (mat->verify_client) {
+            if (!mat->has_client_ca) return MBEDTLS_ERR_SSL_HANDSHAKE_FAILURE;
+            mbedtls_ssl_set_hs_authmode(
+                ssl, mat->verify_client >= 2 ? MBEDTLS_SSL_VERIFY_REQUIRED
+                                             : MBEDTLS_SSL_VERIFY_OPTIONAL);
+            mbedtls_ssl_set_hs_ca_chain(
+                ssl, &mat->client_ca,
+                mat->has_client_crl ? &mat->client_crl : NULL);
+#if defined(MBEDTLS_KEY_EXCHANGE_CERT_REQ_ALLOWED_ENABLED)
+            mbedtls_ssl_set_hs_dn_hints(ssl, &mat->client_ca);
+#endif
+        } else {
+            mbedtls_ssl_set_hs_authmode(ssl, MBEDTLS_SSL_VERIFY_NONE);
+        }
+    }
     conn->site = idx;
     return 0;
 }
@@ -242,6 +263,8 @@ const MfTlsCapability *mf_tls_context_create(MfTlsContext **ctx_out,
     for (i = 0; i < MF_MAX_SITES; i++) {
         mbedtls_x509_crt_init(&ctx->site_mat[i].crt);
         mbedtls_pk_init(&ctx->site_mat[i].pk);
+        mbedtls_x509_crt_init(&ctx->site_mat[i].client_ca);
+        mbedtls_x509_crl_init(&ctx->site_mat[i].client_crl);
         ctx->site_mat[i].min_minor = 2;
     }
     rc = mbedtls_ctr_drbg_seed(&ctx->drbg, mbedtls_entropy_func,
@@ -309,6 +332,7 @@ const MfTlsCapability *mf_tls_context_create(MfTlsContext **ctx_out,
     cap.tickets = ctx->ticket_ready;
     cap.ocsp_stapling = 0; /* mbedTLS 3.6.5 profile has no server stapling API */
     cap.crl = 1;
+    cap.mtls = 1;
     cap.mlkem = 1;          /* patched TLS 1.3 groups: hybrid + raw ML-KEM */
     cap.mldsa = 0;          /* Mbed TLS 3.6.5 has no ML-DSA authentication */
     cap.alpn = 1;
@@ -406,6 +430,43 @@ int mf_tls_context_add_cert(MfTlsContext *ctx, const MfTlsCertSource *source,
     for (k = 0; k < mat->name_count; k++)
         if (mat->names[k].is_default) mat->is_default = 1;
     mat->min_minor = (source->min_minor == 3) ? 3 : 2;
+    if (source->verify_client && !source->client_ca_path[0]) {
+        if (error && error_len)
+            snprintf(error, error_len, "tls_verify_client requires tls_client_ca");
+        mbedtls_x509_crt_free(&mat->crt);
+        mbedtls_pk_free(&mat->pk);
+        return -1;
+    }
+    mat->verify_client = source->verify_client > 2 ? 2 : source->verify_client;
+    if (source->client_ca_path[0]) {
+        rc = mbedtls_x509_crt_parse_file(&mat->client_ca, source->client_ca_path);
+        if (rc != 0) {
+            if (error && error_len)
+                snprintf(error, error_len,
+                         "failed to parse client CA bundle %s: -0x%04x",
+                         source->client_ca_path, (unsigned)-rc);
+            mbedtls_x509_crt_free(&mat->client_ca);
+            mbedtls_x509_crt_free(&mat->crt);
+            mbedtls_pk_free(&mat->pk);
+            return -1;
+        }
+        mat->has_client_ca = 1;
+    }
+    if (source->crl_path[0]) {
+        rc = mbedtls_x509_crl_parse_file(&mat->client_crl, source->crl_path);
+        if (rc != 0) {
+            if (error && error_len)
+                snprintf(error, error_len,
+                         "failed to parse CRL %s: -0x%04x",
+                         source->crl_path, (unsigned)-rc);
+            mbedtls_x509_crl_free(&mat->client_crl);
+            mbedtls_x509_crt_free(&mat->client_ca);
+            mbedtls_x509_crt_free(&mat->crt);
+            mbedtls_pk_free(&mat->pk);
+            return -1;
+        }
+        mat->has_client_crl = 1;
+    }
     if (source->alpn) {
         size_t al = strlen(source->alpn);
         if (al >= sizeof(mat->alpn)) al = sizeof(mat->alpn) - 1;
@@ -611,8 +672,22 @@ int mf_tls_context_finalize(MfTlsContext *ctx, char *error, size_t error_len) {
                      (unsigned)-rc);
         return -1;
     }
-    if (ctx->crl_loaded)
-        mbedtls_ssl_conf_ca_chain(&ctx->conf, NULL, &ctx->crl);
+    if (ctx->site_mat[def].verify_client) {
+        SiteTlsMaterial *dm = &ctx->site_mat[def];
+        if (!dm->has_client_ca) {
+            if (error && error_len)
+                snprintf(error, error_len, "tls_verify_client requires tls_client_ca");
+            return -1;
+        }
+        mbedtls_ssl_conf_authmode(
+            &ctx->conf,
+            dm->verify_client >= 2 ? MBEDTLS_SSL_VERIFY_REQUIRED
+                                   : MBEDTLS_SSL_VERIFY_OPTIONAL);
+        mbedtls_ssl_conf_ca_chain(&ctx->conf, &dm->client_ca,
+                                  dm->has_client_crl ? &dm->client_crl : NULL);
+    } else {
+        mbedtls_ssl_conf_authmode(&ctx->conf, MBEDTLS_SSL_VERIFY_NONE);
+    }
     ctx->default_site = def;
     return 0;
 }
@@ -635,6 +710,8 @@ void mf_tls_context_destroy(MfTlsContext *ctx) {
             if (ctx->site_mat[i].loaded) {
                 mbedtls_x509_crt_free(&ctx->site_mat[i].crt);
                 mbedtls_pk_free(&ctx->site_mat[i].pk);
+                mbedtls_x509_crt_free(&ctx->site_mat[i].client_ca);
+                mbedtls_x509_crl_free(&ctx->site_mat[i].client_crl);
             }
         }
     }
@@ -813,6 +890,21 @@ int mf_tls_handshake(MfTlsConn *conn) {
                 conn->dead = 1;
                 return MF_TLS_ERROR;
             }
+        }
+    }
+    /* Optional client verification: mbedTLS VERIFY_OPTIONAL lets an invalid
+     * presented certificate continue the handshake, so enforce the verify
+     * result here (absent certs remain allowed in optional mode). */
+    if (conn->site >= 0 && conn->site < (int)MF_MAX_SITES &&
+        conn->ctx->site_mat[conn->site].loaded &&
+        conn->ctx->site_mat[conn->site].verify_client == 1) {
+        const mbedtls_x509_crt *peer = mbedtls_ssl_get_peer_cert(&conn->ssl);
+        if (peer && mbedtls_ssl_get_verify_result(&conn->ssl) != 0) {
+            (void)mbedtls_ssl_send_alert_message(
+                &conn->ssl, MBEDTLS_SSL_ALERT_LEVEL_FATAL,
+                MBEDTLS_SSL_ALERT_MSG_BAD_CERT);
+            conn->dead = 1;
+            return MF_TLS_ERROR;
         }
     }
     conn->want_read = conn->want_write = 0;
