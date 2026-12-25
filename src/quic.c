@@ -373,3 +373,521 @@ int quic_unprotect_initial_packet(const uint8_t *dcid, size_t dcid_len,
     *payload_len_out = pt_len;
     return 0;
 }
+
+/* --- Transport parameters (RFC 9000 §18) --- */
+
+void quic_transport_params_defaults(QuicTransportParams *tp) {
+    memset(tp, 0, sizeof(*tp));
+    tp->max_udp_payload_size = 65527;
+    tp->ack_delay_exponent = 3;
+    tp->max_ack_delay = 25;
+    tp->active_connection_id_limit = 2;
+}
+
+static int tp_put_varint(uint8_t *out, size_t cap, size_t *off, uint64_t v) {
+    int n = quic_varint_encode(out + *off, cap - *off, v);
+    if (n < 0) return -1;
+    *off += (size_t)n;
+    return 0;
+}
+
+static int tp_put_int(uint8_t *out, size_t cap, size_t *off,
+                      uint64_t id, uint64_t v) {
+    uint8_t val[8];
+    int vl = quic_varint_encode(val, sizeof(val), v);
+    if (vl < 0) return -1;
+    if (tp_put_varint(out, cap, off, id) != 0) return -1;
+    if (tp_put_varint(out, cap, off, (uint64_t)vl) != 0) return -1;
+    if (cap - *off < (size_t)vl) return -1;
+    memcpy(out + *off, val, (size_t)vl);
+    *off += (size_t)vl;
+    return 0;
+}
+
+static int tp_put_bytes(uint8_t *out, size_t cap, size_t *off,
+                        uint64_t id, const uint8_t *data, size_t len) {
+    if (tp_put_varint(out, cap, off, id) != 0) return -1;
+    if (tp_put_varint(out, cap, off, (uint64_t)len) != 0) return -1;
+    if (len == 0) return 0;
+    if (cap - *off < len) return -1;
+    memcpy(out + *off, data, len);
+    *off += len;
+    return 0;
+}
+
+int quic_transport_params_encode(const QuicTransportParams *tp,
+                                 uint8_t *out, size_t cap, size_t *out_len) {
+    size_t off = 0;
+
+    if (!tp || !out || !out_len) return -1;
+    if (tp->has_original_dcid) {
+        if (tp->original_dcid_len > sizeof(tp->original_dcid) ||
+            tp->original_dcid_len > 20) return -1;
+        if (tp_put_bytes(out, cap, &off, QUIC_TP_ORIGINAL_DCID,
+                         tp->original_dcid, tp->original_dcid_len) != 0)
+            return -1;
+    }
+    if (tp->max_idle_timeout) {
+        if (tp_put_int(out, cap, &off, QUIC_TP_MAX_IDLE_TIMEOUT,
+                       tp->max_idle_timeout) != 0) return -1;
+    }
+    if (tp->has_stateless_reset_token) {
+        if (tp_put_bytes(out, cap, &off, QUIC_TP_STATELESS_RESET_TOKEN,
+                         tp->stateless_reset_token, 16) != 0) return -1;
+    }
+    if (tp->max_udp_payload_size != 65527) {
+        if (tp->max_udp_payload_size < 1200) return -1;
+        if (tp_put_int(out, cap, &off, QUIC_TP_MAX_UDP_PAYLOAD_SIZE,
+                       tp->max_udp_payload_size) != 0) return -1;
+    }
+    if (tp->initial_max_data) {
+        if (tp_put_int(out, cap, &off, QUIC_TP_INITIAL_MAX_DATA,
+                       tp->initial_max_data) != 0) return -1;
+    }
+    if (tp->initial_max_stream_data_bidi_local) {
+        if (tp_put_int(out, cap, &off, QUIC_TP_INITIAL_MAX_STREAM_DATA_BIDI_LOCAL,
+                       tp->initial_max_stream_data_bidi_local) != 0) return -1;
+    }
+    if (tp->initial_max_stream_data_bidi_remote) {
+        if (tp_put_int(out, cap, &off, QUIC_TP_INITIAL_MAX_STREAM_DATA_BIDI_REMOTE,
+                       tp->initial_max_stream_data_bidi_remote) != 0) return -1;
+    }
+    if (tp->initial_max_stream_data_uni) {
+        if (tp_put_int(out, cap, &off, QUIC_TP_INITIAL_MAX_STREAM_DATA_UNI,
+                       tp->initial_max_stream_data_uni) != 0) return -1;
+    }
+    if (tp->initial_max_streams_bidi) {
+        if (tp_put_int(out, cap, &off, QUIC_TP_INITIAL_MAX_STREAMS_BIDI,
+                       tp->initial_max_streams_bidi) != 0) return -1;
+    }
+    if (tp->initial_max_streams_uni) {
+        if (tp_put_int(out, cap, &off, QUIC_TP_INITIAL_MAX_STREAMS_UNI,
+                       tp->initial_max_streams_uni) != 0) return -1;
+    }
+    if (tp->ack_delay_exponent != 3) {
+        if (tp->ack_delay_exponent > 20) return -1;
+        if (tp_put_int(out, cap, &off, QUIC_TP_ACK_DELAY_EXPONENT,
+                       tp->ack_delay_exponent) != 0) return -1;
+    }
+    if (tp->max_ack_delay != 25) {
+        if (tp->max_ack_delay >= (1u << 14)) return -1;
+        if (tp_put_int(out, cap, &off, QUIC_TP_MAX_ACK_DELAY,
+                       tp->max_ack_delay) != 0) return -1;
+    }
+    if (tp->disable_active_migration) {
+        if (tp_put_varint(out, cap, &off, QUIC_TP_DISABLE_ACTIVE_MIGRATION) != 0 ||
+            tp_put_varint(out, cap, &off, 0) != 0)
+            return -1;
+    }
+    if (tp->active_connection_id_limit != 2) {
+        if (tp->active_connection_id_limit < 2) return -1;
+        if (tp_put_int(out, cap, &off, QUIC_TP_ACTIVE_CONNECTION_ID_LIMIT,
+                       tp->active_connection_id_limit) != 0) return -1;
+    }
+    if (tp->has_initial_scid) {
+        if (tp->initial_scid_len > sizeof(tp->initial_scid) ||
+            tp->initial_scid_len > 20) return -1;
+        if (tp_put_bytes(out, cap, &off, QUIC_TP_INITIAL_SOURCE_CONNECTION_ID,
+                         tp->initial_scid, tp->initial_scid_len) != 0) return -1;
+    }
+    if (tp->has_retry_scid) {
+        if (tp->retry_scid_len > sizeof(tp->retry_scid) ||
+            tp->retry_scid_len > 20) return -1;
+        if (tp_put_bytes(out, cap, &off, QUIC_TP_RETRY_SOURCE_CONNECTION_ID,
+                         tp->retry_scid, tp->retry_scid_len) != 0) return -1;
+    }
+    if (tp->max_datagram_frame_size) {
+        if (tp_put_int(out, cap, &off, QUIC_TP_MAX_DATAGRAM_FRAME_SIZE,
+                       tp->max_datagram_frame_size) != 0) return -1;
+    }
+    *out_len = off;
+    return 0;
+}
+
+static int tp_read_int(const uint8_t *val, size_t vlen, uint64_t *out) {
+    uint64_t v;
+    size_t consumed = 0;
+    if (quic_varint_decode(val, vlen, &v, &consumed) != 0 || consumed != vlen)
+        return -1;
+    *out = v;
+    return 0;
+}
+
+int quic_transport_params_decode(const uint8_t *buf, size_t len,
+                                 QuicTransportParams *tp) {
+    size_t off = 0;
+    uint64_t seen_mask = 0; /* known params <= 0x20 */
+
+    if (!buf || !tp) return -1;
+    quic_transport_params_defaults(tp);
+
+    while (off < len) {
+        uint64_t id, vlen;
+        size_t n = 0;
+        const uint8_t *val;
+        if (quic_varint_decode(buf + off, len - off, &id, &n) != 0) return -1;
+        off += n;
+        if (quic_varint_decode(buf + off, len - off, &vlen, &n) != 0) return -1;
+        off += n;
+        if (vlen > len - off) return -1;
+        val = buf + off;
+        off += (size_t)vlen;
+
+        /* Duplicate detection (RFC 9000 §18: each parameter at most once). */
+        if (id <= 0x20) {
+            if (seen_mask & (1ULL << id)) return -1;
+            seen_mask |= (1ULL << id);
+        }
+
+        switch (id) {
+        case QUIC_TP_ORIGINAL_DCID:
+            if (vlen == 0 || vlen > 20) return -1;
+            memcpy(tp->original_dcid, val, (size_t)vlen);
+            tp->original_dcid_len = (size_t)vlen;
+            tp->has_original_dcid = 1;
+            break;
+        case QUIC_TP_MAX_IDLE_TIMEOUT:
+            if (tp_read_int(val, (size_t)vlen, &tp->max_idle_timeout) != 0) return -1;
+            break;
+        case QUIC_TP_STATELESS_RESET_TOKEN:
+            if (vlen != 16) return -1;
+            memcpy(tp->stateless_reset_token, val, 16);
+            tp->has_stateless_reset_token = 1;
+            break;
+        case QUIC_TP_MAX_UDP_PAYLOAD_SIZE:
+            if (tp_read_int(val, (size_t)vlen, &tp->max_udp_payload_size) != 0) return -1;
+            if (tp->max_udp_payload_size < 1200) return -1;
+            break;
+        case QUIC_TP_INITIAL_MAX_DATA:
+            if (tp_read_int(val, (size_t)vlen, &tp->initial_max_data) != 0) return -1;
+            break;
+        case QUIC_TP_INITIAL_MAX_STREAM_DATA_BIDI_LOCAL:
+            if (tp_read_int(val, (size_t)vlen, &tp->initial_max_stream_data_bidi_local) != 0) return -1;
+            break;
+        case QUIC_TP_INITIAL_MAX_STREAM_DATA_BIDI_REMOTE:
+            if (tp_read_int(val, (size_t)vlen, &tp->initial_max_stream_data_bidi_remote) != 0) return -1;
+            break;
+        case QUIC_TP_INITIAL_MAX_STREAM_DATA_UNI:
+            if (tp_read_int(val, (size_t)vlen, &tp->initial_max_stream_data_uni) != 0) return -1;
+            break;
+        case QUIC_TP_INITIAL_MAX_STREAMS_BIDI:
+            if (tp_read_int(val, (size_t)vlen, &tp->initial_max_streams_bidi) != 0) return -1;
+            if (tp->initial_max_streams_bidi > (1ULL << 60)) return -1;
+            break;
+        case QUIC_TP_INITIAL_MAX_STREAMS_UNI:
+            if (tp_read_int(val, (size_t)vlen, &tp->initial_max_streams_uni) != 0) return -1;
+            if (tp->initial_max_streams_uni > (1ULL << 60)) return -1;
+            break;
+        case QUIC_TP_ACK_DELAY_EXPONENT:
+            if (tp_read_int(val, (size_t)vlen, &tp->ack_delay_exponent) != 0) return -1;
+            if (tp->ack_delay_exponent > 20) return -1;
+            break;
+        case QUIC_TP_MAX_ACK_DELAY:
+            if (tp_read_int(val, (size_t)vlen, &tp->max_ack_delay) != 0) return -1;
+            if (tp->max_ack_delay >= (1u << 14)) return -1;
+            break;
+        case QUIC_TP_DISABLE_ACTIVE_MIGRATION:
+            if (vlen != 0) return -1;
+            tp->disable_active_migration = 1;
+            break;
+        case QUIC_TP_ACTIVE_CONNECTION_ID_LIMIT:
+            if (tp_read_int(val, (size_t)vlen, &tp->active_connection_id_limit) != 0) return -1;
+            if (tp->active_connection_id_limit < 2) return -1;
+            break;
+        case QUIC_TP_INITIAL_SOURCE_CONNECTION_ID:
+            if (vlen == 0 || vlen > 20) return -1;
+            memcpy(tp->initial_scid, val, (size_t)vlen);
+            tp->initial_scid_len = (size_t)vlen;
+            tp->has_initial_scid = 1;
+            break;
+        case QUIC_TP_RETRY_SOURCE_CONNECTION_ID:
+            if (vlen == 0 || vlen > 20) return -1;
+            memcpy(tp->retry_scid, val, (size_t)vlen);
+            tp->retry_scid_len = (size_t)vlen;
+            tp->has_retry_scid = 1;
+            break;
+        case QUIC_TP_MAX_DATAGRAM_FRAME_SIZE:
+            if (tp_read_int(val, (size_t)vlen, &tp->max_datagram_frame_size) != 0) return -1;
+            break;
+        default:
+            /* Unknown parameter: ignore per RFC 9000 §18 */
+            break;
+        }
+    }
+    return 0;
+}
+
+/* --- Frames (RFC 9000 §19) --- */
+
+static int qf_varint(const uint8_t *buf, size_t len, size_t *off, uint64_t *out) {
+    size_t n = 0;
+    if (*off >= len) return -1;
+    if (quic_varint_decode(buf + *off, len - *off, out, &n) != 0) return -1;
+    *off += n;
+    return 0;
+}
+
+int quic_frame_decode(const uint8_t *buf, size_t len, QuicFrame *out,
+                      size_t *consumed) {
+    size_t off = 0;
+    uint64_t type;
+    int i;
+
+    if (!buf || !out || !consumed || len == 0) return -1;
+    memset(out, 0, sizeof(*out));
+    if (qf_varint(buf, len, &off, &type) != 0) return -1;
+    out->type = type;
+
+    if (type == QUIC_FRAME_PADDING) {
+        out->data_len = 0;
+        *consumed = off;
+        return 0;
+    }
+    if (type == QUIC_FRAME_PING || type == QUIC_FRAME_HANDSHAKE_DONE) {
+        *consumed = off;
+        return 0;
+    }
+    if (type == QUIC_FRAME_ACK || type == QUIC_FRAME_ACK_ECN) {
+        uint64_t range_count;
+        if (qf_varint(buf, len, &off, &out->stream_id) != 0 || /* largest_acked */
+            qf_varint(buf, len, &off, &out->ack_delay) != 0 ||
+            qf_varint(buf, len, &off, &range_count) != 0 ||
+            qf_varint(buf, len, &off, &out->ack_first_range) != 0)
+            return -1;
+        if (range_count > 4096) return -1;
+        out->ack_range_count = range_count;
+        for (i = 0; i < (int)range_count; i++) {
+            uint64_t gap, rlen;
+            if (qf_varint(buf, len, &off, &gap) != 0 ||
+                qf_varint(buf, len, &off, &rlen) != 0)
+                return -1;
+        }
+        if (type == QUIC_FRAME_ACK_ECN) {
+            uint64_t ect0, ect1, ce;
+            if (qf_varint(buf, len, &off, &ect0) != 0 ||
+                qf_varint(buf, len, &off, &ect1) != 0 ||
+                qf_varint(buf, len, &off, &ce) != 0)
+                return -1;
+        }
+        *consumed = off;
+        return 0;
+    }
+    if (type == QUIC_FRAME_RESET_STREAM) {
+        if (qf_varint(buf, len, &off, &out->stream_id) != 0 ||
+            qf_varint(buf, len, &off, &out->error_code) != 0 ||
+            qf_varint(buf, len, &off, &out->final_size) != 0)
+            return -1;
+        *consumed = off;
+        return 0;
+    }
+    if (type == QUIC_FRAME_STOP_SENDING) {
+        if (qf_varint(buf, len, &off, &out->stream_id) != 0 ||
+            qf_varint(buf, len, &off, &out->error_code) != 0)
+            return -1;
+        *consumed = off;
+        return 0;
+    }
+    if (type == QUIC_FRAME_CRYPTO) {
+        uint64_t dlen;
+        if (qf_varint(buf, len, &off, &out->offset) != 0 ||
+            qf_varint(buf, len, &off, &dlen) != 0)
+            return -1;
+        if (dlen > len - off) return -1;
+        out->data = buf + off;
+        out->data_len = (size_t)dlen;
+        off += (size_t)dlen;
+        *consumed = off;
+        return 0;
+    }
+    if (type == QUIC_FRAME_NEW_TOKEN) {
+        uint64_t tlen;
+        if (qf_varint(buf, len, &off, &tlen) != 0) return -1;
+        if (tlen == 0 || tlen > len - off) return -1;
+        out->data = buf + off;
+        out->data_len = (size_t)tlen;
+        off += (size_t)tlen;
+        *consumed = off;
+        return 0;
+    }
+    if ((type & 0xf8u) == QUIC_FRAME_STREAM) {
+        uint64_t dlen = 0;
+        int has_off = (type & QUIC_FRAME_STREAM_OFF) != 0;
+        int has_len = (type & QUIC_FRAME_STREAM_LEN) != 0;
+        if (qf_varint(buf, len, &off, &out->stream_id) != 0) return -1;
+        if (has_off && qf_varint(buf, len, &off, &out->offset) != 0) return -1;
+        if (has_len) {
+            if (qf_varint(buf, len, &off, &dlen) != 0) return -1;
+            if (dlen > len - off) return -1;
+        } else {
+            dlen = len - off;
+        }
+        out->data = buf + off;
+        out->data_len = (size_t)dlen;
+        out->fin = (type & QUIC_FRAME_STREAM_FIN) ? 1 : 0;
+        off += (size_t)dlen;
+        *consumed = off;
+        return 0;
+    }
+    if (type == QUIC_FRAME_MAX_DATA || type == QUIC_FRAME_DATA_BLOCKED) {
+        if (qf_varint(buf, len, &off, &out->limit) != 0) return -1;
+        *consumed = off;
+        return 0;
+    }
+    if (type == QUIC_FRAME_MAX_STREAM_DATA || type == QUIC_FRAME_STREAM_DATA_BLOCKED) {
+        if (qf_varint(buf, len, &off, &out->stream_id) != 0 ||
+            qf_varint(buf, len, &off, &out->limit) != 0)
+            return -1;
+        *consumed = off;
+        return 0;
+    }
+    if (type == QUIC_FRAME_MAX_STREAMS_BIDI || type == QUIC_FRAME_MAX_STREAMS_UNI ||
+        type == QUIC_FRAME_STREAMS_BLOCKED_BIDI || type == QUIC_FRAME_STREAMS_BLOCKED_UNI) {
+        if (qf_varint(buf, len, &off, &out->limit) != 0) return -1;
+        if (out->limit > (1ULL << 60)) return -1;
+        *consumed = off;
+        return 0;
+    }
+    if (type == QUIC_FRAME_NEW_CONNECTION_ID) {
+        uint64_t cid_len;
+        if (qf_varint(buf, len, &off, &out->seq) != 0 ||
+            qf_varint(buf, len, &off, &out->retire_prior_to) != 0)
+            return -1;
+        if (out->retire_prior_to > out->seq) return -1;
+        if (off >= len) return -1;
+        cid_len = buf[off++];
+        if (cid_len == 0 || cid_len > 20 || cid_len + 16 > len - off) return -1;
+        out->data = buf + off;
+        out->data_len = (size_t)cid_len;
+        off += (size_t)cid_len;
+        memcpy(out->reset_token, buf + off, 16);
+        out->has_reset_token = 1;
+        off += 16;
+        *consumed = off;
+        return 0;
+    }
+    if (type == QUIC_FRAME_RETIRE_CONNECTION_ID) {
+        if (qf_varint(buf, len, &off, &out->seq) != 0) return -1;
+        *consumed = off;
+        return 0;
+    }
+    if (type == QUIC_FRAME_PATH_CHALLENGE || type == QUIC_FRAME_PATH_RESPONSE) {
+        if (len - off < 8) return -1;
+        out->data = buf + off;
+        out->data_len = 8;
+        off += 8;
+        *consumed = off;
+        return 0;
+    }
+    if (type == QUIC_FRAME_CONNECTION_CLOSE || type == QUIC_FRAME_CONNECTION_CLOSE_APP) {
+        uint64_t rlen;
+        if (qf_varint(buf, len, &off, &out->error_code) != 0) return -1;
+        if (type == QUIC_FRAME_CONNECTION_CLOSE) {
+            if (qf_varint(buf, len, &off, &out->final_size) != 0) return -1;
+        }
+        if (qf_varint(buf, len, &off, &rlen) != 0) return -1;
+        if (rlen > len - off) return -1;
+        out->data = buf + off;
+        out->data_len = (size_t)rlen;
+        off += (size_t)rlen;
+        *consumed = off;
+        return 0;
+    }
+    return -1; /* unknown frame type: FRAME_ENCODING_ERROR */
+}
+
+static int qf_put(uint8_t *out, size_t cap, size_t *off, uint64_t v) {
+    int n = quic_varint_encode(out + *off, cap - *off, v);
+    if (n < 0) return -1;
+    *off += (size_t)n;
+    return 0;
+}
+
+int quic_frame_encode_ping(uint8_t *out, size_t cap) {
+    if (cap < 1) return -1;
+    out[0] = QUIC_FRAME_PING;
+    return 1;
+}
+
+int quic_frame_encode_padding(uint8_t *out, size_t cap, size_t count) {
+    if (count > cap) return -1;
+    memset(out, 0, count);
+    return (int)count;
+}
+
+int quic_frame_encode_ack(uint8_t *out, size_t cap, uint64_t largest,
+                          uint64_t delay, uint64_t range_count,
+                          uint64_t first_range) {
+    size_t off = 0;
+    if (qf_put(out, cap, &off, QUIC_FRAME_ACK) != 0 ||
+        qf_put(out, cap, &off, largest) != 0 ||
+        qf_put(out, cap, &off, delay) != 0 ||
+        qf_put(out, cap, &off, range_count) != 0 ||
+        qf_put(out, cap, &off, first_range) != 0)
+        return -1;
+    return (int)off;
+}
+
+int quic_frame_encode_crypto(uint8_t *out, size_t cap, uint64_t offset,
+                             const uint8_t *data, size_t len) {
+    size_t off = 0;
+    if (qf_put(out, cap, &off, QUIC_FRAME_CRYPTO) != 0 ||
+        qf_put(out, cap, &off, offset) != 0 ||
+        qf_put(out, cap, &off, (uint64_t)len) != 0)
+        return -1;
+    if (len > cap - off) return -1;
+    if (len) memcpy(out + off, data, len);
+    off += len;
+    return (int)off;
+}
+
+int quic_frame_encode_stream(uint8_t *out, size_t cap, uint64_t stream_id,
+                             uint64_t offset, const uint8_t *data, size_t len,
+                             int fin, int with_offset, int with_len) {
+    size_t off = 0;
+    uint64_t type = QUIC_FRAME_STREAM;
+    if (fin) type |= QUIC_FRAME_STREAM_FIN;
+    if (with_len) type |= QUIC_FRAME_STREAM_LEN;
+    if (with_offset) type |= QUIC_FRAME_STREAM_OFF;
+    if (qf_put(out, cap, &off, type) != 0 ||
+        qf_put(out, cap, &off, stream_id) != 0)
+        return -1;
+    if (with_offset && qf_put(out, cap, &off, offset) != 0) return -1;
+    if (with_len && qf_put(out, cap, &off, (uint64_t)len) != 0) return -1;
+    if (len > cap - off) return -1;
+    if (len) memcpy(out + off, data, len);
+    off += len;
+    return (int)off;
+}
+
+int quic_frame_encode_max_data(uint8_t *out, size_t cap, uint64_t max_data) {
+    size_t off = 0;
+    if (qf_put(out, cap, &off, QUIC_FRAME_MAX_DATA) != 0 ||
+        qf_put(out, cap, &off, max_data) != 0)
+        return -1;
+    return (int)off;
+}
+
+int quic_frame_encode_max_stream_data(uint8_t *out, size_t cap,
+                                      uint64_t stream_id, uint64_t max_data) {
+    size_t off = 0;
+    if (qf_put(out, cap, &off, QUIC_FRAME_MAX_STREAM_DATA) != 0 ||
+        qf_put(out, cap, &off, stream_id) != 0 ||
+        qf_put(out, cap, &off, max_data) != 0)
+        return -1;
+    return (int)off;
+}
+
+int quic_frame_encode_connection_close(uint8_t *out, size_t cap,
+                                       uint64_t error_code, uint64_t frame_type,
+                                       const uint8_t *reason, size_t reason_len) {
+    size_t off = 0;
+    if (qf_put(out, cap, &off, QUIC_FRAME_CONNECTION_CLOSE) != 0 ||
+        qf_put(out, cap, &off, error_code) != 0 ||
+        qf_put(out, cap, &off, frame_type) != 0 ||
+        qf_put(out, cap, &off, (uint64_t)reason_len) != 0)
+        return -1;
+    if (reason_len > cap - off) return -1;
+    if (reason_len) memcpy(out + off, reason, reason_len);
+    off += reason_len;
+    return (int)off;
+}
