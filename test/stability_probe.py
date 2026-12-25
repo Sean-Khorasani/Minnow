@@ -231,6 +231,7 @@ def make_config(path, workers, admin, p1, p2, p3, root, backend_port,
 max_connections %d
 admin_listen %s
 header_timeout 2
+body_timeout 2
 keepalive_timeout 2
 send_timeout 5
 backend_timeout 2
