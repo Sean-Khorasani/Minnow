@@ -325,6 +325,7 @@ static void local_addr_str(int fd, char *out, size_t cap) {
     socklen_t sl = sizeof(sa);
     char ip[INET6_ADDRSTRLEN];
     out[0] = 0;
+    memset(&sa, 0, sizeof(sa));
     if (getsockname(fd, (struct sockaddr *)&sa, &sl) != 0) return;
     if (sa.ss_family == AF_INET) {
         const struct sockaddr_in *a = (const struct sockaddr_in *)&sa;
