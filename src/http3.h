@@ -147,6 +147,12 @@ typedef struct {
     size_t header_count;
     uint8_t *body;           /* H3 frees with free() */
     size_t body_len;
+    /* Optional streamed file body: when body_fd >= 0, H3 takes ownership of
+     * the descriptor and reads body_fd_len bytes from body_fd_off in bounded
+     * chunks instead of using body/body_len. */
+    int body_fd;
+    uint64_t body_fd_off;
+    uint64_t body_fd_len;
 } H3Response;
 
 typedef struct {
@@ -191,6 +197,12 @@ uint64_t h3_conn_error(const H3Conn *h3);
 int h3_conn_peer_settings_received(const H3Conn *h3);
 const H3Settings *h3_conn_peer_settings(const H3Conn *h3);
 const H3Settings *h3_conn_local_settings(const H3Conn *h3);
+/* Pump streamed response bodies. Queues at most max_bytes per connection per
+ * call into send_stream. Returns 1 while more body remains, 0 when complete,
+ * -1 on error (h3_conn_error() has the code). */
+int h3_conn_pump(H3Conn *h3, size_t max_bytes);
+int h3_conn_has_pending(const H3Conn *h3);
+
 /* Server-initiated unidirectional stream IDs created by h3_conn_start. */
 uint64_t h3_conn_control_stream_id(const H3Conn *h3);
 uint64_t h3_conn_qpack_encoder_stream_id(const H3Conn *h3);
