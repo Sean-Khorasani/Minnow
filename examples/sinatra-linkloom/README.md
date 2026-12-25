@@ -78,9 +78,9 @@ fuser -k 8087/tcp 4003/tcp
 ```
 sinatra-linkloom/
 ├── app.rb                 # Sinatra app: schema, seed data, JSON API, /r/:slug
-├── webserver.conf         # C server :8087, proxy /api + /r/ → 127.0.0.1:4003
+├── minnow.conf         # C server :8087, proxy /api + /r/ → 127.0.0.1:4003
 ├── start-backend.sh       # WEBrick/Sinatra on 127.0.0.1:4003 (gems auto-installed)
-├── start-frontend.sh      # C webserver on :8087
+├── start-frontend.sh      # Minnow on :8087
 ├── public/
 │   ├── index.html         # Linkloom dashboard
 │   ├── style.css          # dark violet/rose design system
