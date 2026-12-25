@@ -11,6 +11,16 @@ void buffer_free(Buffer *buffer) {
     memset(buffer, 0, sizeof(*buffer));
 }
 
+void buffer_clear(Buffer *buffer) {
+    if (!buffer) return;
+    if (buffer->cap > 262144u) { /* don't pin very large buffers per conn */
+        buffer_free(buffer);
+        return;
+    }
+    buffer->len = 0;
+    if (buffer->data) buffer->data[0] = 0;
+}
+
 int buffer_reserve(Buffer *buffer, size_t extra) {
     size_t need, cap;
     char *data;
@@ -42,17 +52,19 @@ int buffer_puts(Buffer *buffer, const char *text) {
 }
 
 int buffer_printf(Buffer *buffer, const char *format, ...) {
-    va_list ap, copy;
+    char stack[512];
+    va_list ap;
     int len;
     va_start(ap, format);
-    va_copy(copy, ap);
-    len = vsnprintf(NULL, 0, format, copy);
-    va_end(copy);
-    if (len < 0 || buffer_reserve(buffer, (size_t)len)) {
-        va_end(ap);
-        return -1;
-    }
-    vsnprintf(buffer->data + buffer->len, buffer->cap - buffer->len, format, ap);
+    len = vsnprintf(stack, sizeof(stack), format, ap);
+    va_end(ap);
+    if (len < 0) return -1;
+    if ((size_t)len < sizeof(stack))
+        return buffer_append(buffer, stack, (size_t)len);
+    if (buffer_reserve(buffer, (size_t)len)) return -1;
+    va_start(ap, format);
+    vsnprintf(buffer->data + buffer->len, buffer->cap - buffer->len, format,
+              ap);
     va_end(ap);
     buffer->len += (size_t)len;
     return 0;
