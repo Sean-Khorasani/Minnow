@@ -576,6 +576,13 @@ else
     bad "tls probe: $(grep '^FAIL' "$TLS_PROBE_OUT" | head -1)"
 fi
 
+TLS_RELOAD_OUT=$TMP/tls_reload_probe.out
+if python3 test/tls_reload_probe.py "$WS" >"$TLS_RELOAD_OUT" 2>&1; then
+    ok "tls certificate/key reload without restart ($(grep -c '^TLSRELOAD-PASS' "$TLS_RELOAD_OUT") checks)"
+else
+    bad "tls certificate reload: $(grep -E 'TLSRELOAD-FAIL|Traceback' "$TLS_RELOAD_OUT" | head -1)"
+fi
+
 # TLS 1.3 suites (the probe only checks the server-preferred AES-256 default;
 # pin the other two suites explicitly through the OpenSSL CLI).
 for suite in TLS_AES_256_GCM_SHA384 TLS_AES_128_GCM_SHA256 TLS_CHACHA20_POLY1305_SHA256; do
