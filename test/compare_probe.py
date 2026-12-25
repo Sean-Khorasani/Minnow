@@ -102,7 +102,8 @@ def bench_minnow(ws, root, port, n, c, tmp):
     conf = os.path.join(tmp, 'minnow.conf')
     with open(conf, 'w') as f:
         f.write('workers 1\nadmin_listen none\n'
-                'server {\n  listen 127.0.0.1:%d\n  root %s\n}\n' %
+                'server {\n  listen 127.0.0.1:%d\n  root %s\n'
+                '  log_level silent\n}\n' %
                 (port, root))
     log = open(os.path.join(tmp, 'minnow.log'), 'wb')
     proc = subprocess.Popen([ws, conf], stdout=log, stderr=log,
