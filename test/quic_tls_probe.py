@@ -159,6 +159,8 @@ def main():
     features = subprocess.check_output([WS, '--tls-features'],
                                        text=True, timeout=10).strip()
     quic_tls = 'quic_tls=1' in features
+    check('early-data-capability',
+          ('early_data=1' in features) == quic_tls, features)
     root = os.path.join(TMP, 'root')
     os.makedirs(root, exist_ok=True)
     with open(os.path.join(root, 'index.html'), 'w') as f:
@@ -195,6 +197,17 @@ def main():
                   ('alt-svc: h3=":%d"' % UDP_PORT) in body.lower(), body[:150])
         finally:
             stop_proc(p)
+        # tls_early_data 1 (QUIC 0-RTT) must fail closed at startup.
+        early_conf = os.path.join(TMP, 'early_bad.conf')
+        with open(early_conf, 'w') as f:
+            f.write(conf.replace('    quic_idle_timeout 5\n',
+                                 '    quic_idle_timeout 5\n'
+                                 '    tls_early_data 1\n'))
+        pe = subprocess.run([WS, early_conf], capture_output=True, text=True,
+                            timeout=5)
+        eout = pe.stdout + pe.stderr
+        check('early-data-fails-closed-without-quic-tls',
+              pe.returncode != 0 and 'tls_early_data 1' in eout, eout[:200])
         print('quic tls probe: %d passed, %d failed' %
               (len(PASS), len(FAIL)), flush=True)
         return 0 if not FAIL else 1
