@@ -111,6 +111,7 @@ struct MfTlsContext {
     unsigned char ticket_keys[80]; /* 16 name + 32 hmac + 32 aes */
     int ticket_ready;
     int tickets_enabled;
+    int early_data;
     unsigned char *alpn_wire;   /* length-prefixed ALPN list (owned) */
     size_t alpn_wire_len;
     unsigned char *ocsp_der;    /* DER OCSP response (owned) */
@@ -463,6 +464,11 @@ const MfTlsCapability *mf_tls_context_create(MfTlsContext **ctx_out,
     cap.quic_tls = 1;       /* SSL_set_quic_tls_cbs (RFC 9001 third-party QUIC) */
 #else
     cap.quic_tls = 0;
+#endif
+#if OPENSSL_VERSION_NUMBER >= 0x30500000L
+    cap.early_data = 1;
+#else
+    cap.early_data = 0;
 #endif
 #if OPENSSL_VERSION_MAJOR >= 4
     {
@@ -898,6 +904,24 @@ int mf_tls_context_set_tickets(MfTlsContext *ctx, int enabled) {
     }
     return 0;
 }
+
+int mf_tls_context_set_early_data(MfTlsContext *ctx, int enabled) {
+    if (!ctx || !ctx->ssl_ctx) return -1;
+#if OPENSSL_VERSION_NUMBER >= 0x30500000L
+    ctx->early_data = enabled ? 1 : 0;
+    if (SSL_CTX_set_max_early_data(ctx->ssl_ctx,
+                                   enabled ? 0xffffffffu : 0u) != 1)
+        return -1;
+    if (SSL_CTX_set_recv_max_early_data(ctx->ssl_ctx,
+                                        enabled ? 0xffffffffu : 0u) != 1)
+        return -1;
+    return 0;
+#else
+    (void)enabled;
+    return -1;
+#endif
+}
+
 
 #if OPENSSL_VERSION_MAJOR >= 4
 /* Compress one CERT_PKEY slot with our own zlib compressor (src/deflate.c) and
@@ -1599,6 +1623,13 @@ MfQuicTls *mf_quic_tls_new(MfTlsContext *ctx, const MfQuicTlsCb *cb,
             goto fail;
         }
     }
+    if (ctx->early_data &&
+        SSL_set_quic_tls_early_data_enabled(qt->ssl, 1) != 1) {
+        if (error && error_len)
+            snprintf(error, error_len,
+                     "SSL_set_quic_tls_early_data_enabled failed");
+        goto fail;
+    }
     return qt;
 fail:
     mf_quic_tls_destroy(qt);
@@ -1623,7 +1654,10 @@ int mf_quic_tls_feed(MfQuicTls *qt, int level,
 int mf_quic_tls_handshake(MfQuicTls *qt) {
     int r, err;
     if (!qt || !qt->ssl) return -1;
-    if (qt->done) return 1;
+    if (qt->done) {
+        /* Re-enter SSL_do_handshake so post-flight CRYPTO (client Finished in
+         * the early-data-capable server path) can still yield secrets. */
+    }
     if (qt->failed) return -1;
     ERR_clear_error();
     r = SSL_do_handshake(qt->ssl);
