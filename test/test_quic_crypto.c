@@ -386,6 +386,64 @@ static void test_aes256_sha384_roundtrip(void) {
     check(ok, "quic-crypto-aes256-sha384-roundtrip");
 }
 
+
+/* RFC 9001 §6.1 key update: next secret via HKDF-Expand-Label("quic ku"),
+ * updated key/IV, header protection key preserved, packet round-trip. */
+static void test_key_update_derivation(void) {
+    uint8_t secret[32], next[48], expect[48];
+    QuicPacketKeys k0, k1, ref;
+    uint8_t hdr[3] = { 0x45, 0x00, 0x07 }; /* short hdr, key phase 1, pn_len 2 */
+    uint8_t payload[24], packet[128], plain[128], copy[128];
+    size_t outlen = 0, ptlen = 0, hlen = 0, i;
+    uint64_t pn = 0;
+    int ok = 1;
+
+    for (i = 0; i < sizeof(secret); i++) secret[i] = (uint8_t)(i * 13 + 5);
+    for (i = 0; i < sizeof(payload); i++) payload[i] = (uint8_t)(i + 1);
+    if (quic_derive_packet_keys(QUIC_HASH_SHA256, QUIC_AEAD_AES128GCM,
+                                secret, sizeof(secret), &k0) != 0) ok = 0;
+    k1 = k0;
+    if (quic_update_packet_keys(QUIC_HASH_SHA256, QUIC_AEAD_AES128GCM,
+                                secret, sizeof(secret), next, &k1) != 0)
+        ok = 0;
+    if (quic_tls_hkdf_expand_label(QUIC_HASH_SHA256, secret, sizeof(secret),
+                                   "quic ku", NULL, 0, expect, 32) != 0)
+        ok = 0;
+    if (memcmp(next, expect, 32) != 0) ok = 0;
+    if (memcmp(k0.key, k1.key, 16) == 0 || memcmp(k0.iv, k1.iv, 12) == 0)
+        ok = 0;
+    if (k1.aead != k0.aead || k1.hp != k0.hp ||
+        k1.hp_key_len != k0.hp_key_len ||
+        memcmp(k1.hp_key, k0.hp_key, k0.hp_key_len) != 0) ok = 0;
+    if (quic_derive_packet_keys(QUIC_HASH_SHA256, QUIC_AEAD_AES128GCM,
+                                next, 32, &ref) != 0) ok = 0;
+    if (memcmp(ref.key, k1.key, 16) != 0 || memcmp(ref.iv, k1.iv, 12) != 0)
+        ok = 0;
+    if (quic_packet_protect(&k1, 0, 7, 2, hdr, sizeof(hdr), 1,
+                            payload, sizeof(payload), packet, sizeof(packet),
+                            &outlen) != 0) ok = 0;
+    memcpy(copy, packet, outlen);
+    if (quic_packet_unprotect(&k1, 0, 0, copy, outlen, 1, plain, sizeof(plain),
+                              &ptlen, &pn, &hlen) != 0) ok = 0;
+    if (pn != 7 || ptlen != sizeof(payload) || hlen != sizeof(hdr) ||
+        memcmp(plain, payload, sizeof(payload)) != 0) ok = 0;
+    /* SHA-384/AES-256-GCM update produces a 48-byte secret and preserves HP. */
+    {
+        uint8_t s48[48], n48[48];
+        QuicPacketKeys q0, q1;
+        for (i = 0; i < sizeof(s48); i++) s48[i] = (uint8_t)(i * 3 + 1);
+        if (quic_derive_packet_keys(QUIC_HASH_SHA384, QUIC_AEAD_AES256GCM,
+                                    s48, sizeof(s48), &q0) != 0) ok = 0;
+        q1 = q0;
+        if (quic_update_packet_keys(QUIC_HASH_SHA384, QUIC_AEAD_AES256GCM,
+                                    s48, sizeof(s48), n48, &q1) != 0)
+            ok = 0;
+        if (q1.key_len != 32 || memcmp(q0.key, q1.key, 32) == 0 ||
+            memcmp(q0.hp_key, q1.hp_key, q0.hp_key_len) != 0) ok = 0;
+    }
+    check(ok, "quic-crypto-key-update");
+}
+
 int main(void) {
     test_rfc9001_initial_secrets();
     test_rfc9001_header_protection();
@@ -396,6 +454,7 @@ int main(void) {
     test_rfc9001_server_initial_packet();
     test_aes256_sha384_roundtrip();
     test_quic_derive_initial_keys();
+    test_key_update_derivation();
     if (failures) {
         fprintf(stderr, "%d QUIC crypto test(s) failed\n", failures);
         return 1;
