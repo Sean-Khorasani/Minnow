@@ -571,7 +571,7 @@ sh stop.sh           # graceful shutdown
 
 | Path | Purpose |
 |---|---|
-| \`minnow\` | Stripped Minnow binary (vendored mbedTLS 3.6.5, static TLS) |
+| \`minnow\` | Stripped, fully static Minnow binary (vendored mbedTLS 3.6.5) |
 | \`minnow.conf\` | Preconfigured static site (root \`public/\`, port 8080) |
 | \`public/\` | Website assets (replace with your own files) |
 | \`start.sh\` / \`stop.sh\` | Foreground/background lifecycle helpers |
@@ -680,7 +680,7 @@ sh stop.sh           # stops Minnow and the backend
 
 | Path | Purpose |
 |---|---|
-| \`minnow\` | Stripped Minnow binary (vendored mbedTLS 3.6.5, static TLS) |
+| \`minnow\` | Stripped, fully static Minnow binary (vendored mbedTLS 3.6.5) |
 | \`minnow.conf\` | Static root \`frontend/dist\` + \`proxy /api 127.0.0.1:3999\` |
 | \`frontend/dist/\` | Prebuilt production UI assets |
 | \`server/server.js\` | Zero-dependency Node.js API + SSE streaming backend |
@@ -939,7 +939,7 @@ curl -sN --max-time 2 http://127.0.0.1:8083/events   # live SSE stream
 
 | Path | Purpose |
 |---|---|
-| \`minnow\` | Stripped Minnow binary (vendored mbedTLS 3.6.5, static TLS) |
+| \`minnow\` | Stripped, fully static Minnow binary (vendored mbedTLS 3.6.5) |
 | \`minnow.conf\` | Static UI + reverse-proxy routes for \`/api\` and \`/events\` |
 | \`public/\` | Dashboard frontend assets |
 | \`server.js\` | Node.js JSON/SSE backend |
