@@ -13,6 +13,7 @@
 #include <string.h>
 #include <unistd.h>
 
+#include <arpa/inet.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <sys/socket.h>
@@ -381,16 +382,37 @@ static const BackendOps proxy_ops = {
     proxy_free, proxy_streams, proxy_client_blocked, proxy_finished
 };
 
+/* Formats the upstream address for the rewritten Host header. */
+static void proxy_upstream_host(const Address *a, char *out, size_t cap) {
+    char ip[INET6_ADDRSTRLEN];
+    if (!a) { snprintf(out, cap, "localhost"); return; }
+    if (a->is_unix) { snprintf(out, cap, "localhost"); return; }
+    if (a->ipv6) {
+        if (inet_ntop(AF_INET6, a->v6, ip, sizeof(ip)))
+            snprintf(out, cap, "[%s]:%u", ip, (unsigned)a->port);
+        else
+            snprintf(out, cap, "[::1]:%u", (unsigned)a->port);
+    } else {
+        if (inet_ntop(AF_INET, a->v4, ip, sizeof(ip)))
+            snprintf(out, cap, "%s:%u", ip, (unsigned)a->port);
+        else
+            snprintf(out, cap, "127.0.0.1:%u", (unsigned)a->port);
+    }
+}
+
 Backend *backend_create_proxy(const Route *route,
                               const HttpRequest *request,
                               const char *raw_headers,
-                              const char *client_addr, uint16_t server_port,
+                              const char *client_addr,
+                              const char *server_addr, uint16_t server_port,
                               const char *decoded_path,
                               const MfClient *client) {
     Proxy *p = calloc(1, sizeof(Proxy));
     HttpHeaderIter iter;
     Slice name, value;
-    (void)route; (void)server_port; (void)decoded_path;
+    Buffer xff = {0};
+    char upstream_host[128];
+    (void)server_port; (void)decoded_path;
     if (!p || !client) { free(p); return NULL; }
     p->ops = &proxy_ops;
     p->fd = -1;
@@ -402,6 +424,7 @@ Backend *backend_create_proxy(const Route *route,
      * trailers must be forwarded to the upstream HTTP/1.1 backend). */
     int fwd_trailers = (request->trailers.n > 0 && request->trailers.p != NULL);
     int saw_cl = 0;
+    proxy_upstream_host(&route->address, upstream_host, sizeof(upstream_host));
     buffer_printf(&p->send, "%.*s %.*s HTTP/1.1\r\n",
                   (int)request->method.n, request->method.p,
                   (int)request->target.n, request->target.p);
@@ -409,6 +432,17 @@ Backend *backend_create_proxy(const Route *route,
     while (http_header_next(&iter, &name, &value)) {
         if (http_header_hop(name)) continue;
         if (slice_ieq(name, "expect")) continue; /* Minnow satisfied 100-continue */
+        if (slice_ieq(name, "host")) continue; /* rewritten below */
+        if (slice_ieq(name, "x-forwarded-for")) {
+            if (value.n) {
+                if (xff.len) buffer_puts(&xff, ", ");
+                buffer_append(&xff, value.p, value.n);
+            }
+            continue;
+        }
+        if (slice_ieq(name, "x-forwarded-host") ||
+            slice_ieq(name, "x-real-ip") ||
+            slice_ieq(name, "x-forwarded-for-server")) continue;
         if (fwd_trailers && (slice_ieq(name, "content-length") ||
                              slice_ieq(name, "trailer"))) continue;
         if (slice_ieq(name, "content-length")) saw_cl = 1;
@@ -417,6 +451,28 @@ Backend *backend_create_proxy(const Route *route,
         buffer_append(&p->send, value.p, value.n);
         buffer_append(&p->send, "\r\n", 2);
     }
+    /* Standard forwarding headers: rewrite Host to the upstream authority,
+     * preserve the original Host in X-Forwarded-Host, chain the client IP in
+     * X-Forwarded-For, and expose both the peer and local server addresses. */
+    buffer_printf(&p->send, "Host: %s\r\n", upstream_host);
+    if (request->host.n && request->host.p)
+        buffer_printf(&p->send, "X-Forwarded-Host: %.*s\r\n",
+                      (int)request->host.n, request->host.p);
+    if (client_addr && client_addr[0]) {
+        buffer_printf(&p->send, "X-Real-IP: %s\r\n", client_addr);
+        if (xff.len)
+            buffer_printf(&p->send, "X-Forwarded-For: %.*s, %s\r\n",
+                          (int)xff.len, xff.data, client_addr);
+        else
+            buffer_printf(&p->send, "X-Forwarded-For: %s\r\n", client_addr);
+    } else if (xff.len) {
+        buffer_printf(&p->send, "X-Forwarded-For: %.*s\r\n",
+                      (int)xff.len, xff.data);
+    }
+    if (server_addr && server_addr[0])
+        buffer_printf(&p->send, "X-Forwarded-For-Server: %s\r\n",
+                      server_addr);
+    buffer_free(&xff);
     if (fwd_trailers) {
         /* Emit "Trailer:" names derived from trailer block lines. */
         const char *tp = request->trailers.p, *tend = tp + request->trailers.n;
@@ -438,8 +494,6 @@ Backend *backend_create_proxy(const Route *route,
     }
     if (!fwd_trailers && !saw_cl && (request->body_len || request->chunked))
         buffer_printf(&p->send, "Content-Length: %zu\r\n", request->body_len);
-    if (client_addr && client_addr[0])
-        buffer_printf(&p->send, "X-Forwarded-For: %s\r\n", client_addr);
     buffer_puts(&p->send, "Connection: close\r\n\r\n");
     if (fwd_trailers) {
         if (request->body_len) {
