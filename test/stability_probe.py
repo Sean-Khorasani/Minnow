@@ -247,11 +247,13 @@ server {
     log_level silent
     api_auth 1
     api_key soak secret-soak
+    api_key soak2 secret-soak2
     rate_limit 1000000 60 api_key
     request_signing 1
     signing_key soak-sign sign-secret
     signing_max_skew 300
     response_header_set X-Stability-Version %s
+    response_header_set X-Stability-Key $api_key_id
 }
 server {
     listen 127.0.0.1:%d
@@ -393,8 +395,41 @@ def main():
         st, hdr, body, _ = request(p2, path='/', headers=sig_hdrs)
         check('gateway-signed-ok',
               st == 200 and body == INDEX and
-              hdr.get('x-stability-version') == 'v1',
-              'status=%d ver=%s' % (st, hdr.get('x-stability-version')))
+              hdr.get('x-stability-version') == 'v1' and
+              hdr.get('x-stability-key') == 'soak',
+              'status=%d ver=%s key=%s' %
+              (st, hdr.get('x-stability-version'),
+               hdr.get('x-stability-key')))
+        # Static response-template reuse under gateway transforms: request
+        # IDs must rotate and an API-key identity change must invalidate the
+        # baked template header.
+        gs = socket.create_connection(('127.0.0.1', p2), timeout=3)
+        try:
+            seen_rid = set()
+            tmpl_ok = True
+            last_st = 0
+            last_rid = ''
+            last_key = ''
+            for key, want in (('secret-soak', 'soak'),
+                              ('secret-soak', 'soak'),
+                              ('secret-soak2', 'soak2'),
+                              ('secret-soak', 'soak')):
+                gh = signed_headers() + [('X-API-Key', key)]
+                last_st, last_hdr, last_body, _ = request(
+                    p2, path='/', headers=gh, sock=gs)
+                last_rid = last_hdr.get('x-request-id', '')
+                last_key = last_hdr.get('x-stability-key', '')
+                if (last_st != 200 or last_body != INDEX or
+                        last_key != want or len(last_rid) != 16 or
+                        last_rid in seen_rid):
+                    tmpl_ok = False
+                    break
+                seen_rid.add(last_rid)
+            check('gateway-template-request-id-and-key', tmpl_ok,
+                  'status=%d rid=%s key=%s' %
+                  (last_st, last_rid, last_key))
+        finally:
+            gs.close()
 
         dbg('gateway')
         # --- slowloris header timeout ---
@@ -514,6 +549,18 @@ def main():
         st, hdr, body, _ = request(p1, path='/large.bin', timeout=8)
         check('large-integrity-after-rst', st == 200 and body == LARGE,
               'status=%d len=%d' % (st, len(body)))
+        st, hdr, body, _ = request(
+            p1, path='/large.bin', timeout=8,
+            headers=[('Range', 'bytes=1000000-1000511')])
+        check('large-range-206',
+              st == 206 and len(body) == 512 and
+              body == LARGE[1000000:1000512],
+              'status=%d len=%d' % (st, len(body)))
+        st, hdr, body, _ = request(p1, method='HEAD', path='/large.bin')
+        check('large-head-headers',
+              st == 200 and body == b'' and
+              hdr.get('content-length') == str(len(LARGE)),
+              'status=%d cl=%s' % (st, hdr.get('content-length')))
 
         dbg('reset')
         # --- pipelining ---
@@ -628,8 +675,18 @@ def main():
         stats = admin_cmd(admin, 'stats')
         if os.environ.get('STAB_DEBUG'):
             print('CONNS-STAGE:', admin_cmd(admin, 'conns')[:2000])
-        check('admin-stats-responds', 'workers=' in stats and 'requests=' in stats,
+        kv = {}
+        for tok in stats.split():
+            if '=' in tok:
+                k, v = tok.split('=', 1)
+                kv[k] = v
+        check('admin-stats-responds',
+              kv.get('workers') == str(args.workers) and
+              kv.get('requests', '0').isdigit(),
               stats.strip()[:120])
+        check('conn-table-clean-after-churn',
+              kv.get('conns') == '0' and kv.get('active') == '0',
+              'conns=%s active=%s' % (kv.get('conns'), kv.get('active')))
 
         dbg('admin')
         # --- max_connections pressure ---
@@ -872,6 +929,20 @@ def main():
               (base_pids, steady_pids, pids_after))
         time.sleep(0.5)
         post_fds = tree_fd_count(proc.pid)
+        final_stats = admin_cmd(admin, 'stats')
+        final_kv = {}
+        for tok in final_stats.split():
+            if '=' in tok:
+                k, v = tok.split('=', 1)
+                final_kv[k] = v
+        conns_rows = [ln for ln in admin_cmd(admin, 'conns').splitlines()[1:]
+                      if ln.strip()]
+        check('conn-table-clean-after-soak',
+              final_kv.get('conns') == '0' and
+              final_kv.get('active') == '0' and not conns_rows,
+              'conns=%s active=%s rows=%d' %
+              (final_kv.get('conns'), final_kv.get('active'),
+               len(conns_rows)))
         if os.environ.get('STAB_DEBUG'):
             print('CONNS-AFTER:', admin_cmd(admin, 'conns')[:2000])
         check('no-fd-leak-after-idle', post_fds <= steady_fds + 8,
