@@ -1749,7 +1749,7 @@ static int serve_static(Conn *c) {
     }
 
     /* Full 200 response (identity, dynamic gzip or precompressed sidecar). */
-    if (!content_encoding && !c->is_h2 && !c->tls && !is_head &&
+    if (!content_encoding && !c->is_h2 && !c->tls && !c->fake && !is_head &&
         c->fast_valid && !c->fast_sending && c->fast_site == site &&
         c->fast_entry == entry && c->fast_data == entry->data &&
         c->fast_size == (size_t)entry->stat.size &&
@@ -1773,7 +1773,7 @@ static int serve_static(Conn *c) {
     }
     conn_out_reset(c);
     if (!content_encoding) {
-        int fast_candidate = !c->is_h2 && !c->tls && !is_head &&
+        int fast_candidate = !c->is_h2 && !c->tls && !c->fake && !is_head &&
                              !mf_gateway_has_response_transform(site) &&
                              !site->early_hints && c->req.keep_alive &&
                              c->req_id[0] && strlen(c->req_id) == 16 &&
@@ -1834,7 +1834,8 @@ static int serve_static(Conn *c) {
         if (entry->data) {
             if (is_head) {
                 c->file_off = entry->stat.size;
-            } else if (!c->is_h2 && !c->tls && entry->stat.size >= 4096 &&
+            } else if (!c->is_h2 && !c->tls && !c->fake &&
+                       entry->stat.size >= 4096 &&
                        c->site->resp_body_replace_count == 0) {
                 /* Keep the cached body in place and send it with writev()
                  * alongside the small header buffer (no per-request copy). */
