@@ -393,6 +393,10 @@ static int cache_control_no_cache(Slice v) {
     return 0;
 }
 
+int http_cache_control_no_cache(Slice value) {
+    return cache_control_no_cache(value);
+}
+
 int http_parse(HttpRequest *r, const char *data, size_t len,
                size_t max_header, size_t max_body) {
     ptrdiff_t end;
