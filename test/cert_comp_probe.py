@@ -179,6 +179,21 @@ def s_client(port, servername, extra, timeout=15):
     return p.returncode, (p.stdout + p.stderr).decode('latin1', 'replace')
 
 
+def s_client_hold(port, servername, proto, extra, hold=0.9, timeout=8):
+    """Keep s_client open briefly so post-handshake TLS 1.3 tickets arrive."""
+    cmd = [OSSL_BIN, 's_client', '-connect', '127.0.0.1:%d' % port,
+           '-servername', servername, proto] + extra
+    p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                         stderr=subprocess.STDOUT, env=OSSL_ENV)
+    time.sleep(hold)
+    try:
+        out, _ = p.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        p.kill()
+        out, _ = p.communicate()
+    return out.decode('latin1', 'replace')
+
+
 def parse_handshake_msgs(txt):
     """Extract received handshake message buffers from `s_client -msg` text.
     Returns list of raw message bytes (including 4-byte handshake header when
@@ -471,6 +486,60 @@ def main():
                       ver12 == 'TLSv1.2' and b'200 OK' in body12, '%s' % ver12)
             except Exception as e:
                 check('tls12-handshake-and-http-unaffected', False, str(e))
+            finally:
+                stop_proc(proc)
+
+            # 12. Carrier context preserves ticket keys and session-cache
+            # consistency (TLS 1.3 resumption across workers, TLS 1.2
+            # resumption on the compressed site, and tickets-off behavior).
+            pt = free_port()
+            conf_t = (
+                'workers 2\n'
+                'admin_listen none\n'
+                'server {\n    tls_listen 127.0.0.1:%d\n'
+                '    server_name alpha.local\n    root %s\n'
+                '    tls_cert %s\n    tls_key %s\n'
+                '    tls_cert_compression 1\n    tls_tickets 1\n}\n'
+            ) % (pt, root_dir, cert_alpha, key_alpha)
+            proc = start_server(conf_t, pt)
+            try:
+                sf13 = os.path.join(TMP, 'cc_sess13.pem')
+                o13a = s_client_hold(pt, 'alpha.local', '-tls1_3', ['-sess_out', sf13])
+                o13b = s_client_hold(pt, 'alpha.local', '-tls1_3', ['-sess_in', sf13], hold=0.4)
+                check('compressed-site-tls13-ticket-issued-and-resumed',
+                      'New Session Ticket' in o13a and 'Reused, TLSv1.3' in o13b,
+                      (o13a[-120:], o13b[-120:]))
+                sf12 = os.path.join(TMP, 'cc_sess12.pem')
+                s_client(pt, 'alpha.local', ['-tls1_2', '-sess_out', sf12])
+                _, o12 = s_client(pt, 'alpha.local', ['-tls1_2', '-sess_in', sf12])
+                check('compressed-site-tls12-session-resumed',
+                      'Reused, TLSv1.2' in o12, o12[-160:])
+            finally:
+                stop_proc(proc)
+
+            poff = free_port()
+            conf_off = (
+                'workers 1\n'
+                'admin_listen none\n'
+                'server {\n    tls_listen 127.0.0.1:%d\n'
+                '    server_name alpha.local\n    root %s\n'
+                '    tls_cert %s\n    tls_key %s\n'
+                '    tls_cert_compression 1\n    tls_tickets 0\n}\n'
+            ) % (poff, root_dir, cert_alpha, key_alpha)
+            proc = start_server(conf_off, poff)
+            try:
+                soff13 = os.path.join(TMP, 'cc_off13.pem')
+                ooff13 = s_client_hold(poff, 'alpha.local', '-tls1_3',
+                                       ['-sess_out', soff13], hold=0.5)
+                s_client(poff, 'alpha.local', ['-tls1_2', '-sess_out',
+                                               os.path.join(TMP, 'cc_off12.pem')])
+                _, ooff12 = s_client(poff, 'alpha.local', [
+                    '-tls1_2', '-sess_in', os.path.join(TMP, 'cc_off12.pem')])
+                check('compressed-site-tickets-off-no-ticket-or-resumption',
+                      'Cipher is TLS_AES_256_GCM_SHA384' in ooff13 and
+                      'New Session Ticket' not in ooff13 and
+                      'Reused, TLSv1.2' not in ooff12,
+                      (ooff13[-120:], ooff12[-120:]))
             finally:
                 stop_proc(proc)
 
