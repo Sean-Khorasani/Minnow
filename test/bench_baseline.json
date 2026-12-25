@@ -1,11 +1,11 @@
 {
-  "binary_bytes": "431360",
-  "h1_keepalive_mib_s": "19.7",
-  "h1_keepalive_rps": "18668",
-  "idle_rss_kb": "9268",
-  "quic_handshake_ms_avg": "84.3",
+  "binary_bytes": "444088",
+  "h1_keepalive_mib_s": "15.8",
+  "h1_keepalive_rps": "14964",
+  "idle_rss_kb": "9060",
+  "quic_handshake_ms_avg": "83.8",
   "quic_handshakes_ok": "10/10",
   "server_alive": "1",
-  "tls13_keepalive_mib_s": "17.1",
-  "tls13_keepalive_rps": "16209"
+  "tls13_keepalive_mib_s": "15.2",
+  "tls13_keepalive_rps": "14436"
 }
