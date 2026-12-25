@@ -45,8 +45,8 @@ s = socket.create_connection((HOST, PORT), timeout=3)
 line, _ = status(s)
 check('1. fresh conn -> 200', line.startswith('HTTP/1.1 200'), line)
 
-subprocess.run(['./webserver', 'pause', '0'], check=True, capture_output=True)
-out = subprocess.run(['./webserver', 'list'], capture_output=True, text=True).stdout
+subprocess.run(['./minnow', 'pause', '0'], check=True, capture_output=True)
+out = subprocess.run(['./minnow', 'list'], capture_output=True, text=True).stdout
 check('2. list shows paused', ' paused ' in out or out.strip().splitlines()[-1].split()[1] == 'paused', out.strip())
 
 line2, head2 = status(s)
@@ -57,26 +57,26 @@ s2 = socket.create_connection((HOST, PORT), timeout=3)
 line3, _ = status(s2)
 check('5. paused -> 503 on new conn', line3.startswith('HTTP/1.1 503'), line3)
 
-subprocess.run(['./webserver', 'resume', '0'], check=True, capture_output=True)
+subprocess.run(['./minnow', 'resume', '0'], check=True, capture_output=True)
 line4, _ = status(s)
 check('6. resumed -> 200 on original conn', line4.startswith('HTTP/1.1 200'), line4)
 line5, _ = status(s2)
 check('7. resumed -> 200 on second conn', line5.startswith('HTTP/1.1 200'), line5)
 
-subprocess.run(['./webserver', 'drain', '0'], check=True, capture_output=True)
-out = subprocess.run(['./webserver', 'list'], capture_output=True, text=True).stdout
+subprocess.run(['./minnow', 'drain', '0'], check=True, capture_output=True)
+out = subprocess.run(['./minnow', 'list'], capture_output=True, text=True).stdout
 check('8. list shows draining', ' draining ' in out, out.strip())
 line6, _ = status(s)
 check('9. draining -> 503 on keep-alive conn', line6.startswith('HTTP/1.1 503'), line6)
-subprocess.run(['./webserver', 'undrain', '0'], check=True, capture_output=True)
+subprocess.run(['./minnow', 'undrain', '0'], check=True, capture_output=True)
 line7, _ = status(s)
 check('10. undrained -> 200', line7.startswith('HTTP/1.1 200'), line7)
 
 # 11. quit verb shuts the worker down; server should exit
-q = subprocess.run(['./webserver', 'quit'], capture_output=True, text=True)
+q = subprocess.run(['./minnow', 'quit'], capture_output=True, text=True)
 check('11. quit returns OK', q.returncode == 0 and 'OK' in q.stdout, q.stdout + q.stderr)
 import time; time.sleep(1)
-r = subprocess.run(['./webserver', 'ping'], capture_output=True, text=True)
+r = subprocess.run(['./minnow', 'ping'], capture_output=True, text=True)
 check('12. ping fails after quit (server down)', r.returncode != 0 or 'ERR' in r.stdout, r.stdout + r.stderr)
 
 print('FAILURES:', fails)
