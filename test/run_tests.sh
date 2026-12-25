@@ -2391,6 +2391,34 @@ if [ "$LOGP_PASSES" -lt 8 ]; then
     bad "logging_probe emitted too few passing checks ($LOGP_PASSES)"
 fi
 
+# --- Multi-worker pre-fork cache preload ------------------------------------
+echo
+echo "--- Multi-worker shared cache preload ---"
+CACHE_RC=0
+CACHE_OUT=$(python3 test/cache_probe.py "$WS" 2>$TMP/cacheprobe.err) || CACHE_RC=$?
+CACHE_PASSES=0
+CACHE_FAILS=0
+while IFS= read -r cline; do
+    case "$cline" in
+        CACHE-PASS\ *)
+            ok "cache: ${cline#CACHE-PASS }"
+            CACHE_PASSES=$((CACHE_PASSES + 1))
+            ;;
+        CACHE-FAIL\ *)
+            bad "cache: ${cline#CACHE-FAIL }"
+            CACHE_FAILS=$((CACHE_FAILS + 1))
+            ;;
+    esac
+done <<EOF
+$CACHE_OUT
+EOF
+if [ "$CACHE_RC" -ne 0 ] && [ "$CACHE_FAILS" -eq 0 ]; then
+    bad "cache_probe exited rc=$CACHE_RC ($(head -2 $TMP/cacheprobe.err))"
+fi
+if [ "$CACHE_PASSES" -lt 3 ]; then
+    bad "cache_probe emitted too few passing checks ($CACHE_PASSES)"
+fi
+
 # --- Built-in health and Prometheus metrics endpoints -----------------------
 echo
 echo "--- Built-in health and Prometheus metrics endpoints ---"
