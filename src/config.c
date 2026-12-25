@@ -549,6 +549,38 @@ static int apply_directive(Parser *ps, char **words, int n) {
         REQUIRE(2);
         if (copy_string(cfg->log_file, sizeof(cfg->log_file), words[1]))
             BAD_VALUE();
+    } else if (!strcmp(words[0], "user")) {
+        if (site) return parser_fail_at(ps, ps->line_no,
+                                        "user is global-only (outside server blocks)");
+        REQUIRE(2);
+        if (!words[1][0] ||
+            copy_string(cfg->run_user, sizeof(cfg->run_user), words[1]))
+            BAD_VALUE();
+        cfg->run_user_line = ps->line_no;
+    } else if (!strcmp(words[0], "group")) {
+        if (site) return parser_fail_at(ps, ps->line_no,
+                                        "group is global-only (outside server blocks)");
+        REQUIRE(2);
+        if (!words[1][0] ||
+            copy_string(cfg->run_group, sizeof(cfg->run_group), words[1]))
+            BAD_VALUE();
+        cfg->run_group_line = ps->line_no;
+    } else if (!strcmp(words[0], "chroot")) {
+        if (site) return parser_fail_at(ps, ps->line_no,
+                                        "chroot is global-only (outside server blocks)");
+        REQUIRE(2);
+        if (!words[1][0] ||
+            copy_string(cfg->chroot_dir, sizeof(cfg->chroot_dir), words[1]))
+            BAD_VALUE();
+        cfg->chroot_line = ps->line_no;
+    } else if (!strcmp(words[0], "pid_file")) {
+        if (site) return parser_fail_at(ps, ps->line_no,
+                                        "pid_file is global-only (outside server blocks)");
+        REQUIRE(2);
+        if (!words[1][0] ||
+            copy_string(cfg->pid_file, sizeof(cfg->pid_file), words[1]))
+            BAD_VALUE();
+        cfg->pid_file_line = ps->line_no;
     } else if (!strcmp(words[0], "listen")) {
         if (!site) site = &cfg->sites[0]; /* flat file: implicit site */
         REQUIRE(2);
@@ -1701,6 +1733,18 @@ int config_load(const char *path, Config *cfg, char *error, size_t error_len) {
             resolve_relative(cfg->log_file, sizeof(cfg->log_file),
                              resolve_path)) {
             snprintf(error, error_len, "log_file path is too long");
+            return -1;
+        }
+        if (cfg->chroot_dir[0] &&
+            resolve_relative(cfg->chroot_dir, sizeof(cfg->chroot_dir),
+                             resolve_path)) {
+            snprintf(error, error_len, "chroot path is too long");
+            return -1;
+        }
+        if (cfg->pid_file[0] &&
+            resolve_relative(cfg->pid_file, sizeof(cfg->pid_file),
+                             resolve_path)) {
+            snprintf(error, error_len, "pid_file path is too long");
             return -1;
         }
         for (i = 0; i < cfg->site_count; i++) {
