@@ -402,6 +402,33 @@ int cache_lookup(Cache *cache, const char *path, uint64_t now, CacheEntry **out)
     return cache_lookup_ex(cache, path, now, 0, out);
 }
 
+CacheEntry *cache_lookup_hint(Cache *cache, const char *path, uint64_t now,
+                              int force_revalidate, CacheEntry *hint,
+                              int *rc) {
+    CacheEntry *entry = NULL;
+    if (cache && hint &&
+        hint >= cache->entries &&
+        hint < cache->entries + cache->capacity &&
+        !hint->orphan && hint->path && strcmp(hint->path, path) == 0 &&
+        !force_revalidate &&
+        !(cache->revalidate && now >= hint->checked_at &&
+          now - hint->checked_at >=
+              (uint64_t)cache->revalidate * 1000u)) {
+        cache->now = now;
+        hint->checked_at = now;
+        lru_unlink(cache, hint);
+        lru_push_head(cache, hint);
+        hint->refs++;
+        if (rc) *rc = 0;
+        return hint;
+    }
+    {
+        int r = cache_lookup_ex(cache, path, now, force_revalidate, &entry);
+        if (rc) *rc = r;
+        return r ? NULL : entry;
+    }
+}
+
 void cache_release(Cache *cache, CacheEntry *entry) {
     if (!entry || !entry->refs) return;
     if (--entry->refs) return;
