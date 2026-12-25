@@ -272,6 +272,27 @@ def main():
             check('udp-small-initial-and-garbage-dropped',
                   r_small is None and r_garb is None)
 
+            # Stateless reset: unknown-CID short headers get a smaller reset
+            # packet ending in a deterministic per-CID token (RFC 9000 §10.3).
+            unknown = bytes([0x40]) + b'UNKC\x01\x02\x03\x04' + bytes(28)
+            r1 = udp_send(sock, unknown, timeout=1.0)
+            r2 = udp_send(sock, unknown, timeout=1.0)
+            unk2 = bytes([0x41]) + b'XXXX\x99\x98\x97\x96' + bytes(28)
+            r3 = udp_send(sock, unk2, timeout=1.0)
+            tiny = bytes([0x40]) + b'TINY\x01\x02\x03\x04' + bytes(4)
+            rtiny = udp_send(sock, tiny, timeout=0.3)
+            ok_sr = (r1 is not None and r2 is not None and r3 is not None and
+                     len(r1) >= 21 and len(r1) < len(unknown) and
+                     (r1[0] & 0xc0) == 0x40 and
+                     r1[-16:] == r2[-16:] and
+                     r1[-16:] != r3[-16:] and
+                     any(b != 0 for b in r1[-16:]) and
+                     rtiny is None)
+            check('udp-stateless-reset-token', ok_sr,
+                  'r1=%r r3=%r tiny=%r' % (len(r1) if r1 else None,
+                                           r3[-16:] if r3 else None,
+                                           rtiny))
+
             # 4. Valid 1200-byte v1 Initial -> Retry (0xf0, v1, DCID=SCID,
             # SCID 8 bytes, 24-byte token, 16-byte tag).
             dcid1 = bytes(range(100, 108))
