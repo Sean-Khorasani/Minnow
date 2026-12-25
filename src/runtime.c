@@ -164,6 +164,14 @@ static inline void ctl_spin_unlock(volatile uint32_t *lock) {
     __atomic_store_n(lock, 0u, __ATOMIC_RELEASE);
 }
 
+void mf_ctl_gateway_lock(void) {
+    if (mf_ctl) ctl_spin_lock(&mf_ctl->gateway_lock);
+}
+
+void mf_ctl_gateway_unlock(void) {
+    if (mf_ctl) ctl_spin_unlock(&mf_ctl->gateway_lock);
+}
+
 /* Protects the connection free list, row lifecycle and per-site active
  * counters across workers.  The previous lock-free Treiber stack was
  * vulnerable to ABA/lost slots under multi-worker churn (leaked
