@@ -1,6 +1,6 @@
 # all-in-one — one process, one config, every sample app
 
-A single `webserver.conf` with `server { }` blocks makes the C webserver the
+A single `minnow.conf` with `server { }` blocks makes the Minnow the
 unified front door for all sample apps at once — Apache `<VirtualHost>` /
 nginx `server{}` style.
 
@@ -21,7 +21,7 @@ nginx `server{}` style.
 
 Backends are separate processes by design (each app keeps its own
 `start-backend.sh`); the front door is ONE pid. Global directives at the
-top of `webserver.conf` are inherited defaults; each block overrides what
+top of `minnow.conf` are inherited defaults; each block overrides what
 it needs (e.g. cgi-retro's smaller `max_body`, gallery's `cache_max_age`).
 Relative roots resolve against the config file's directory.
 
@@ -56,9 +56,9 @@ fuser -k 8080/tcp 8081/tcp 8082/tcp 8083/tcp 8084/tcp 8085/tcp 8086/tcp 8087/tcp
 
 ## Why this matters
 
-- **One pid serves everything** — `ss -tlnp` shows a single webserver
+- **One pid serves everything** — `ss -tlnp` shows a single Minnow
   process (plus fork workers) on all ten ports.
 - **No cross-site bleed**: each server block owns its cache instance,
   root, routes and limits; the suite proves it with wrong-Host probes.
-- **Flat confs still work**: the per-app `webserver.conf` files are the
+- **Flat confs still work**: the per-app `minnow.conf` files are the
   old flat style and keep working byte-for-byte (compat proof).
