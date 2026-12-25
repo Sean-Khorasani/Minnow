@@ -12,6 +12,8 @@ Usage:
       [--json FILE] [--compare BEFORE.json] [--no-syscalls] [--no-probe]
 """
 import argparse
+import hashlib
+import hmac
 import json
 import os
 import re
@@ -27,6 +29,7 @@ import time
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PORT = 18240
 GW_PORT = 18241
+SIGN_PORT = 18242
 PASS = 0
 FAIL = 0
 
@@ -165,6 +168,16 @@ def med3(vals):
     return float(statistics.median(vals))
 
 
+def signed_headers(method='GET', path='/', body=b''):
+    ts = str(int(time.time()))
+    canon = ('%s\n%s\n%s\n%s\n%s' % (
+        method, path, ts, hashlib.sha256(body).hexdigest(),
+        'perf-sign')).encode()
+    sig = hmac.new(b'perf-sign-secret', canon, hashlib.sha256).hexdigest()
+    return ['X-MF-Key-Id: perf-sign', 'X-MF-Timestamp: ' + ts,
+            'X-MF-Signature: v1=' + sig]
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('binary', nargs='?', default='./webserver')
@@ -192,6 +205,8 @@ def main():
         f.write(os.urandom(64 * 1024))
     with open(os.path.join(root, 'large.bin'), 'wb') as f:
         f.write(os.urandom(1024 * 1024))
+    with open(os.path.join(root, 'gzip.html'), 'wb') as f:
+        f.write((b'<p>compressible minnow benchmark payload</p>\n' * 100))
     conf = os.path.join(tmp, 'perf.conf')
     with open(conf, 'w') as f:
         f.write('''workers %d
@@ -210,14 +225,23 @@ server {
     rate_limit 10000000 60 api_key
     response_header_set X-Perf-Key $api_key_id
 }
-''' % (args.workers, PORT, root, GW_PORT, root))
+server {
+    listen 127.0.0.1:%d
+    root %s
+    log_level silent
+    request_signing 1
+    signing_key perf-sign perf-sign-secret
+    signing_max_skew 300
+}
+''' % (args.workers, PORT, root, GW_PORT, root, SIGN_PORT, root))
     results = {'workers': args.workers, 'git': subprocess.run(
         ['git', '-C', ROOT, 'rev-parse', '--short', 'HEAD'],
         stdout=subprocess.PIPE, text=True).stdout.strip() or 'unknown'}
     logpath = os.path.join(tmp, 'server.log')
     proc, log = start_server(ws, conf, logpath)
     try:
-        if not (proc and wait_port(PORT, proc) and wait_port(GW_PORT, proc)):
+        if not (proc and wait_port(PORT, proc) and wait_port(GW_PORT, proc)
+                and wait_port(SIGN_PORT, proc)):
             bad('server-start')
             return 1
         ok('server-start')
@@ -270,6 +294,17 @@ server {
         ok('small-c100 rps=%.0f mean_ms=%.3f' %
            (results['c100_rps'], results['c100_mean_ms']))
 
+        # higher concurrency pressure (backlog/queueing behavior)
+        rps200, ms200 = [], []
+        for _ in range(2):
+            r, m = run_ab(PORT, '/', n=min(4000, n_small), c=200)
+            rps200.append(r)
+            ms200.append(m)
+        results['c200_rps'] = med3(rps200)
+        results['c200_mean_ms'] = med3(ms200)
+        ok('small-c200 rps=%.0f mean_ms=%.3f' %
+           (results['c200_rps'], results['c200_mean_ms']))
+
         # connection churn (no keep-alive)
         rpsc, msc = [], []
         for _ in range(2):
@@ -316,8 +351,73 @@ server {
         results['gateway_mean_ms'] = med3(msg)
         ok('gateway-auth c20 rps=%.0f mean_ms=%.3f' %
            (results['gateway_rps'], results['gateway_mean_ms']))
+
+        # 404 error path, conditional 304, byte range 206, dynamic gzip
+        rps4, ms4 = [], []
+        for _ in range(2):
+            r, m = run_ab(PORT, '/no-such-file', n=min(2000, n_small), c=20)
+            rps4.append(r)
+            ms4.append(m)
+        results['notfound_rps'] = med3(rps4)
+        results['notfound_mean_ms'] = med3(ms4)
+        ok('404 c20 rps=%.0f mean_ms=%.3f' %
+           (results['notfound_rps'], results['notfound_mean_ms']))
+
+        rps304, ms304 = [], []
+        for _ in range(2):
+            r, m = run_ab(PORT, '/', n=min(2000, n_small), c=20,
+                          headers=['If-Modified-Since: Fri, 01 Jan 2100 '
+                                   '00:00:00 GMT'])
+            rps304.append(r)
+            ms304.append(m)
+        results['cond304_rps'] = med3(rps304)
+        results['cond304_mean_ms'] = med3(ms304)
+        ok('304 c20 rps=%.0f mean_ms=%.3f' %
+           (results['cond304_rps'], results['cond304_mean_ms']))
+
+        rps206, ms206 = [], []
+        for _ in range(2):
+            r, m = run_ab(PORT, '/', n=min(2000, n_small), c=20,
+                          headers=['Range: bytes=0-511'])
+            rps206.append(r)
+            ms206.append(m)
+        results['range206_rps'] = med3(rps206)
+        results['range206_mean_ms'] = med3(ms206)
+        ok('range206 c20 rps=%.0f mean_ms=%.3f' %
+           (results['range206_rps'], results['range206_mean_ms']))
+
+        rpsgz, msgz = [], []
+        for _ in range(2):
+            r, m = run_ab(PORT, '/gzip.html', n=min(2000, n_small), c=20,
+                          headers=['Accept-Encoding: gzip'])
+            rpsgz.append(r)
+            msgz.append(m)
+        results['gzip_rps'] = med3(rpsgz)
+        results['gzip_mean_ms'] = med3(msgz)
+        ok('gzip c20 rps=%.0f mean_ms=%.3f' %
+           (results['gzip_rps'], results['gzip_mean_ms']))
+
+        rpss, mss = [], []
+        for _ in range(2):
+            r, m = run_ab(SIGN_PORT, '/', n=min(2000, n_small), c=20,
+                          headers=signed_headers())
+            rpss.append(r)
+            mss.append(m)
+        results['signing_rps'] = med3(rpss)
+        results['signing_mean_ms'] = med3(mss)
+        ok('signing c20 rps=%.0f mean_ms=%.3f' %
+           (results['signing_rps'], results['signing_mean_ms']))
+
+        # active RSS after the workload (compare with idle_rss_kb below)
+        try:
+            for line in open('/proc/%d/status' % proc.pid):
+                if line.startswith('VmRSS:'):
+                    results['active_rss_kb'] = float(line.split()[1])
+                    break
+        except OSError:
+            pass
     finally:
-        stop(proc, (PORT, GW_PORT))
+        stop(proc, (PORT, GW_PORT, SIGN_PORT))
         log.close()
 
     # syscall profile over a controlled 1000-request run
@@ -327,7 +427,7 @@ server {
         try:
             if sproc and wait_port(PORT, sproc):
                 run_ab(PORT, '/', n=1000, c=20)
-                stop(sproc, (PORT, GW_PORT))
+                stop(sproc, (PORT, GW_PORT, SIGN_PORT))
                 sc = parse_strace(slog + '.strace')
                 results['syscalls_1000req'] = sc
                 keys = ['epoll_ctl', 'openat', 'fstat', 'newfstatat', 'close',
@@ -339,7 +439,7 @@ server {
                 bad('strace-server-start')
         finally:
             if sproc:
-                stop(sproc, (PORT, GW_PORT))
+                stop(sproc, (PORT, GW_PORT, SIGN_PORT))
             if sl:
                 sl.close()
 
