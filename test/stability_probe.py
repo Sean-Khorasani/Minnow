@@ -13,7 +13,7 @@ Runs a multi-worker live server plus a slow chunked/proxy backend and checks:
     a reload mid-soak
   - graceful SIGTERM shutdown
 
-Usage: python3 test/stability_probe.py <webserver> [--seconds N] [--workers N]
+Usage: python3 test/stability_probe.py <minnow> [--seconds N] [--workers N]
 """
 import argparse
 import gzip
@@ -34,7 +34,7 @@ import threading
 import time
 import urllib.parse
 
-WS = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else './webserver')
+WS = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else './minnow')
 PASS = 0
 FAIL = 0
 
@@ -272,7 +272,7 @@ server {
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument('binary', nargs='?', default='./webserver')
+    ap.add_argument('binary', nargs='?', default='./minnow')
     ap.add_argument('--seconds', type=float, default=6.0)
     ap.add_argument('--workers', type=int, default=2)
     ap.add_argument('--asan', action='store_true',
@@ -280,7 +280,7 @@ def main():
     args = ap.parse_args()
     ws = os.path.abspath(args.binary)
     if not os.path.isfile(ws):
-        print('missing webserver: ' + ws)
+        print('missing minnow: ' + ws)
         return 2
     tmp = tempfile.mkdtemp(prefix='minnow-stab-')
     root = os.path.join(tmp, 'root')
