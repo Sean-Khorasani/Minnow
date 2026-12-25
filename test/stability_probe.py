@@ -954,6 +954,33 @@ def main():
         check('no-fd-leak-after-idle', post_fds <= steady_fds + 8,
               'steady=%d post=%d' % (steady_fds, post_fds))
 
+        # --- worker supervision: kill a worker, master must respawn it ---
+        before = proc_tree_pids(proc.pid)
+        children_before = []
+        for pid in before:
+            try:
+                stat = open('/proc/%d/stat' % pid, 'rb').read().decode('latin1')
+                ppid = int(stat[stat.rfind(')') + 2:].split()[1])
+                if ppid == proc.pid:
+                    children_before.append(pid)
+            except OSError:
+                pass
+        if children_before:
+            os.kill(children_before[0], signal.SIGKILL)
+            respawned = False
+            for _ in range(50):
+                time.sleep(0.05)
+                now_pids = proc_tree_pids(proc.pid)
+                if len(now_pids) >= len(before) and children_before[0] not in now_pids:
+                    respawned = True
+                    break
+            st_rep = admin_cmd(admin, 'stats')
+            code = request(p1, path='/small.txt')[0]
+            check('worker-respawn',
+                  respawned and ('workers=%d' % args.workers) in st_rep and
+                  code == 200,
+                  'before=%s after=%s status=%d' %
+                  (before, proc_tree_pids(proc.pid), code))
         dbg('soak')
         # --- graceful shutdown ---
         try:
