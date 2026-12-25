@@ -199,6 +199,8 @@ typedef struct {
     unsigned max_connections;
     unsigned header_timeout;
     unsigned backend_timeout;
+    unsigned keepalive_timeout;   /* idle keep-alive seconds (HTTP/1 + H2) */
+    unsigned send_timeout;       /* response send timeout seconds */
     size_t max_header;
     size_t max_body;
     Route routes[MF_MAX_ROUTES];
