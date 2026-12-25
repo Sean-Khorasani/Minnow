@@ -7365,11 +7365,14 @@ static void worker_loop(void) {
          * command. Each process swaps its own cfg copy and re-points
          * its live connections' Site and Cache pointers (same site
          * index). */
-        if (mf_ctl && mf_ctl->config_gen != cfg_reload_gen_seen) {
-            char err[256];
-            cfg_reload_gen_seen = mf_ctl->config_gen;
-            if (mf_ctl->config_path[0]) {
-                if (mf_cfg_reload(mf_ctl->config_path, err, sizeof(err))) {
+        if (mf_ctl &&
+            __atomic_load_n(&mf_ctl->config_gen, __ATOMIC_ACQUIRE) !=
+                cfg_reload_gen_seen) {
+            char path[MF_PATH_LEN], err[256];
+            uint64_t gen = mf_ctl_config_snapshot(path, sizeof(path));
+            if (gen) cfg_reload_gen_seen = gen;
+            if (path[0]) {
+                if (mf_cfg_reload(path, err, sizeof(err))) {
                     mf_log(MF_LOG_ERROR, "reload: %s", err);
                 } else {
                     mf_gateway_init(&g_gateway);
