@@ -60,6 +60,17 @@ backend=OpenSSL cert_compression_zlib=0 mldsa=1 quic_tls=1 early_data=1 ech=1
 ./minnow /etc/minnow/minnow.conf
 ```
 
+Command-line options:
+
+| Option | Description |
+|---|---|
+| `-h`, `--help` | Show the full command-line and control-command reference |
+| `-V`, `-v`, `--version` | Print the Minnow version and selected TLS library |
+| `-c`, `--config <file>` | Use an explicit configuration file |
+| `-a`, `--admin <socket>` | Target a specific admin socket for control commands |
+| `--tls-features` | Print TLS backend capability flags and exit |
+| `--` | End option processing |
+
 A minimal configuration:
 
 ```nginx
