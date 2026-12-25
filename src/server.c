@@ -124,6 +124,18 @@ struct Conn {
     const unsigned char *mem_body; /* zero-copy cached body for writev */
     size_t mem_body_len;
     size_t mem_body_off;
+    /* Per-connection fast static response template (plaintext keep-alive). */
+    int fast_valid;
+    int fast_sending;
+    size_t fast_send_off;
+    size_t fast_len;
+    size_t fast_reqid_off;
+    const CacheEntry *fast_entry;
+    const unsigned char *fast_data;
+    size_t fast_size;
+    uint64_t fast_path_hash;
+    const Site *fast_site;
+    char fast_etag[48];
     int sent_100_continue; /* interim 100 Continue already sent for request */
     uint64_t deadline;      /* ms, 0 = none */
     Conn *dl_next;
@@ -277,6 +289,14 @@ static void send_error(Conn *c, int status);
 static void conn_update(Conn *c);
 static void addr_to_str(const struct sockaddr_storage *addr, char *out,
                         size_t cap);
+
+/* Reset a response buffer and invalidate any per-connection response template. */
+static void conn_out_reset(Conn *c) {
+    c->fast_valid = 0;
+    c->fast_sending = 0;
+    c->fast_send_off = 0;
+    buffer_clear(&c->out);
+}
 
 /* Copy a request Slice into a NUL-terminated stack buffer for
  * logging (Slice values are not NUL-terminated at their end).
@@ -621,7 +641,7 @@ static void send_gateway_error(Conn *c, const MfGatewayResult *res,
     }
     if (blen < 0) blen = 0;
     if ((size_t)blen >= sizeof(body)) blen = (int)sizeof(body) - 1;
-    buffer_clear(out);
+    conn_out_reset(c);
     buffer_printf(out, "HTTP/1.1 %d %s\r\n"
                        "Content-Type: application/json\r\n"
                        "Content-Length: %d\r\n",
@@ -709,7 +729,7 @@ static void send_error(Conn *c, int status) {
     int is_head = slice_ieq(c->req.method, "HEAD");
     const char *body = is_head ? "" : text;
     Buffer *out = &c->out;
-    buffer_clear(out);
+    conn_out_reset(c);
     /* X-Request-Id for tracing: echo client-supplied ID or our generated one. */
     const char *reqid = c->req_id[0] ? c->req_id : "-";
     {
@@ -764,7 +784,7 @@ static void send_error(Conn *c, int status) {
 
 static void send_redirect(Conn *c, const char *url) {
     Buffer *out = &c->out;
-    buffer_clear(out);
+    conn_out_reset(c);
     const char *reqid = c->req_id[0] ? c->req_id : "-";
     buffer_printf(out, "HTTP/1.1 301 Moved Permanently\r\n"
                        "Location: %s\r\n"
@@ -914,6 +934,15 @@ static void conn_update(Conn *c) {
 /* ---------- static file serving ---------- */
 
 static uint16_t actual_port; /* set from getsockname in main */
+
+static uint64_t path_hash64(const char *p) {
+    uint64_t h = 14695981039346656037ULL;
+    while (*p) {
+        h ^= (unsigned char)*p++;
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
 
 static int site_vary_accept_encoding(const Site *site) {
     return site && (site->gzip || site->precompressed);
@@ -1077,7 +1106,7 @@ static void serve_304_variant(Conn *c, const char *etag, uint64_t mtime,
     Buffer *out = &c->out;
     char date[30];
     http_format_date(mtime, date);
-    buffer_clear(out);
+    conn_out_reset(c);
     const char *reqid = c->req_id[0] ? c->req_id : "-";
     buffer_printf(out, "HTTP/1.1 304 Not Modified\r\n"
                        "ETag: %s\r\n"
@@ -1273,7 +1302,7 @@ static void queue_static_status(Conn *c, CacheEntry *entry, int status,
     const char *mime = ctype ? ctype : http_mime(c->path);
     char lm[30];
     http_format_date(entry->stat.mtime_sec, lm);
-    buffer_clear(out);
+    conn_out_reset(c);
     if (status == 206)
         buffer_puts(out, "HTTP/1.1 206 Partial Content\r\n");
     else
@@ -1614,7 +1643,7 @@ static int serve_static(Conn *c) {
                     (unsigned long long)a, (unsigned long long)b,
                     (unsigned long long)entry->stat.size,
                     entry->etag, date);
-                buffer_clear(&c->out);
+                conn_out_reset(c);
                 if (hn > 0) buffer_append(&c->out, hdr, (size_t)hn);
                 append_static_vary(c);
                 if (c->cache && c->cache->cache_max_age)
@@ -1689,7 +1718,7 @@ static int serve_static(Conn *c) {
                         "Content-Type: %s\r\nContent-Length: %zu\r\n"
                         "Accept-Ranges: bytes\r\nETag: %s\r\nLast-Modified: %s\r\n",
                         ctype, mb.len, entry->etag, date);
-                    buffer_clear(&c->out);
+                    conn_out_reset(c);
                     if (hn > 0) buffer_append(&c->out, hdr, (size_t)hn);
                     append_static_vary(c);
                     append_alt_svc(c);
@@ -1713,8 +1742,37 @@ static int serve_static(Conn *c) {
     }
 
     /* Full 200 response (identity, dynamic gzip or precompressed sidecar). */
-    buffer_clear(&c->out);
+    if (!content_encoding && !c->is_h2 && !c->tls && !is_head &&
+        c->fast_valid && !c->fast_sending && c->fast_site == site &&
+        c->fast_entry == entry && c->fast_data == entry->data &&
+        c->fast_size == (size_t)entry->stat.size &&
+        c->fast_path_hash == path_hash64(fs) &&
+        c->req.keep_alive && c->req_id[0] && strlen(c->req_id) == 16 &&
+        !mf_gateway_has_response_transform(site) && !site->early_hints &&
+        strcmp(c->fast_etag, entry->etag) == 0 &&
+        c->out.data && c->out.cap >= c->fast_len + 1) {
+        memcpy(c->out.data + c->fast_reqid_off, c->req_id, 16);
+        c->out.len = c->fast_len;
+        c->entry = entry;
+        c->file_off = 0;
+        c->file_rem = 0;
+        c->state = 2;
+        c->fast_sending = 1;
+        c->fast_send_off = 0;
+        c->ctl_status = 200;
+        c->ctl_bytes = is_head ? 0 : (uint64_t)entry->stat.size;
+        conn_update(c);
+        return 1;
+    }
+    conn_out_reset(c);
     if (!content_encoding) {
+        int fast_candidate = !c->is_h2 && !c->tls && !is_head &&
+                             !mf_gateway_has_response_transform(site) &&
+                             !site->early_hints && c->req.keep_alive &&
+                             c->req_id[0] && strlen(c->req_id) == 16 &&
+                             entry->data && entry->stat.size < 4096 &&
+                             c->req.wire_len && c->req.wire_len == c->in.len;
+        size_t fast_reqid_off = 0;
         c->entry = entry;
         c->file_off = 0;
         c->file_rem = is_head ? 0 : (uint64_t)entry->stat.size;
@@ -1753,6 +1811,19 @@ static int serve_static(Conn *c) {
                             ? "Connection: keep-alive\r\n\r\n"
                             : "Connection: close\r\n\r\n");
         }
+        if (fast_candidate) {
+            const char *rid = "X-Request-Id: ";
+            size_t hlen = c->out.len, k;
+            int found = 0;
+            for (k = 0; k + 14 + 16 <= hlen; k++) {
+                if (memcmp(c->out.data + k, rid, 14) == 0) {
+                    fast_reqid_off = k + 14;
+                    found = 1;
+                    break;
+                }
+            }
+            if (!found) fast_candidate = 0;
+        }
         if (entry->data) {
             if (is_head) {
                 c->file_off = entry->stat.size;
@@ -1772,9 +1843,23 @@ static int serve_static(Conn *c) {
                 c->file_rem = 0;
             }
         }
+        if (fast_candidate && !c->closing) {
+            c->fast_entry = entry;
+            c->fast_data = entry->data;
+            c->fast_size = (size_t)entry->stat.size;
+            c->fast_path_hash = path_hash64(fs);
+            c->fast_site = site;
+            snprintf(c->fast_etag, sizeof(c->fast_etag), "%s", entry->etag);
+            c->fast_len = c->out.len;
+            c->fast_reqid_off = fast_reqid_off;
+            c->fast_valid = 0;
+        }
         c->ctl_status = 200;
         c->ctl_bytes = is_head ? 0 : (uint64_t)entry->stat.size;
         conn_update(c);
+        if (fast_candidate && !c->closing && c->state == 0 &&
+            c->out.len == 0 && c->out.data)
+            c->fast_valid = 1;
         return 1;
     }
 
@@ -1841,22 +1926,12 @@ static int req_id_adopt(Conn *c, const char *val, size_t vlen) {
 }
 
 /* Scan the raw HTTP/1.1 request headers for X-Request-Id. */
-static void req_id_from_request_headers(Conn *c) {
-    HttpHeaderIter iter;
-    Slice name = {0}, value = {0};
-    if (c->req_id[0] || c->req.header_len == 0) return;
-    http_header_iter_init(&c->req, c->in.data, &iter);
-    while (http_header_next(&iter, &name, &value)) {
-        if (slice_ieq(name, "x-request-id") &&
-            req_id_adopt(c, value.p, value.n))
-            break;
-    }
-}
-
-/* Ensure a request ID exists: honor a client-supplied X-Request-Id,
- * otherwise generate a unique one. */
+/* Ensure a request ID exists: honor a client-supplied X-Request-Id
+ * (collected during HTTP parsing), otherwise generate a unique one. */
 static void ensure_req_id(Conn *c) {
-    if (!c->req_id[0]) req_id_from_request_headers(c);
+    if (!c->req_id[0] && c->req.x_request_id.p)
+        (void)req_id_adopt(c, c->req.x_request_id.p,
+                           c->req.x_request_id.n);
     if (!c->req_id[0]) {
         mf_req_id(c->req_id);
         if (mf_log_get_level() >= MF_LOG_DEBUG) {
@@ -4471,6 +4546,8 @@ static void maybe_gzip_upstream_response(Conn *c) {
     buffer_append(&nb, gz.data, gz.len);
     if (nb.len) {
         size_t new_blen = gz.len;
+        c->fast_valid = 0;
+        c->fast_sending = 0;
         buffer_free(&c->out);
         c->out = nb;
         c->file_rem = 0;
@@ -4504,6 +4581,9 @@ static void handle_backend_done(Conn *c) {
     if (response) {
         uint64_t body_bytes = 0;
         int resp_status = response_status_body(response, &body_bytes);
+        c->fast_valid = 0;
+        c->fast_sending = 0;
+        c->fast_send_off = 0;
         buffer_clear(&c->out);
         buffer_append(&c->out, response->data ? response->data : "",
                       response->len);
@@ -4797,6 +4877,28 @@ static void handle_write_body(Conn *c) {
                 conn_update(c);
                 return;
             }
+            finish_request(c);
+            return;
+        }
+        if (c->state == 2 && !c->tls && c->fast_sending) {
+            while (c->fast_send_off < c->out.len) {
+                ssize_t w = write(c->fd, c->out.data + c->fast_send_off,
+                                  c->out.len - c->fast_send_off);
+                if (w > 0) {
+                    c->fast_send_off += (size_t)w;
+                    continue;
+                }
+                if (w < 0 && errno == EINTR) continue;
+                if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                    conn_update(c);
+                    return;
+                }
+                conn_close(c);
+                return;
+            }
+            c->fast_sending = 0;
+            c->fast_send_off = 0;
+            c->out.len = 0;
             finish_request(c);
             return;
         }
