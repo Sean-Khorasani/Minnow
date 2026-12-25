@@ -57,3 +57,12 @@ int buffer_printf(Buffer *buffer, const char *format, ...) {
     buffer->len += (size_t)len;
     return 0;
 }
+
+void *mf_aligned_calloc(size_t alignment, size_t size) {
+    void *p = NULL;
+    size_t align = alignment < sizeof(void *) ? sizeof(void *) : alignment;
+    if ((align & (align - 1)) != 0) return NULL;
+    if (posix_memalign(&p, align, size ? size : 1) != 0) return NULL;
+    memset(p, 0, size);
+    return p;
+}
