@@ -69,6 +69,8 @@ int http_parse_sf_string(Slice value, char *out, size_t cap, size_t *out_len);
 int http_decode_path(Slice target, char *output, size_t cap, Slice *query);
 const char *http_mime(const char *path);
 void http_format_date(uint64_t epoch, char output[30]);
+/* Current-date IMF-fixdate string cached per second (worker data thread). */
+const char *http_date_now(void);
 int http_parse_date(Slice value, uint64_t *epoch);
 
 #endif
