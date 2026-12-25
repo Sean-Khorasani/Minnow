@@ -542,6 +542,13 @@ static int apply_directive(Parser *ps, char **words, int n) {
         } else {
             cfg->admin_listen = 1;
         }
+    } else if (!strcmp(words[0], "log_file")) {
+        /* Global scope: append-only log destination (default stderr). */
+        if (site) return parser_fail_at(ps, ps->line_no,
+                                        "log_file is global-only (outside server blocks)");
+        REQUIRE(2);
+        if (copy_string(cfg->log_file, sizeof(cfg->log_file), words[1]))
+            BAD_VALUE();
     } else if (!strcmp(words[0], "listen")) {
         if (!site) site = &cfg->sites[0]; /* flat file: implicit site */
         REQUIRE(2);
@@ -1690,6 +1697,12 @@ int config_load(const char *path, Config *cfg, char *error, size_t error_len) {
     /* Relative paths resolve against the config file's directory. */
     {
         unsigned i;
+        if (cfg->log_file[0] &&
+            resolve_relative(cfg->log_file, sizeof(cfg->log_file),
+                             resolve_path)) {
+            snprintf(error, error_len, "log_file path is too long");
+            return -1;
+        }
         for (i = 0; i < cfg->site_count; i++) {
             Site *site = &cfg->sites[i];
             if (resolve_relative(site->root, sizeof(site->root), resolve_path)) {
