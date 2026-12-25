@@ -3,7 +3,7 @@
 
 Real database app: SQLite schema with foreign keys, transactional stock
 adjustments recorded in an audit table, Pydantic validation and REST CRUD.
-The C webserver is the front door (:8086) and proxies /api to this service
+The Minnow is the front door (:8086) and proxies /api to this service
 (127.0.0.1:4002). Run with:
 
     uvicorn app:app --app-dir examples/fastapi-inventory --host 127.0.0.1 --port 4002
