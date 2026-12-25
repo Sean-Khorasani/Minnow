@@ -56,6 +56,7 @@ typedef struct {
      * re-reads the config file and swaps its own copy. */
     char config_path[MF_PATH_LEN];
     uint64_t config_gen;
+    volatile uint32_t config_lock; /* serializes config_path/config_gen publish */
     /* Runtime logging state shared by every worker (logging.c):
      * log_level/log_format are the current global values; the bits in
      * log_override (MF_LOG_OVERRIDE_*) mark values explicitly changed via
@@ -106,6 +107,10 @@ void mf_admin_set_path(const char *path);
 /* Publishes a config file path for zero-downtime reloads: stores the
  * path and bumps config_gen in the shared control block. */
 void mf_ctl_set_config(const char *path);
+
+/* Atomically snapshots the published reload path and returns its
+ * generation counter (0 if runtime control is unavailable). */
+uint64_t mf_ctl_config_snapshot(char *out, size_t cap);
 
 /* Creates the admin listener (unix socket at path, 0600) and binds it.
  * Called once in main() before fork; workers inherit the fd. Returns the
