@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Property-based tests for Minnow using Hypothesis.
 
-Usage: python3 test/test_properties.py [webserver_binary]
+Usage: python3 test/test_properties.py [minnow_binary]
 Exercises URL percent-decoding/serving, traversal safety, HTTP/1 response
 framing and API gateway HMAC request signing against a live server.
 """
@@ -24,7 +24,7 @@ except ImportError:
           "(pip install -r test/requirements-qa.txt)")
     sys.exit(2)
 
-WS = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else './webserver')
+WS = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else './minnow')
 MAX_EXAMPLES = int(os.environ.get('MF_PROP_EXAMPLES', '50'))
 TMP = tempfile.mkdtemp(prefix='minnow-props-')
 ROOT = os.path.join(TMP, 'root')
