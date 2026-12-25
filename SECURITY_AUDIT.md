@@ -90,6 +90,8 @@ TLS/QUIC, config handling or request dispatch.
       load; response parser safely ignores malformed upstream header lines;
       body replacement only runs on buffered Content-Length non-chunked
       responses, updates Content-Length and caps growth at 32 MiB.
+- [x] Gateway auth/rate/signing runs before path-decoding error responses
+      (invalid/tampered targets receive 401/429 rather than probing 403/400).
 - [x] Gateway applies consistently to HTTP/1.1, HTTP/2 synthesized requests and
       the HTTP/3 static bridge (auth/rate/sign/transforms; static-only H3
       limitation documented). Gateway errors suppress bodies for HEAD requests.
@@ -163,7 +165,8 @@ TLS/QUIC, config handling or request dispatch.
       ASan/UBSan live-server probe (`test/asan_probe.sh`: 0 reports).
 - [x] Fuzzing: deterministic ASan/UBSan fuzz-lite (`make fuzz`, 8 groups),
       clang libFuzzer (`make fuzz-libfuzzer`), AFL++ persistent target
-      (`make fuzz-afl`, skipped explicitly if AFL++ absent).
+      (`make fuzz-afl`; locally verified with AFL++ 4.x, 3s smoke run 0
+      crashes/timeouts, auto-skipped explicitly if AFL++ absent).
 - [x] Property-based testing with Hypothesis (`test/test_properties.py`).
 - [x] HTTP/2 conformance via h2spec (`test/conformance_probe.py`:
       145/145 passed, 0 failed).
