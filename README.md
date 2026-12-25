@@ -209,7 +209,8 @@ redirect https://example.com/
   type; large sidecars stream from disk. Generate them ahead of time with
   standard tools (`gzip`, `brotli`, `zstd`).
 - Fully buffered proxy and FastCGI responses are compressed under the same
-  rules; streaming SSE and WebSocket traffic is never buffered or compressed.
+  rules; streamed proxy/FastCGI responses, SSE and WebSocket traffic are not
+  buffered or compressed.
 - RFC 9842 Compression Dictionary Transport is supported with precomputed
   `.dcb` and `.dcz` sidecars, `Use-As-Dictionary`, `Link`/`Vary`, strict
   `Available-Dictionary`/`Dictionary-ID` validation and dictionary-qualified
@@ -298,11 +299,17 @@ ws      /ws   127.0.0.1:4000
   It rewrites `Host` to the upstream authority, preserves the client Host in
   `X-Forwarded-Host`, appends the client address to `X-Forwarded-For`, and sets
   `X-Real-IP` and `X-Forwarded-For-Server` (the local listener address).
-  Responses larger than 256 KiB with a known Content-Length are streamed to
-  the client instead of being buffered in memory.
+  Upstream connections are pooled per worker (up to 32 idle connections, 30 s
+  timeout). Responses larger than 256 KiB (known Content-Length, SSE, or
+  chunked/until-EOF bodies that cross the threshold) are streamed
+  close-delimited with client backpressure instead of growing memory.
 - **`fastcgi`** emits standard CGI-style parameters (`REQUEST_METHOD`,
   `REQUEST_URI`, `QUERY_STRING`, `SCRIPT_NAME`, `SCRIPT_FILENAME`,
-  `CONTENT_TYPE`, `CONTENT_LENGTH`, `REMOTE_ADDR`, `SERVER_PORT`).
+  `CONTENT_TYPE`, `CONTENT_LENGTH`, `REMOTE_ADDR`, `SERVER_PORT`). Upstream
+  connections are pooled per worker (up to 32 idle, 30 s timeout, stale
+  connections retried once). Responses above 256 KiB stream to the client
+  (with Content-Length when the app supplies one, otherwise close-delimited);
+  response header blocks over 64 KiB are rejected with `502`.
 - **SSE** responses (`Content-Type: text/event-stream`) are de-chunked and
   streamed live with backpressure; the backend timeout is an idle deadline so
   long-lived generations are not cut off.
@@ -576,10 +583,12 @@ See [`examples/README.md`](examples/README.md) for setup details.
 ## Limitations and Scope
 
 - Linux is the primary platform; request bodies are bounded by `max_body` and
-  buffered before dispatch (no streaming upload relay). Proxy upstream
-  connections are pooled per worker (up to 32 idle connections, 30 s idle
-  timeout, keep-alive reused); FastCGI still opens one connection per request.
-  Backend addresses are literal IPs without DNS resolution.
+  buffered before dispatch (no streaming upload relay). Proxy and FastCGI
+  upstream connections are pooled per worker (up to 32 idle connections each,
+  30 s idle timeout, keep-alive reused). Upstream response header blocks are
+  capped at 64 KiB; responses above the 256 KiB streaming threshold use
+  close-delimited streaming and are not buffered or compressed. Backend
+  addresses are literal IPs without DNS resolution.
 - HTTP/3 serves static routes over the static bridge; proxy, FastCGI and
   WebSocket routes return `501`. QPACK encoding is literal-only while the
   decoder supports the full dynamic table. WebTransport follows draft-17;
