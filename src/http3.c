@@ -357,6 +357,9 @@ struct H3Conn {
     size_t wt_session_count;
     uint64_t next_wt_bidi_id;
     uint64_t next_wt_uni_id;
+    uint64_t body_mask;      /* bit i = streams[i].resp_body_fd >= 0 */
+    Buffer hdr_qsec;         /* reusable response QPACK section scratch */
+    Buffer hdr_out;          /* reusable response HEADERS/DATA frame scratch */
     H3Stream streams[H3_MAX_STREAMS];
 };
 
@@ -406,6 +409,8 @@ H3Conn *h3_conn_new(const H3Callbacks *cb, const H3Settings *local_settings) {
 void h3_conn_destroy(H3Conn *h3) {
     size_t i, j;
     if (!h3) return;
+    buffer_free(&h3->hdr_qsec);
+    buffer_free(&h3->hdr_out);
     for (i = 0; i < H3_MAX_STREAMS; i++) {
         H3Stream *st = &h3->streams[i];
         if (!st->in_use) continue;
@@ -473,6 +478,15 @@ static H3Stream *h3_find_stream(H3Conn *h3, uint64_t id) {
     return NULL;
 }
 
+static void h3_body_fd_set(H3Conn *h3, H3Stream *st, int fd) {
+    size_t idx = (size_t)(st - h3->streams);
+    if (idx < H3_MAX_STREAMS) {
+        if (fd >= 0) h3->body_mask |= 1ULL << idx;
+        else h3->body_mask &= ~(1ULL << idx);
+    }
+    st->resp_body_fd = fd;
+}
+
 static void h3_stream_clear(H3Stream *st) {
     size_t j;
     if (!st) return;
@@ -517,6 +531,7 @@ static H3Stream *h3_get_stream(H3Conn *h3, uint64_t id, int is_uni) {
     if (victim == SIZE_MAX) return NULL;
     st = &h3->streams[victim];
     h3_stream_clear(st);
+    h3->body_mask &= ~(1ULL << victim);
     st->in_use = 1;
     st->id = id;
     st->is_uni = is_uni;
@@ -901,17 +916,25 @@ static uint64_t h3_decode_request_headers(H3Conn *h3, H3Stream *st,
 
 static int h3_build_response(H3Conn *h3, H3Stream *st, H3Response *resp,
                              int keep_open) {
+    HpackField fields_stack[16];
+    char lname_stack[512];
     HpackField *fields;
-    Buffer qsec = {0}, out = {0};
+    Buffer *qsec = &h3->hdr_qsec, *out = &h3->hdr_out;
     char statusbuf[8];
     size_t i, nf = 0;
     uint64_t rc = 0;
     int sn;
     char *lname = NULL;
 
+    qsec->len = 0;
+    out->len = 0;
     sn = snprintf(statusbuf, sizeof(statusbuf), "%d", resp->status);
-    fields = calloc(resp->header_count + 1, sizeof(*fields));
-    if (!fields) return H3_ERR_INTERNAL_ERROR;
+    if (resp->header_count + 1 <= sizeof(fields_stack) / sizeof(fields_stack[0]))
+        fields = fields_stack;
+    else {
+        fields = calloc(resp->header_count + 1, sizeof(*fields));
+        if (!fields) return H3_ERR_INTERNAL_ERROR;
+    }
     fields[nf].name = ":status";
     fields[nf].name_len = 7;
     fields[nf].value = statusbuf;
@@ -926,8 +949,11 @@ static int h3_build_response(H3Conn *h3, H3Stream *st, H3Response *resp,
             if (h3_connection_header(h->name, h->name_len)) continue;
             total += h->name_len;
         }
-        lname = malloc(total ? total : 1);
-        if (!lname) { rc = H3_ERR_INTERNAL_ERROR; goto done; }
+        if (total <= sizeof(lname_stack)) lname = lname_stack;
+        else {
+            lname = malloc(total ? total : 1);
+            if (!lname) { rc = H3_ERR_INTERNAL_ERROR; goto done; }
+        }
         for (i = 0; i < resp->header_count; i++) {
             HHeader *h = &resp->headers[i];
             if (h->name_len == 0 || h->name[0] == ':') continue;
@@ -946,24 +972,24 @@ static int h3_build_response(H3Conn *h3, H3Stream *st, H3Response *resp,
             nf++;
         }
     }
-    if (qpack_encode_section_stream(&h3->qenc, st->id, &qsec, fields, nf,
+    if (qpack_encode_section_stream(&h3->qenc, st->id, qsec, fields, nf,
                                     1) != 0) {
         rc = H3_ERR_INTERNAL_ERROR;
         goto done;
     }
     h3_flush_encoder_stream(h3);
-    if (h3_frame_encode(&out, H3_FRAME_HEADERS, (const uint8_t *)qsec.data,
-                        qsec.len) != 0) {
+    if (h3_frame_encode(out, H3_FRAME_HEADERS, (const uint8_t *)qsec->data,
+                        qsec->len) != 0) {
         rc = H3_ERR_INTERNAL_ERROR;
         goto done;
     }
     if (!keep_open && resp->body_fd >= 0) {
         /* Stream the file body over multiple pump calls; send headers now. */
-        rc = (uint64_t)h3_send(h3, st->id, (const uint8_t *)out.data,
-                                out.len, 0);
+        rc = (uint64_t)h3_send(h3, st->id, (const uint8_t *)out->data,
+                                out->len, 0);
         if (rc == 0) {
             st->resp_started = 1;
-            st->resp_body_fd = resp->body_fd;
+            h3_body_fd_set(h3, st, resp->body_fd);
             resp->body_fd = -1;
             st->resp_body_off = resp->body_fd_off;
             st->resp_body_len = resp->body_fd_len;
@@ -975,7 +1001,7 @@ static int h3_build_response(H3Conn *h3, H3Stream *st, H3Response *resp,
         while (off < resp->body_len) {
             size_t chunk = resp->body_len - off;
             if (chunk > 16384) chunk = 16384;
-            if (h3_frame_encode(&out, H3_FRAME_DATA, resp->body + off,
+            if (h3_frame_encode(out, H3_FRAME_DATA, resp->body + off,
                                 chunk) != 0) {
                 rc = H3_ERR_INTERNAL_ERROR;
                 goto done;
@@ -983,14 +1009,12 @@ static int h3_build_response(H3Conn *h3, H3Stream *st, H3Response *resp,
             off += chunk;
         }
     }
-    rc = h3_send(h3, st->id, (const uint8_t *)out.data, out.len,
+    rc = h3_send(h3, st->id, (const uint8_t *)out->data, out->len,
                  keep_open ? 0 : 1);
     if (rc == 0) st->resp_started = 1;
 done:
-    free(lname);
-    buffer_free(&qsec);
-    buffer_free(&out);
-    free(fields);
+    if (lname && lname != lname_stack) free(lname);
+    if (fields != fields_stack) free(fields);
     return (int)rc;
 }
 
@@ -1151,7 +1175,7 @@ static uint64_t h3_pump_stream_body(H3Conn *h3, H3Stream *st, size_t budget) {
                                                (uint64_t)n) : -1;
             if (hn <= 0 || ln <= 0) {
                 close(st->resp_body_fd);
-                st->resp_body_fd = -1;
+                h3_body_fd_set(h3, st, -1);
                 return H3_ERR_INTERNAL_ERROR;
             }
             rc = (uint64_t)h3_send(h3, st->id, fh, (size_t)(hn + ln), 0);
@@ -1165,14 +1189,14 @@ static uint64_t h3_pump_stream_body(H3Conn *h3, H3Stream *st, size_t budget) {
             continue;
         } else {
             close(st->resp_body_fd);
-            st->resp_body_fd = -1;
+            h3_body_fd_set(h3, st, -1);
             return H3_ERR_INTERNAL_ERROR;
         }
     }
     if (st->resp_body_len == 0) {
         uint64_t rc;
         close(st->resp_body_fd);
-        st->resp_body_fd = -1;
+        h3_body_fd_set(h3, st, -1);
         rc = (uint64_t)h3_send(h3, st->id, NULL, 0, 1);
         if (rc) return rc;
         st->finished = 1;
@@ -1181,13 +1205,17 @@ static uint64_t h3_pump_stream_body(H3Conn *h3, H3Stream *st, size_t budget) {
 }
 
 int h3_conn_pump(H3Conn *h3, size_t max_bytes) {
-    size_t i;
+    uint64_t mask;
     int pending = 0;
     if (!h3) return 0;
     if (h3->error) return -1;
-    for (i = 0; i < H3_MAX_STREAMS; i++) {
-        H3Stream *st = &h3->streams[i];
+    mask = h3->body_mask;
+    while (mask) {
+        unsigned i = (unsigned)__builtin_ctzll(mask);
+        H3Stream *st;
         uint64_t rc;
+        mask &= mask - 1;
+        st = &h3->streams[i];
         if (!st->in_use || st->resp_body_fd < 0) continue;
         rc = h3_pump_stream_body(h3, st, max_bytes);
         if (rc) return -1;
@@ -1197,13 +1225,7 @@ int h3_conn_pump(H3Conn *h3, size_t max_bytes) {
 }
 
 int h3_conn_has_pending(const H3Conn *h3) {
-    size_t i;
-    if (!h3) return 0;
-    for (i = 0; i < H3_MAX_STREAMS; i++) {
-        if (h3->streams[i].in_use && h3->streams[i].resp_body_fd >= 0)
-            return 1;
-    }
-    return 0;
+    return h3 && h3->body_mask != 0;
 }
 
 /* Parse Capsule Protocol bytes on an accepted WebTransport CONNECT stream. */
@@ -1789,7 +1811,7 @@ void h3_conn_on_stream_reset(H3Conn *h3, uint64_t stream_id,
     }
     if (st->resp_body_fd >= 0) {
         close(st->resp_body_fd);
-        st->resp_body_fd = -1;
+        h3_body_fd_set(h3, st, -1);
     }
     h3_stream_release_request(st);
     st->finished = 1;
