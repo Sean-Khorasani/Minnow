@@ -117,6 +117,32 @@ def run():
     check('expect-oversize-cl-413-no-100',
           status_of(first) == 413 and b'100 Continue' not in first)
 
+    # 5b. Oversized Content-Length and chunked bodies are rejected at the
+    # bounded request-body cap (max_body 1m in this test server). The server
+    # answers before reading the body, so send only the declared framing and
+    # read the response (a full body write may race the close/reset).
+    def framing_response(head):
+        s = socket.create_connection(('127.0.0.1', int(PORT)), timeout=3)
+        s.sendall(head)
+        out = b''
+        try:
+            while True:
+                c = s.recv(4096)
+                if not c:
+                    break
+                out += c
+        except (socket.timeout, ConnectionResetError):
+            pass
+        s.close()
+        return out
+    out = framing_response(b'POST /node/echo HTTP/1.1\r\nHost: x\r\n'
+                           b'Content-Length: 1048577\r\nConnection: close\r\n\r\n')
+    check('oversize-content-length-413', status_of(out) == 413)
+    out = framing_response(b'POST /node/echo HTTP/1.1\r\nHost: x\r\n'
+                           b'Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n'
+                           b'100001\r\n')
+    check('oversize-chunked-413', status_of(out) == 413)
+
     # 6. Expect 100-continue with Transfer-Encoding: chunked.
     s = socket.create_connection(('127.0.0.1', int(PORT)), timeout=3)
     s.sendall(b'POST /node/echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n'
