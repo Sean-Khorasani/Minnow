@@ -185,6 +185,38 @@ def run_h3_load(client, port, total, conc, path):
             'bytes': int(m.group(5))}
 
 
+def run_h3_load_multi(client, port, clients, total, conc, path):
+    """Run `clients` independent QUIC connections in parallel and return
+    aggregate throughput measured over the wall time from launch to finish."""
+    procs = []
+    start = time.monotonic()
+    for _ in range(clients):
+        procs.append(subprocess.Popen(
+            [client, str(port), 'load', str(total), str(conc), path],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True))
+    done = 0
+    nbytes = 0
+    try:
+        for pr in procs:
+            out, err = pr.communicate(timeout=120)
+            if pr.returncode != 0:
+                raise RuntimeError((err or out)[-240:])
+            m = re.search(r'H3LOAD done=(\d+) failures=(\d+) seconds=([0-9.]+) '
+                          r'rps=([0-9.]+) bytes=(\d+) mbps=([0-9.]+)', out)
+            if not m or int(m.group(2)) != 0 or int(m.group(1)) != total:
+                raise RuntimeError('h3 load failed: ' + out[-200:])
+            done += int(m.group(1))
+            nbytes += int(m.group(5))
+    finally:
+        for pr in procs:
+            if pr.poll() is None:
+                pr.kill()
+                pr.wait()
+    elapsed = max(time.monotonic() - start, 1e-9)
+    return {'rps': done / elapsed, 'mbps': nbytes / elapsed / (1024.0 * 1024.0),
+            'bytes': nbytes, 'seconds': elapsed}
+
+
 def median_run(vals):
     return float(statistics.median(vals))
 
@@ -231,7 +263,7 @@ server {
     log_level silent
 }
 ''' % (h1_port, tls_port, quic_port, root, CERT, KEY))
-    results = {'minnow': {}}
+    results = {'minnow': {}, 'minnow_multi': {}}
     proc = start_process([ws, conf], os.path.join(TMP, 'minnow.log'))
     h2load = os.environ.get('H2LOAD') or shutil.which('h2load')
     if not h2load:
@@ -301,6 +333,55 @@ server {
                            (median_run(vals),
                             (' mbps=%.1f' % median_run(mbps))
                             if name != 'h3_1k_c8' else ''))
+
+                    # Multi-worker, multi-connection HTTP/3 scaling.
+                    mh_port = free_port()
+                    mt_port = free_port()
+                    mq_port = free_port(socket.SOCK_DGRAM)
+                    mconf = os.path.join(TMP, 'proto_multi.conf')
+                    with open(mconf, 'w') as f:
+                        f.write('''workers 4
+admin_listen none
+server {
+    listen 127.0.0.1:%d
+    tls_listen 127.0.0.1:%d
+    quic_listen 127.0.0.1:%d
+    root %s
+    server_name alpha.local
+    tls_cert %s
+    tls_key %s
+    http2 1
+    http2_prior_knowledge 1
+    tls_alpn h2,http/1.1
+    log_level silent
+}
+''' % (mh_port, mt_port, mq_port, root, CERT, KEY))
+                    mproc = start_process([ws, mconf],
+                                          os.path.join(TMP, 'minnow_multi.log'))
+                    mproc_ok = wait_port(mh_port, mproc)
+                    if mproc_ok:
+                        ok('minnow-multi-start', 'workers=4 quic=%d' % mq_port)
+                        for name, clients, total, conc, path in (
+                                ('h3_multi_1k_c8', 8, 20000, 8, '/index.html'),
+                                ('h3_multi_64k_c8', 8, 2000, 8, '/medium.bin'),
+                                ('h3_multi_1m_c8', 8, 300, 8, '/large.bin')):
+                            vals = []
+                            mbps = []
+                            for _ in range(max(1, args.rounds)):
+                                r = run_h3_load_multi(client, mq_port, clients,
+                                                      total, conc, path)
+                                vals.append(r['rps'])
+                                mbps.append(r['mbps'])
+                            results['minnow_multi'][name] = median_run(vals)
+                            if name != 'h3_multi_1k_c8':
+                                results['minnow_multi'][name + '_mbps'] = \
+                                    median_run(mbps)
+                            ok(name, 'clients=%d rps=%.0f%s' %
+                               (clients, median_run(vals),
+                                (' mbps=%.1f' % median_run(mbps))
+                                if name != 'h3_multi_1k_c8' else ''))
+                    else:
+                        skip('minnow-multi-start', '4-worker server failed')
 
         # Optional nginx TLS HTTP/2 comparison.
         nginx = os.environ.get('NGINX') or shutil.which('nginx')
@@ -423,6 +504,24 @@ http {
                            (median_run(vals),
                             (' mbps=%.1f' % median_run(mbps))
                             if ('64k' in key or '1m' in key) else ''))
+                    for name, clients, total, conc, path in (
+                            ('caddy_h3_multi_1k_c8', 8, 20000, 8, '/index.html'),
+                            ('caddy_h3_multi_64k_c8', 8, 2000, 8, '/medium.bin'),
+                            ('caddy_h3_multi_1m_c8', 8, 300, 8, '/large.bin')):
+                        vals = []
+                        mbps = []
+                        for _ in range(max(1, args.rounds)):
+                            r = run_h3_load_multi(client, cport, clients,
+                                                  total, conc, path)
+                            vals.append(r['rps'])
+                            mbps.append(r['mbps'])
+                        results[name] = median_run(vals)
+                        if name != 'caddy_h3_multi_1k_c8':
+                            results[name + '_mbps'] = median_run(mbps)
+                        ok(name, 'clients=%d rps=%.0f%s' %
+                           (clients, median_run(vals),
+                            (' mbps=%.1f' % median_run(mbps))
+                            if name != 'caddy_h3_multi_1k_c8' else ''))
                 else:
                     skip('caddy-h3-compare', 'caddy failed to start')
             except Exception as e:
