@@ -80,6 +80,7 @@ class FrameReader:
         self.rst = {}           # sid -> error code
         self.goaway = None      # error code
         self.heads = set()
+        self.head_frames = {}   # sid -> [(flags, payload), ...]
         self.win_updates = {}   # sid (or 0) -> count
         self.settings_ack = 0
         self.ping_ack_payloads = []
@@ -104,6 +105,7 @@ class FrameReader:
                 self.data[sid] += pl
             elif typ == 1:  # HEADERS
                 self.heads.add(sid)
+                self.head_frames.setdefault(sid, []).append((fl, pl))
             elif typ == 3 and len(pl) == 4:  # RST_STREAM
                 self.rst[sid] = struct.unpack('>I', pl)[0]
                 self.end.add(sid)
@@ -414,6 +416,25 @@ def run():
     check_results(results, 'h2-request-trailers-forwarded-upstream',
                   1 in r.end and b'"x-h2-trailer":"hello-trailer-42"' in bytes(r.data[1]))
     s.close()
+
+    # 18b. Upstream proxy chunked response trailers forwarded to an H2 client
+    # as a trailer HEADERS section carrying END_STREAM (both buffered and
+    # >256 KiB streamed responses).
+    for label, path, want_len in (('buffered', '/node/trailers', 13),
+                                  ('streamed', '/node/trailers-big', 20 * 16384)):
+        s = connect_h2(HTTP_PORT)
+        s.sendall(frame(1, 5, 1, req_block(path)))
+        r = FrameReader(s)
+        r.pump(8.0, [1])
+        hf = r.head_frames.get(1, [])
+        ok = (1 in r.end and len(hf) >= 2 and (hf[-1][0] & 1) == 1 and
+              len(r.data[1]) == want_len)
+        if label == 'buffered':
+            ok = ok and bytes(r.data[1]) == b'hello-trailer'
+        else:
+            ok = ok and bytes(r.data[1]) == b'A' * want_len
+        check_results(results, 'h2-response-trailers-forwarded-' + label, ok)
+        s.close()
 
     # --- RFC 8441 Extended CONNECT WebSocket over h2 ---
 
