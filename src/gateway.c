@@ -349,24 +349,37 @@ static int parse_timestamp(const char *s, uint64_t *out) {
     return 0;
 }
 
+#define GATEWAY_REPLAY_NONE ((size_t)-1)
 static int gateway_replay_check(MfGateway *gw, const uint8_t fp[32],
                                 uint64_t now_ms, uint64_t ttl_ms) {
-    uint32_t base, i;
+    uint32_t i, slot;
+    size_t free_i = GATEWAY_REPLAY_NONE;
     if (!gw || !fp || ttl_ms == 0) return -1;
-    base = (uint32_t)fp[0] | ((uint32_t)fp[1] << 8) |
-           ((uint32_t)fp[2] << 16) | ((uint32_t)fp[3] << 24);
-    base %= MF_GW_REPLAY_ENTRIES;
+    /* Check every entry first so an expired/reused slot earlier in the
+     * table can never hide a still-valid duplicate. */
     for (i = 0; i < MF_GW_REPLAY_ENTRIES; i++) {
-        MfGwReplayEntry *e = &gw->replay[(base + i) % MF_GW_REPLAY_ENTRIES];
+        MfGwReplayEntry *e = &gw->replay[i];
         if (!e->used || e->expires_ms <= now_ms) {
-            memcpy(e->hash, fp, 32);
-            e->expires_ms = now_ms + ttl_ms;
-            e->used = 1;
-            return 0;
+            if (free_i == GATEWAY_REPLAY_NONE) free_i = i;
+            continue;
         }
         if (memcmp(e->hash, fp, 32) == 0) return 1;
     }
-    return -1; /* cache full: fail closed */
+    if (free_i != GATEWAY_REPLAY_NONE) {
+        slot = (uint32_t)free_i;
+    } else {
+        /* Table full of unexpired fingerprints: evict the oldest insertion
+         * in FIFO order so sustained signed traffic never fails closed. */
+        slot = gw->replay_cursor % MF_GW_REPLAY_ENTRIES;
+        gw->replay_cursor = (slot + 1) % MF_GW_REPLAY_ENTRIES;
+    }
+    {
+        MfGwReplayEntry *e = &gw->replay[slot];
+        memcpy(e->hash, fp, 32);
+        e->expires_ms = now_ms + ttl_ms;
+        e->used = 1;
+    }
+    return 0;
 }
 
 int mf_gateway_check_signature(MfGateway *gw, const Site *site,
@@ -531,7 +544,7 @@ int mf_gateway_check_signature(MfGateway *gw, const Site *site,
                 res->status = rr > 0 ? 401 : 503;
                 res->error = rr > 0 ? "replay_detected" : "replay_cache_full";
                 res->reason = rr > 0 ? "signature already used within skew window"
-                                     : "replay cache full";
+                                     : "replay cache unavailable";
             }
             return 1;
         }
