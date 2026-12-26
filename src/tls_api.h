@@ -111,6 +111,10 @@ int mf_tls_context_add_crl(MfTlsContext *ctx, const char *path,
 int mf_tls_context_add_ocsp(MfTlsContext *ctx, unsigned site_index,
                             const char *path,
                             char *error, size_t error_len);
+/* Re-checks loaded OCSP staple files (mtime/size) and refreshes cached DER
+ * without requiring a config reload; returns the number of refreshed sites,
+ * or -1 when the backend has no OCSP stapling. */
+int mf_tls_context_refresh_ocsp(MfTlsContext *ctx);
 
 /* Replaces one site's SNI name list/default flag after a config reload. */
 int mf_tls_context_update_site_names(MfTlsContext *ctx, unsigned site_index,
