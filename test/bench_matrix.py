@@ -734,6 +734,7 @@ def run_compare(ws, root, tmp, args):
             ('medium_64k_c20', '/medium.bin', 20, min(1200, req), True, None),
             ('large_1m_c8', '/large.bin', 8, max(120, min(300, req // 8)),
              True, None),
+            ('large_1m_multi_4x8', '/large.bin', 8, 1000, True, None),
             ('notfound_404_c20', '/no-such-file', 20, min(1500, req),
              True, None),
             ('range_206_c20', '/', 20, min(1500, req), True,
@@ -755,11 +756,18 @@ def run_compare(ws, root, tmp, args):
                 if server not in procs:
                     continue
                 try:
-                    r = run_spec(
-                        lambda s=server, p=port:
-                            run_ab('http://127.0.0.1:%d%s' % (p, path), n, c,
-                                   keepalive=keep, headers=headers),
-                        crnd)
+                    if sc == 'large_1m_multi_4x8':
+                        r = run_spec(
+                            lambda s=server, p=port:
+                                run_multi_ab('http://127.0.0.1:%d%s' % (p, path),
+                                             n, c, 4),
+                            crnd)
+                    else:
+                        r = run_spec(
+                            lambda s=server, p=port:
+                                run_ab('http://127.0.0.1:%d%s' % (p, path),
+                                       n, c, keepalive=keep, headers=headers),
+                            crnd)
                     results[sc][server] = r
                 except Exception as e:
                     results[sc][server] = {'error': str(e)[:200]}
