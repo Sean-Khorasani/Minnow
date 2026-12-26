@@ -15,12 +15,12 @@ the C library and the selected TLS implementation.
 
 | | |
 |---|---|
-| **Modern protocols** | HTTP/1.1, HTTP/2 (h2 and h2c), HTTP/3 over QUIC v1, TLS 1.2/1.3, WebSocket (HTTP/1.1 and RFC 8441), SSE streaming, WebTransport |
-| **Fast static delivery** | Bounded in-memory cache, direct `sendfile()` streaming, keep-alive response templates, byte ranges, conditional requests, 100-continue and chunked uploads |
-| **Compression** | Built-in gzip/DEFLATE with `Accept-Encoding` negotiation, `.br`/`.zst`/`.gz` precompressed sidecars and RFC 9842 dictionary transport (`.dcb`/`.dcz`) |
-| **Application offload** | HTTP reverse proxy, FastCGI (PHP-FPM, CGI wrappers), WebSocket frame tunnels and live SSE passthrough |
-| **API gateway** | API keys, per-IP/API-key/client token-bucket rate limits, HMAC-SHA256 request signing and request/response transformations |
-| **TLS & post-quantum** | mbedTLS 3.6.5 or OpenSSL backends, SNI virtual hosts, ALPN, session tickets, OCSP stapling, ML-KEM groups, ML-DSA dual certificates, ECH and TLS certificate compression |
+| **Modern protocols** | HTTP/1.1, HTTP/2 (h2/h2c with RFC 9218 priorities and `PRIORITY_UPDATE`), HTTP/3 over QUIC v1 (graceful GOAWAY, response trailers, QUIC CID management, 0-RTT anti-replay), TLS 1.2/1.3, WebSocket (HTTP/1.1 and RFC 8441), SSE streaming, WebTransport flow control and server-initiated streams |
+| **Fast static delivery** | Bounded in-memory cache, direct `sendfile()` streaming, keep-alive response templates, byte ranges, conditional requests, 100-continue and bounded chunked uploads |
+| **Compression** | Built-in gzip/DEFLATE with `Accept-Encoding` negotiation; Brotli/Zstandard and `.gz` are served from precompressed sidecars, plus RFC 9842 dictionary transport (`.dcb`/`.dcz`) |
+| **Application offload** | HTTP reverse proxy, FastCGI (PHP-FPM, CGI wrappers), cached hostname DNS resolution, WebSocket frame tunnels and live SSE passthrough |
+| **API gateway** | API keys, per-IP/API-key/client token-bucket rate limits, HMAC-SHA256 request signing with bounded replay cache, and request/response transformations |
+| **TLS & post-quantum** | mbedTLS 3.6.5 or OpenSSL backends, SNI virtual hosts, ALPN, session tickets, OCSP stapling and live staple refresh, ML-KEM groups, ML-DSA dual certificates, ECH and TLS certificate compression |
 | **Operations** | Multi-site virtual hosting, runtime stats/connections, pause/drain, live log-level changes, zero-downtime config reloads and graceful shutdown |
 | **Reliability** | Strict request and header bounds, fail-closed configuration validation, graceful timeout handling and predictable resource usage |
 
@@ -49,7 +49,7 @@ make TLS_BACKEND=openssl OPENSSL_PREFIX=/path/to/openssl
 `./minnow --tls-features` prints the selected backend and capability flags:
 
 ```text
-backend=OpenSSL cert_compression_zlib=0 mldsa=1 quic_tls=1 early_data=1 ech=1
+backend=OpenSSL cert_compression_zlib=1 mldsa=1 quic_tls=1 early_data=1 ech=1 mtls=1
 ```
 
 ### Run
@@ -136,7 +136,8 @@ Rules and conventions:
   skipped when `user`/`group`/`chroot` change worker credentials), so workers
   inherit cached entries and share untouched body/header pages copy-on-write.
   Entries loaded after startup and runtime cache updates remain per worker;
-  gateway rate-limit state is shared in SHM.
+  gateway rate-limit buckets and the bounded HMAC replay cache are shared in
+  SHM across workers and persist across reloads.
 
 ### Listeners and virtual hosts
 
@@ -222,7 +223,11 @@ configured API gateway auth/rate limits.
 | `use_as_dictionary <url> <glob> [id]` | RFC 9842 dictionary rule (up to 4 per site) |
 
 - Minnow includes its own DEFLATE/zlib/gzip implementation; no external
-  compression library is linked for gzip.
+  compression library is linked. Dynamic Brotli/Zstandard compression is not
+  built in: `.br` and `.zst` responses come from precomputed sidecars, which
+  avoids extra runtime dependencies and per-request compression CPU. Benchmarks
+  show sidecars serving the same payload about 1.5x faster than dynamic gzip,
+  while allowing stronger offline compression settings.
 - `Accept-Encoding` is negotiated with `q` weights, wildcard/`identity`
   handling and `406` when no acceptable representation exists.
 - Encoded responses get distinct variant ETags and `Vary: Accept-Encoding`;
@@ -230,7 +235,8 @@ configured API gateway auth/rate limits.
 - Sidecars are optional files placed next to the original (for example
   `app.js.gz`, `app.js.br`, `app.js.zst`) and served with the original MIME
   type; large sidecars stream from disk. Generate them ahead of time with
-  standard tools (`gzip`, `brotli`, `zstd`).
+  standard tools (`gzip`, `brotli`, `zstd`). The server does not require
+  `libbrotli` or `libzstd` at runtime.
 - Fully buffered proxy and FastCGI responses are compressed under the same
   rules; streamed proxy/FastCGI responses, SSE and WebSocket traffic are not
   buffered or compressed.
@@ -252,7 +258,7 @@ configured API gateway auth/rate limits.
 | `tls_crl <file>` | CRL for client-certificate verification (enforced when mTLS is active) |
 | `tls_client_ca <file>` | CA bundle used to verify client certificates |
 | `tls_verify_client <0\|1\|optional\|required>` | Client certificate policy: off, required, or optional (default `0`) |
-| `tls_ocsp_staple <der>` | Static DER OCSP response (OpenSSL backend) |
+| `tls_ocsp_staple <der>` | DER OCSP response; reloaded when the file mtime/size changes (OpenSSL backend; invalid replacements keep the last valid staple) |
 | `tls_cert_compression <0\|1>` | RFC 8879 zlib certificate compression (OpenSSL ≥ 4.0 built with zlib) |
 | `tls_cert_pq`, `tls_key_pq` | Optional ML-DSA dual-certificate pair (OpenSSL ≥ 3.5) |
 | `tls_ech_config`, `tls_ech_key` | Server-side ECH config and private key (OpenSSL ≥ 4.0) |
@@ -261,7 +267,7 @@ configured API gateway auth/rate limits.
 | `http2_max_header_list <size>` | Decoded header-list limit |
 | `http2_prior_knowledge <0\|1>` | Cleartext h2c prior-knowledge preface (requires `http2 1`) |
 | `quic_listen`, `quic_idle_timeout <1..600>` | HTTP/3 listener and idle timeout (default `30` s) |
-| `tls_early_data <0\|1>` | QUIC 0-RTT early data (requires `quic_listen`; no anti-replay cache) |
+| `tls_early_data <0\|1>` | QUIC 0-RTT early data (requires `quic_listen`); tickets older than 60 s or replayed tickets are rejected via a bounded shared anti-replay cache |
 
 Example TLS + HTTP/2 + HTTP/3 site:
 
@@ -298,23 +304,41 @@ loaded per site and enforced as part of client-certificate verification.
 | OpenSSL ≥ 3.5 (tested 4.1.1) | yes | yes | yes | yes | yes | OpenSSL ≥ 4 |
 
 Unsupported directives fail closed with line-numbered configuration errors.
+`tls_ocsp_staple` is validated as a DER `OCSPResponse`; the OpenSSL backend
+periodically checks the file (about every 500 ms) and swaps in a new response
+without a config reload, retaining the previous valid response if a replacement
+is invalid. mbedTLS has no server OCSP stapling API, so `tls_ocsp_staple`
+fails closed there. RFC 8879 certificate compression requires OpenSSL ≥ 4.0
+built with zlib; `tls_sct` (certificate transparency) is an explicit non-goal
+and is rejected, and SLH-DSA is not implemented. ML-DSA dual certificates and
+ECH require OpenSSL builds that provide them, as shown by
+`./minnow --tls-features`.
 
 **HTTP/2** is available over TLS ALPN `h2` and cleartext h2c (prior knowledge
 or `Upgrade: h2c`). It supports HPACK, multiplexed streams with flow control,
-RFC 8441 WebSocket Extended CONNECT, RFC 9218 urgency ordering, Rapid Reset
-protection and static/proxy/FastCGI/SSE dispatch. Requests map directly into
-the HTTP/1-compatible request structure without reparsing a synthesized text
-request, and cached static responses emit HPACK headers and flow-controlled
-DATA frames directly from the cache entry without intermediate HTTP/1.1 text
-or body copies. Server push is intentionally not implemented.
+RFC 8441 WebSocket Extended CONNECT, RFC 9218 Priority header parsing and
+`PRIORITY_UPDATE` frames with urgency scheduling, Rapid Reset protection and
+static/proxy/FastCGI/SSE dispatch. Requests map directly into the
+HTTP/1-compatible request structure without reparsing a synthesized text
+request; cached static responses emit HPACK headers and flow-controlled DATA
+frames directly from the cache entry, and file-backed static bodies read
+directly into outbound DATA frames. Server push is intentionally not
+implemented.
 
 **HTTP/3** provides QUIC v1 with Retry, anti-amplification, loss recovery and
-CUBIC, RFC 9001 key updates, per-CID stateless reset tokens, QPACK, HTTP/3
-static responses (GET/HEAD/Range/conditional/errors), proxy/FastCGI dispatch
-(buffered and streamed, with request trailers) and RFC 9220 WebSocket extended
-CONNECT tunnels. Stream resets/STOP_SENDING and connection close are handled;
-QUIC DATAGRAM and WebTransport draft-17 sessions are also supported. Plain
-WebSocket upgrade requests (not extended CONNECT) return `501` over HTTP/3.
+CUBIC, RFC 9001 key updates, graceful GOAWAY drain, `NEW_CONNECTION_ID`/
+`RETIRE_CONNECTION_ID` management, per-CID stateless reset tokens, and
+validated path handling (active migration is disabled and packets from a new
+path are rejected until validated). QPACK includes a full dynamic-table decoder
+and a bounded adaptive encoder with Section Acknowledgments and blocked-stream
+limits. HTTP/3 serves static responses (GET/HEAD/Range/conditional/errors),
+proxy/FastCGI dispatch (buffered and streamed, with request and response
+trailers), and RFC 9220 WebSocket extended CONNECT tunnels. Stream resets,
+STOP_SENDING and connection close are handled; QUIC DATAGRAM and WebTransport
+draft-17 sessions are supported with capsule flow-control limits and
+server-initiated streams. 0-RTT early data uses the bounded shared anti-replay
+cache and ticket-age cap described above. Plain WebSocket upgrade requests
+(not extended CONNECT) return `501` over HTTP/3.
 
 **Post-quantum and ECH:** ML-KEM hybrid/raw key exchange and ML-DSA dual
 certificates are enabled by backend capability. ECH uses both
@@ -355,7 +379,14 @@ ws      /ws   127.0.0.1:4000
   the backend confirms. Established tunnels have no idle deadline; the backend
   owns framing, ping/pong and subprotocols.
 
-Backend addresses are literal IPs (no DNS resolution).
+Backend addresses accept IPv4 `host:port`, bracketed IPv6
+`[addr]:port`, Unix sockets `unix:/path`, or DNS hostnames. Hostnames are
+resolved during config validation (unresolvable routes fail startup/reload),
+cached per worker and refreshed asynchronously in the background with IPv4
+preferred; a cache miss falls back to a synchronous lookup so routes stay
+available. SRV/service-discovery records are not used. Proxy and FastCGI
+upstream response trailers are parsed and forwarded to HTTP/2 and HTTP/3
+clients.
 
 ### API gateway
 
@@ -385,7 +416,8 @@ request header transforms → route/static dispatch → response transforms.
 - **Rate limits:** integer milli-token buckets (capacity `limit`, refill
   `limit` per `window` seconds, 1024-entry bounded table). With `workers > 1`
   the table is shared across workers through the control block; with a single
-  worker it is process-local. Denials return `429` JSON with `Retry-After`,
+  worker it is process-local. Buckets persist across config reloads (tokens
+  are clamped to new limits). Denials return `429` JSON with `Retry-After`,
   `X-RateLimit-Limit` and `X-RateLimit-Remaining: 0`.
 - **Request signing (v1):** requires `X-MF-Key-Id`, `X-MF-Timestamp` (Unix
   seconds) and `X-MF-Signature: v1=<64 lowercase hex>`. Canonical string:
@@ -396,7 +428,14 @@ request header transforms → route/static dispatch → response transforms.
   ```
 
   Signature = `HMAC-SHA256(signing_key.secret, canonical_string)`.
-  Timestamps outside `signing_max_skew` fail with `stale_timestamp`.
+  Timestamps outside `signing_max_skew` fail with `stale_timestamp`. Accepted
+  signatures are recorded in a bounded 1024-entry replay cache (shared across
+  workers when the shared control block is available, and preserved across
+  reloads) for `2 * signing_max_skew + 1` seconds. Reusing the same signature
+  within that window returns `401` with `replay_detected`; the oldest entry is
+  evicted when the cache is full so distinct signed traffic continues to be
+  accepted. Clients should use a fresh timestamp/target per request rather
+  than replaying one signature for multiple calls.
 - **Transform variables:** `$api_key_id`, `$client_ip`, `$request_id`,
   `$method`, `$path` (and `${...}` forms). CR/LF/NUL injection is rejected.
   `response_body_replace` updates `Content-Length` on buffered responses
@@ -480,9 +519,11 @@ until restart.
 ```
 
 Each worker validates and applies the new config in its event loop without
-dropping connections. Response templates are invalidated and gateway rate
-tables are reset so new policy takes effect immediately on existing keep-alive
-connections.
+dropping connections. Response templates are invalidated so new policy takes
+effect immediately on existing keep-alive connections. Gateway rate-limit
+buckets and the bounded signing replay cache are preserved across reloads
+(rules take effect from the new site config and tokens clamp to new caps);
+OCSP staple files are also refreshed periodically without requiring a reload.
 
 Reload keeps the site count, listener set, cache policy, timing limits,
 global worker/connection limits and TLS policy (minimum version, tickets,
@@ -499,7 +540,8 @@ be changed live.
 - For `workers > 1` the master preloads the startup docroot before fork so
   workers share cached static pages copy-on-write; files inserted or
   revalidated after startup remain per worker (use `cache_revalidate` to bound
-  divergence). Rate limits and site state live in SHM across workers.
+  divergence). Rate limits, signing replay state and site state live in SHM
+  across workers.
 - Keep `log_level` at `info` or lower in hot paths. Use `log_file` plus
   `SIGHUP` rotation (rename the old file and signal the master) instead of
   piping through a blocking consumer; the async queue keeps the event loop
@@ -535,24 +577,35 @@ worker-scaling data and limitations are in [`BENCHMARKS.md`](BENCHMARKS.md).
 
 | Scenario | Minnow | nginx 1.24.0 | Caddy 2.11.9 |
 |---|---:|---:|---:|
-| Static 1 KiB keep-alive, c=20 | 362,616 req/s | 177,989 req/s (Minnow 2.04x) | 110,365 req/s (3.29x) |
-| Static 1 KiB keep-alive, c=100 | 304,626 req/s | 198,124 req/s (1.54x) | 112,771 req/s (2.70x) |
-| 64 KiB cached, c=20 | 116,590 req/s | 118,519 req/s (0.98x) | 57,456 req/s (2.03x) |
-| 1 MiB streamed, c=8 | 9,499 req/s | 9,367 req/s (1.01x) | 7,000 req/s (1.36x) |
-| Connection churn, c=20 | 47,274 req/s | 45,966 req/s (1.03x) | 42,522 req/s (1.11x) |
+| Static 1 KiB keep-alive, c=1 | 31,493 req/s | 29,127 req/s (Minnow 1.08x) | 13,480 req/s (2.34x) |
+| Static 1 KiB keep-alive, c=20 | 373,486 req/s | 179,385 req/s (2.08x) | 112,408 req/s (3.32x) |
+| Static 1 KiB keep-alive, c=100 | 358,819 req/s | 211,474 req/s (1.70x) | 132,434 req/s (2.71x) |
+| Connection churn, c=20 | 58,632 req/s | 49,031 req/s (1.20x) | 43,545 req/s (1.35x) |
+| 64 KiB cached, c=20 | 122,469 req/s | 112,625 req/s (1.09x) | 61,780 req/s (1.98x) |
+| 1 MiB streamed, c=8 (`ab`) | 9,559 req/s | 9,718 req/s (0.98x) | 7,249 req/s (1.32x) |
+| 404 / 206 range / 304, c=20 | 240,355 / 250,918 / 228,762 req/s | 182,906 / 167,690 / 179,566 req/s | 114,243 / 101,720 / 107,877 req/s |
+
+On a multi-threaded `wrk -t4 -c8 -d1s` 1 MiB comparison (where a single `ab`
+client is no longer the bottleneck), Minnow measured 27,154 req/s versus
+nginx 24,180 req/s.
 
 Additional Minnow measurements:
 
 | Scenario | Result |
 |---|---:|
-| API gateway auth + response transform, c=20 | 302,906 req/s |
-| API gateway HMAC signing, c=20 | 135,103 req/s |
-| TLS 1.3 keep-alive, c=20 (`ab` OpenSSL client) | 104,848 req/s |
-| 404 / 304 / 206 range, c=20 | 227,966 / 218,212 / 257,828 req/s |
-| Dynamic gzip / gzip sidecar, c=20 | 168,163 / 238,686 req/s |
-| wrk closed-loop, static 1 KiB c=20 | 289,984 req/s; p50 36 µs, p99 261 µs |
-| Binary size (LTO stripped release) | 448,680 B |
-| Idle RSS (full TLS/QUIC configuration) | 9,584 KiB |
+| Static 1 KiB keep-alive, c=200 / c=100 | 313,414 / 353,721 req/s |
+| API gateway auth + response transform, c=20 | 300,000 req/s |
+| API gateway HMAC signing, c=20 | 145,723 req/s |
+| TLS 1.3 keep-alive, c=20 (`ab` OpenSSL client) | 105,626 req/s |
+| Dynamic gzip / gzip sidecar, c=20 | 182,216 / 222,850 req/s |
+| HTTP/2 cleartext / TLS, 1 KiB, c=20 (`h2load`) | 300,734 / 254,768 req/s |
+| HTTP/2 cleartext / TLS, 1 MiB, c=8 (`h2load`) | 5,682 / 2,052 req/s |
+| HTTP/3, 1 KiB / 64 KiB / 1 MiB (single QUIC connection) | 68,501 / 7,158 / 352 req/s |
+| HTTP/3 TLS 1 MiB vs nginx HTTP/2 TLS (`h2load`) | 2,052 vs 1,680 req/s (1.22x) |
+| Compression sidecar `.br` vs dynamic gzip (64 KiB) | 259,821 vs 173,461 req/s (1.50x) |
+| wrk closed-loop, static 1 KiB c=20 | 287,421 req/s; p50 33 µs, p99 255 µs |
+| Binary size (LTO stripped OpenSSL 4.1.1 zlib release) | 477,424 B |
+| Idle RSS (full TLS/QUIC configuration) | 9,660 KiB |
 
 `wrk` and `ab` are closed-loop load generators; tail numbers are observed
 percentiles, not coordinated-omission-corrected latency. Results vary with
@@ -567,19 +620,19 @@ and writes zip archives:
 ```text
 release/
 ├── linux-x86_64/
-│   ├── minnow-0.2-linux-x86_64-mbedtls-3.6.5-static/
+│   ├── minnow-0.3-linux-x86_64-mbedtls-3.6.5-static/
 │   │   ├── minnow        # stripped, fully static executable
 │   │   ├── minnow.conf
 │   │   ├── README.md
 │   │   └── SHA256SUMS
-│   ├── minnow-0.2-linux-x86_64-openssl-3.0.13-dynamic/
-│   ├── minnow-0.2-linux-x86_64-openssl-4.1.1-dynamic/
-│   └── minnow-0.2-linux-x86_64-openssl-4.1.1-zlib-dynamic/
+│   ├── minnow-0.3-linux-x86_64-openssl-3.0.13-dynamic/
+│   ├── minnow-0.3-linux-x86_64-openssl-4.1.1-dynamic/
+│   └── minnow-0.3-linux-x86_64-openssl-4.1.1-zlib-dynamic/
 ├── bundles/
-│   ├── minnow-0.2-static-site-linux-x86_64/
-│   ├── minnow-0.2-web-app-linux-x86_64/
-│   ├── minnow-0.2-api-gateway-linux-x86_64/
-│   └── minnow-0.2-reverse-proxy-linux-x86_64/
+│   ├── minnow-0.3-static-site-linux-x86_64/
+│   ├── minnow-0.3-web-app-linux-x86_64/
+│   ├── minnow-0.3-api-gateway-linux-x86_64/
+│   └── minnow-0.3-reverse-proxy-linux-x86_64/
 ├── *.zip                  # one archive per variant and per bundle
 ├── SHA256SUMS
 └── README.md
@@ -605,8 +658,12 @@ release/
 - Request parsing is incremental with bounded header/body buffers; pipelined
   requests are served on the same connection.
 - Static responses use a bounded LRU cache: small files stay in memory, large
-  files stream directly with nonblocking `sendfile()`. Multi-worker startup
+  files stream directly with nonblocking `sendfile()` on HTTP/1.1; HTTP/2
+  reads file-backed bodies directly into DATA frames. Multi-worker startup
   preloads the docroot before fork for copy-on-write sharing across workers.
+- HTTP/2 applies RFC 9218 urgency from Priority headers and `PRIORITY_UPDATE`
+  frames; HTTP/3 QUIC packets batch output and reuse per-thread crypto
+  contexts, with bounded replay/connection-ID tables.
 - Backends are nonblocking state machines driven by the same event loop;
   connection deadlines use a sorted timer list as the `epoll_wait` timeout.
 - HTTP/2 (`src/http2.c`, `src/hpack.c`) and HTTP/3/QUIC
@@ -655,42 +712,61 @@ See [`examples/README.md`](examples/README.md) for setup details.
 ## Limitations and Scope
 
 - Linux is the primary platform; request bodies are bounded by `max_body` and
-  buffered before dispatch (no streaming upload relay). Proxy and FastCGI
-  upstream connections are pooled per worker (up to 32 idle connections each,
-  30 s idle timeout, keep-alive reused). Upstream response header blocks are
-  capped at 64 KiB; responses above the 256 KiB streaming threshold use
-  close-delimited streaming and are not buffered or compressed. Backend
-  addresses are literal IPs without DNS resolution.
+  buffered before dispatch (no streaming upload relay). HTTP/1/HTTP/2/HTTP/3
+  requests over the cap are rejected with `413`. Proxy and FastCGI upstream
+  connections are pooled per worker (up to 32 idle connections each, 30 s idle
+  timeout, keep-alive reused). Upstream response header blocks are capped at
+  64 KiB; responses above the 256 KiB streaming threshold use close-delimited
+  streaming and are not buffered or compressed. Backend addresses may be
+  literal IPv4/IPv6, `unix:` sockets or DNS hostnames resolved through a cached
+  background resolver (IPv4 preferred, 30 s refresh, config validation fails
+  closed on unresolvable hostnames); SRV/service-discovery records are out of
+  scope.
 - HTTP/3 serves static routes, proxy/FastCGI routes (including streamed
-  responses and request trailers) and RFC 9220 WebSocket extended CONNECT
-  tunnels; plain WebSocket upgrade requests return `501`. QPACK supports the
-  full dynamic-table decoder and an adaptive dynamic encoder bounded by the
-  peer's capacity and blocked-stream settings, with reference and Section
-  Acknowledgment tracking. QUIC key updates follow RFC 9001 (header
-  protection key retained), stateless reset tokens use a shared pre-fork
-  secret, and incoming RESET_STREAM/STOP_SENDING cancel per-stream backend
-  work. WebTransport follows draft-17; native QUIC DATAGRAM support is
-  bounded by OpenSSL's client API. 0-RTT has no anti-replay cache and should
-  be enabled only for idempotent/static traffic.
-- HTTP/2 server push is not implemented. HTTP/2 priority uses dispatch-order
-  urgency (RFC 9218).
+  responses, request trailers and response trailers) and RFC 9220 WebSocket
+  extended CONNECT tunnels; plain WebSocket upgrade requests return `501`.
+  QPACK supports the full dynamic-table decoder and a bounded adaptive dynamic
+  encoder with reference tracking and Section Acknowledgments/Cancellations;
+  optional Duplicate/post-base/draining-index encoder instructions are not
+  emitted because the static table plus bounded inserts already cover repeated
+  response fields, and omitting those optional instructions avoids extra
+  encoder-stream/blocked-stream complexity without a measured throughput
+  benefit. QUIC key updates follow RFC 9001 (header protection key retained),
+  connection IDs use NEW_CONNECTION_ID/RETIRE_CONNECTION_ID with shared-secret
+  stateless reset tokens, and active migration is disabled with path
+  validation/rejection checks. Incoming RESET_STREAM/STOP_SENDING cancel
+  per-stream backend work. WebTransport follows draft-17 with enforced capsule
+  flow-control limits and server-initiated streams; native QUIC DATAGRAM
+  support is bounded by OpenSSL's client API. 0-RTT is available with a 60 s
+  ticket-age cap and a bounded fail-closed shared/worker anti-replay cache;
+  tickets that cannot be recorded safely are not accepted for early data.
+- HTTP/2 server push is not implemented. HTTP/2 priority uses RFC 9218
+  urgency scheduling from the `priority` header and `PRIORITY_UPDATE` frames
+  (idle-stream updates are retained); the incremental flag is parsed and
+  tracked, while scheduling orders ready streams by urgency and stream ID.
 - Dynamic compression is gzip only; Brotli/Zstandard/dictionary responses are
-  served from precomputed `.br`/`.zst`/`.dcb`/`.dcz` sidecars. Dictionary
-  transport validates the embedded dictionary hash and optional ID before
-  serving a delta.
+  served from precomputed `.br`/`.zst`/`.dcb`/`.dcz` sidecars without linking
+  `libbrotli` or `libzstd`. Dictionary transport validates the embedded
+  dictionary hash and optional ID before serving a delta.
 - API gateway rate limits use a bounded 1024-entry table (shared across
-  workers when `workers > 1`) and reset on restart or config reload; request
-  signing has no replay cache within the skew window.
-  Secrets are plaintext in the config file and are never logged.
+  workers when workers share the SHM control block) and persist across config
+  reloads. Request signing uses a bounded 1024-entry FIFO replay cache shared
+  across workers where applicable; duplicate signatures inside the skew window
+  are rejected, and the oldest fingerprint is evicted when full so sustained
+  distinct signed traffic continues. Secrets are plaintext in the config file
+  and are never logged.
 - TLS 1.2/1.3 suites and groups are fixed for predictable security. mbedTLS
   supports ML-KEM key exchange and client-certificate mTLS/CRL verification but
-  not ML-DSA, OCSP stapling, QUIC/HTTP3, ECH or server certificate compression.
+  not ML-DSA, OCSP stapling, QUIC/HTTP3, ECH or server certificate compression
+  (its OCSP refresh hook returns unsupported and configuration fails closed).
   ECH requires OpenSSL ≥ 4.0; certificate compression requires OpenSSL ≥ 4.0
   built with zlib. `tls_client_ca` + `tls_verify_client` enforce client
   certificates per site, and `tls_crl` revocation is enforced when configured
   (no OCSP client-certificate revocation). SLH-DSA is not implemented.
-- `tls_early_data` requires `quic_listen`; `tls_sct` is rejected as
-  unsupported.
+- `tls_early_data` requires `quic_listen` and a backend with QUIC TLS support;
+  `tls_sct` is rejected as an explicit non-goal. OpenSSL OCSP staple refresh
+  runs without a reload and keeps the last valid DER response if a replacement
+  is invalid.
 - WebSocket support is an opaque frame tunnel: extensions, subprotocol
   negotiation and frame validation belong to the backend application.
 - `chroot` applies to workers only and requires the worker-visible paths
