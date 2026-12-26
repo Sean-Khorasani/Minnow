@@ -32,6 +32,7 @@
 #define MF_CTL_MAGIC 0x4d4643544c3031ULL /* "MFCTL01" */
 #define MF_CTL_MAX_CONNS 4096
 #define MF_CTL_MAX_WORKERS 256
+#define MF_REPLAY_ENTRIES 512
 #define MF_LOG_OVERRIDE_LEVEL  1u
 #define MF_LOG_OVERRIDE_FORMAT 2u
 
@@ -40,6 +41,14 @@ typedef enum {
     MF_SITE_PAUSED = 1,
     MF_SITE_DRAINING = 2 /* accept new conns; new requests get 503 */
 } SiteState;
+
+/* Bounded anti-replay cache entry for QUIC 0-RTT tickets (keyed by the
+ * ticket/session-id hash; entries expire after the ticket-age policy). */
+typedef struct {
+    volatile uint32_t used;
+    uint8_t id[32];
+    uint64_t seen_ms;
+} MfReplayEntry;
 
 typedef struct {
     uint64_t magic;
@@ -78,6 +87,9 @@ typedef struct {
     volatile uint32_t gateway_lock;               /* protects gateway */
     uint64_t gateway_reset_gen;                  /* last reset config gen */
     MfGateway gateway;
+    /* Shared 0-RTT anti-replay cache (bounded, fail-closed). */
+    volatile uint32_t replay_lock;
+    MfReplayEntry replay[MF_REPLAY_ENTRIES];
     /* Connection table: spinlock-protected LIFO free list of slot indices. */
     volatile uint32_t conn_free_head;             /* index, or UINT32_MAX */
     volatile uint32_t conn_lock;                  /* spinlock for free list/counters */
@@ -116,6 +128,15 @@ void mf_admin_set_path(const char *path);
  * block. No-ops when runtime control is unavailable. */
 void mf_ctl_gateway_lock(void);
 void mf_ctl_gateway_unlock(void);
+
+/* Bounded 0-RTT ticket replay check-and-record. Returns 0 and records a
+ * fresh ticket fingerprint (SHA-256 of the ticket/session identity), or -1
+ * when the same identity is already present, the entry is stale/invalid, or
+ * the cache is full (fail-closed: caller must reject early data). Uses the
+ * worker-shared SHM cache when mf_ctl is available, otherwise a per-process
+ * cache of the same size. */
+int mf_replay_check_record(const uint8_t id[32], uint64_t now_ms,
+                           uint64_t max_age_ms);
 
 /* Publishes a config file path for zero-downtime reloads: stores the
  * path and bumps config_gen in the shared control block. */
