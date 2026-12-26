@@ -50,6 +50,24 @@ http.createServer((req, res) => {
         for (let i = 0; i < big.length; i += 16384)
             res.write(big.subarray(i, Math.min(i + 16384, big.length)));
         res.end();
+    } else if (path.startsWith('/trailers-big')) {
+        const tr = {'X-H3-Start': 'begin', 'X-H3-End': 'done-big'};
+        res.writeHead(200, {
+            'Content-Type': 'text/plain',
+            'Trailer': 'X-H3-Start, X-H3-End'
+        });
+        const chunk = Buffer.alloc(16384, 0x41);
+        for (let i = 0; i < 20; i++) res.write(chunk); // 320 KiB streamed
+        res.addTrailers(tr);
+        res.end();
+    } else if (path.startsWith('/trailers')) {
+        res.writeHead(200, {
+            'Content-Type': 'text/plain',
+            'Trailer': 'X-H3-End'
+        });
+        res.write('hello-trailer');
+        res.addTrailers({'X-H3-End': 'done'});
+        res.end();
     } else if (path.startsWith('/status/')) {
         const code = parseInt(path.split('/')[2], 10) || 500;
         res.writeHead(code, {'Content-Type': 'text/plain'});
