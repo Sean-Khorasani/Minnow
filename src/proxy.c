@@ -148,6 +148,7 @@ typedef struct Proxy {
     int retried;       /* stale pooled connection already retried */
     int upstream_close;/* upstream asked for Connection: close */
     int pool_ok;       /* response ended cleanly; fd may be returned to pool */
+    Buffer trailers;   /* HTTP/1-style upstream response trailers */
 } Proxy;
 
 static void proxy_destroy(Proxy *p) {
@@ -163,6 +164,7 @@ static void proxy_destroy(Proxy *p) {
     buffer_free(&p->body);
     buffer_free(&p->pending);
     buffer_free(&p->req);
+    buffer_free(&p->trailers);
     free(p);
 }
 
@@ -439,6 +441,40 @@ static int parse_chunk_line(Proxy *p) {
     return 0;
 }
 
+/* Parse the chunked trailer section after the terminal 0-size chunk into
+ * HTTP/1-style lines. Returns 1 complete, 0 need more input, -1 malformed. */
+static int parse_chunk_trailers(Proxy *p) {
+    for (;;) {
+        size_t avail = p->recv.len - p->parsed;
+        const char *start = p->recv.data + p->parsed;
+        const char *nl;
+        size_t linelen, k;
+        if (avail == 0) return 0;
+        nl = memchr(start, '\n', avail);
+        if (!nl) {
+            if (p->trailers.len + avail > PROXY_MAX_HEADER) return -1;
+            return 0;
+        }
+        linelen = (size_t)(nl - start);
+        p->parsed += linelen + 1;
+        if (linelen && start[linelen - 1] == '\r') linelen--;
+        if (linelen == 0) return 1;
+        {
+            const char *colon = memchr(start, ':', linelen);
+            if (!colon || colon == start) return -1;
+            for (k = 0; k < (size_t)(colon - start); k++) {
+                unsigned char ch = (unsigned char)start[k];
+                if (ch <= 0x20 || ch >= 0x7f) return -1;
+            }
+        }
+        if (p->trailers.len + linelen + 2 > PROXY_MAX_HEADER) return -1;
+        if (buffer_append(&p->trailers, start, linelen) ||
+            buffer_append(&p->trailers, "\r\n", 2))
+            return -1;
+    }
+}
+
+/* Returns 1 if no more body input will be consumed until a flush. */
 static void pump_body(Proxy *p) {
     if (p->done) return;
     /* Streaming backpressure: bytes in p->pending still belong to the
@@ -476,13 +512,8 @@ static void pump_body(Proxy *p) {
                 if (r < 0) { finish(p, 502); return; }
                 if (!r) break;
                 if (!p->chunk_remaining) {
-                    int clean = (p->recv.len == p->parsed);
-                    p->parsed = 0;
-                    p->recv.len = 0;
-                    if (clean && !p->upstream_close && !p->streaming)
-                        p->pool_ok = 1;
-                    finish(p, 0);
-                    return;
+                    p->chunk_state = 3;
+                    continue;
                 }
                 p->chunk_state = 1;
             } else if (p->chunk_state == 1) {
@@ -522,7 +553,8 @@ static void pump_body(Proxy *p) {
                 }
                 if (!p->chunk_remaining) p->chunk_state = 2;
                 else break;
-            } else { /* chunk_state == 2: skip the data chunk's CRLF */
+            } else if (p->chunk_state == 2) {
+                /* skip the data chunk's CRLF */
                 if (p->recv.len - p->parsed < 2) break;
                 if (p->recv.data[p->parsed] != '\r' ||
                     p->recv.data[p->parsed + 1] != '\n') {
@@ -531,6 +563,19 @@ static void pump_body(Proxy *p) {
                 }
                 p->parsed += 2;
                 p->chunk_state = 0;
+            } else { /* chunk_state == 3: trailer section after last chunk */
+                int tr = parse_chunk_trailers(p);
+                if (tr < 0) { finish(p, 502); return; }
+                if (!tr) break;
+                {
+                    int clean = (p->recv.len == p->parsed);
+                    p->parsed = 0;
+                    p->recv.len = 0;
+                    if (clean && !p->upstream_close && !p->streaming)
+                        p->pool_ok = 1;
+                }
+                finish(p, 0);
+                return;
             }
         }
         p->recv.len -= p->parsed;
@@ -570,10 +615,12 @@ static void proxy_free(Backend *b);
 static int proxy_streams(const Backend *b);
 static int proxy_client_blocked(const Backend *b);
 static int proxy_finished(const Backend *b);
+static const Buffer *proxy_resp_trailers(const Backend *b);
 
 static const BackendOps proxy_ops = {
     proxy_want, proxy_event, proxy_response, proxy_status, proxy_fd,
-    proxy_free, proxy_streams, proxy_client_blocked, proxy_finished
+    proxy_free, proxy_streams, proxy_client_blocked, proxy_finished,
+    proxy_resp_trailers
 };
 
 /* Formats the upstream address for the rewritten Host header. */
@@ -735,6 +782,7 @@ static int proxy_try_retry(Proxy *p) {
     buffer_free(&p->body);
     buffer_free(&p->response);
     buffer_free(&p->pending);
+    buffer_free(&p->trailers);
     p->body_done = 0;
     p->content_length = 0;
     p->body_mode = 2;
@@ -910,4 +958,9 @@ static int proxy_client_blocked(const Backend *b) {
 
 static int proxy_finished(const Backend *b) {
     return ((const Proxy *)b)->done;
+}
+
+static const Buffer *proxy_resp_trailers(const Backend *b) {
+    const Proxy *p = (const Proxy *)b;
+    return (p && p->trailers.len) ? &p->trailers : NULL;
 }
