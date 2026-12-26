@@ -1,7 +1,7 @@
 # Minnow Benchmarks
 
 This document describes the benchmarking methodology, workload matrix and
-results for Minnow 0.3. Single-number benchmarks from one optimized static
+results for Minnow 0.4. Single-number benchmarks from one optimized static
 request are not enough to characterize a web server; the results below cover
 small and large static files, connection churn, conditional and range
 responses, compression, the API gateway, TLS, HTTP/2, HTTP/3, worker scaling
@@ -43,7 +43,7 @@ References: <https://www.techempower.com/benchmarks/>,
 - Host: WSL2 x86_64 (`Linux 6.18.33.1-microsoft-standard-WSL2`), Intel
   Core i9-12900K class host, 16 logical CPUs visible.
 - Network: loopback (`127.0.0.1`).
-- Servers: Minnow 0.3 (OpenSSL 4.1.1 zlib, LTO stripped release build),
+- Servers: Minnow 0.4 (OpenSSL 4.1.1 zlib, LTO stripped release build),
   nginx 1.24.0, Caddy 2.11.9.
 - Load tools: ApacheBench 2.3 (`ab`), wrk 4.2.0, h2load 1.64.0, and the
   OpenSSL 4.1.1 QUIC client.
