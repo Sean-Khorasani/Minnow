@@ -305,8 +305,8 @@ say "Output: ${OUT}"
 # 1. Vendored mbedTLS (fully static executable: no dynamic libraries at all)
 build_and_package "mbedtls" "static" \
     "vendored mbedTLS 3.6.5 linked statically into a fully static executable" \
-    "Fully static ELF executable: no shared libraries or dynamic loader are required." \
-    TLS_BACKEND=mbedtls CFLAGS="$REL_CFLAGS -I$ROOT/third-party/mbedTLS/include" \
+    "Fully static ELF executable: no shared libraries or dynamic loader are required. User and group names resolve from /etc/passwd and /etc/group." \
+    TLS_BACKEND=mbedtls CFLAGS="$REL_CFLAGS -DMF_STATIC_NSS=1 -I$ROOT/third-party/mbedTLS/include" \
     LDFLAGS="-static $REL_LDFLAGS"
 
 # 2. System OpenSSL (dynamically linked)
