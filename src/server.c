@@ -10521,6 +10521,157 @@ static int parse_ops_id(const char *text, unsigned long *out) {
     return 0;
 }
 
+#ifdef MF_STATIC_NSS
+/* Static glibc cannot load NSS service modules; its getpwnam/getgrnam/
+ * initgroups may crash in a fully static binary. Resolve local accounts
+ * directly from /etc/passwd and /etc/group in that build. */
+static int static_lookup_passwd(const char *name, unsigned long *uid,
+                                unsigned long *gid) {
+    FILE *f;
+    char line[4096];
+    int found = 0;
+    if (!name || !name[0] || !uid || !gid) return 0;
+    f = fopen("/etc/passwd", "r");
+    if (!f) return 0;
+    while (fgets(line, sizeof(line), f)) {
+        char *fields[7];
+        char *save = NULL, *p;
+        int nf = 0;
+        char *e;
+        unsigned long u, g;
+        p = strtok_r(line, ":", &save);
+        while (p && nf < 7) {
+            fields[nf++] = p;
+            p = strtok_r(NULL, ":", &save);
+        }
+        if (nf < 4 || strcmp(fields[0], name) != 0) continue;
+        errno = 0;
+        u = strtoul(fields[2], &e, 10);
+        if (errno || e == fields[2] || *e) continue;
+        errno = 0;
+        g = strtoul(fields[3], &e, 10);
+        if (errno || e == fields[3] || *e) continue;
+        *uid = u;
+        *gid = g;
+        found = 1;
+        break;
+    }
+    fclose(f);
+    return found;
+}
+
+static int static_lookup_group(const char *name, unsigned long *gid) {
+    FILE *f;
+    char line[4096];
+    int found = 0;
+    if (!name || !name[0] || !gid) return 0;
+    f = fopen("/etc/group", "r");
+    if (!f) return 0;
+    while (fgets(line, sizeof(line), f)) {
+        char *fields[4];
+        char *save = NULL, *p, *e;
+        int nf = 0;
+        unsigned long g;
+        p = strtok_r(line, ":", &save);
+        while (p && nf < 4) {
+            fields[nf++] = p;
+            p = strtok_r(NULL, ":", &save);
+        }
+        if (nf < 3 || strcmp(fields[0], name) != 0) continue;
+        errno = 0;
+        g = strtoul(fields[2], &e, 10);
+        if (errno || e == fields[2] || *e) continue;
+        *gid = g;
+        found = 1;
+        break;
+    }
+    fclose(f);
+    return found;
+}
+
+static int static_initgroups(const char *user, gid_t primary) {
+    gid_t glist[128];
+    FILE *f;
+    size_t ng = 0;
+    if (!user || !user[0]) return -1;
+    glist[ng++] = primary;
+    f = fopen("/etc/group", "r");
+    if (f) {
+        char line[4096];
+        while (fgets(line, sizeof(line), f)) {
+            char *fields[4];
+            char *save = NULL, *p, *e, *m;
+            int nf = 0;
+            unsigned long g;
+            int member = 0;
+            p = strtok_r(line, ":", &save);
+            while (p && nf < 4) {
+                fields[nf++] = p;
+                p = strtok_r(NULL, ":", &save);
+            }
+            if (nf < 4) continue;
+            errno = 0;
+            g = strtoul(fields[2], &e, 10);
+            if (errno || e == fields[2] || *e) continue;
+            for (m = fields[3]; m && *m; ) {
+                char *end = strchr(m, ',');
+                size_t len = end ? (size_t)(end - m) : strlen(m);
+                if (len == strlen(user) && memcmp(m, user, len) == 0) {
+                    member = 1;
+                    break;
+                }
+                if (!end) break;
+                m = end + 1;
+            }
+            if (!member) continue;
+            {
+                size_t i;
+                int dup = 0;
+                for (i = 0; i < ng; i++)
+                    if (glist[i] == (gid_t)g) { dup = 1; break; }
+                if (!dup && ng < sizeof(glist) / sizeof(glist[0]))
+                    glist[ng++] = (gid_t)g;
+            }
+        }
+        fclose(f);
+    }
+    return setgroups(ng, glist);
+}
+
+static int resolve_ops_user_name(const char *name, unsigned long *uid,
+                                 unsigned long *gid) {
+    return static_lookup_passwd(name, uid, gid);
+}
+
+static int resolve_ops_group_name(const char *name, unsigned long *gid) {
+    return static_lookup_group(name, gid);
+}
+
+static int worker_initgroups(const char *user, gid_t primary) {
+    return static_initgroups(user, primary);
+}
+#else
+static int resolve_ops_user_name(const char *name, unsigned long *uid,
+                                 unsigned long *gid) {
+    struct passwd *pw = getpwnam(name);
+    if (!pw) return 0;
+    *uid = (unsigned long)pw->pw_uid;
+    *gid = (unsigned long)pw->pw_gid;
+    return 1;
+}
+
+static int resolve_ops_group_name(const char *name, unsigned long *gid) {
+    struct group *gr = getgrnam(name);
+    if (!gr) return 0;
+    *gid = (unsigned long)gr->gr_gid;
+    return 1;
+}
+
+static int worker_initgroups(const char *user, gid_t primary) {
+    return initgroups(user, primary);
+}
+#endif
+
 /* Resolve global process-hardening directives before fork: user/group ids,
  * chroot directory, and privilege feasibility. Fails closed with path:line
  * diagnostics during both normal startup and -t/-T config validation. */
@@ -10534,10 +10685,7 @@ static int resolve_ops_config(const Config *c, char *err, size_t elen) {
     g_drop_user_name[0] = 0;
     g_chroot_dir[0] = 0;
     if (c->run_user[0]) {
-        struct passwd *pw = getpwnam(c->run_user);
-        if (pw) {
-            uid = (unsigned long)pw->pw_uid;
-            gid = (unsigned long)pw->pw_gid;
+        if (resolve_ops_user_name(c->run_user, &uid, &gid)) {
             have_uid = have_gid = 1;
             snprintf(g_drop_user_name, sizeof(g_drop_user_name), "%s",
                      c->run_user);
@@ -10550,9 +10698,7 @@ static int resolve_ops_config(const Config *c, char *err, size_t elen) {
         }
     }
     if (c->run_group[0]) {
-        struct group *gr = getgrnam(c->run_group);
-        if (gr) {
-            gid = (unsigned long)gr->gr_gid;
+        if (resolve_ops_group_name(c->run_group, &gid)) {
             have_gid = 1;
         } else if (parse_ops_id(c->run_group, &gid) == 0) {
             have_gid = 1;
@@ -10610,8 +10756,8 @@ static void drop_worker_privileges(void) {
     /* Resolve supplementary groups before chroot hides /etc/group. */
     if (geteuid() == 0) {
         if (g_drop_user_set && g_drop_user_name[0]) {
-            if (initgroups(g_drop_user_name,
-                           g_drop_group_set ? (gid_t)g_drop_gid : 0) != 0) {
+            if (worker_initgroups(g_drop_user_name,
+                                  g_drop_group_set ? (gid_t)g_drop_gid : 0) != 0) {
                 fprintf(stderr, "minnow: worker initgroups %s: %s\n",
                         g_drop_user_name, strerror(errno));
                 _exit(1);
