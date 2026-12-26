@@ -723,10 +723,11 @@ static void fcgi_free(Backend *b);
 static int fcgi_streams(const Backend *b);
 static int fcgi_client_blocked(const Backend *b);
 static int fcgi_finished(const Backend *b);
+static const Buffer *fcgi_resp_trailers(const Backend *b);
 
 static const BackendOps fcgi_ops = {
     fcgi_want, fcgi_event, fcgi_response, fcgi_status, fcgi_fd, fcgi_free,
-    fcgi_streams, fcgi_client_blocked, fcgi_finished
+    fcgi_streams, fcgi_client_blocked, fcgi_finished, fcgi_resp_trailers
 };
 
 static int fcgi_try_retry(FastCGI *f) {
@@ -951,4 +952,11 @@ static int fcgi_client_blocked(const Backend *b) {
 
 static int fcgi_finished(const Backend *b) {
     return ((const FastCGI *)b)->done;
+}
+
+static const Buffer *fcgi_resp_trailers(const Backend *b) {
+    /* FastCGI has no response-trailer record; HTTP-level trailer sections
+     * from proxy upstreams are the supported trailer forwarding source. */
+    (void)b;
+    return NULL;
 }
