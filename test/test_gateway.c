@@ -339,6 +339,34 @@ static int test_signing(void) {
                                        "POST", 4, "/api/v1?x=1", 11,
                                        "hello-body", 10, now, &res) != 1) ok = 0;
     }
+    /* Bounded replay cache evicts the oldest entry once full instead of
+     * rejecting fresh signatures at high request rates. */
+    mf_gateway_init(&gw);
+    {
+        int i, all_ok = 1;
+        char tgt[64], rsig[160], rraw[512], rts[32];
+        snprintf(rts, sizeof(rts), "%llu", (unsigned long long)now);
+        for (i = 0; i < (int)MF_GW_REPLAY_ENTRIES + 8; i++) {
+            snprintf(tgt, sizeof(tgt), "/unique/%d", i);
+            sign_request("supersecret", "signer1", "GET", tgt, "", rts, rsig);
+            snprintf(rraw, sizeof(rraw),
+                     "GET %s HTTP/1.1\r\nX-MF-Key-Id: signer1\r\n"
+                     "X-MF-Timestamp: %s\r\nX-MF-Signature: %s\r\n\r\n",
+                     tgt, rts, rsig);
+            memset(&res, 0, sizeof(res));
+            if (mf_gateway_check_signature(&gw, &site, rraw, strlen(rraw),
+                                           "GET", 3, tgt, strlen(tgt), "", 0,
+                                           now, &res) != 0)
+                all_ok = 0;
+        }
+        memset(&res, 0, sizeof(res));
+        if (mf_gateway_check_signature(&gw, &site, rraw, strlen(rraw),
+                                       "GET", 3, tgt, strlen(tgt), "", 0,
+                                       now, &res) != 1 ||
+            strcmp(res.error, "replay_detected") != 0)
+            all_ok = 0;
+        if (!all_ok) ok = 0;
+    }
     /* signing disabled allows unsigned requests */
     site.request_signing = 0;
     memset(&res, 0, sizeof(res));
