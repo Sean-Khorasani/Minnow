@@ -143,12 +143,15 @@ typedef struct {
     int status;
     HHeader hdrs[48];
     size_t nh;
+    HHeader trailers[16];
+    size_t ntrailers;
     unsigned char *body;
     size_t blen;
 } Resp;
 
 static void resp_free(Resp *r) {
     hpack_headers_free(r->hdrs, r->nh);
+    hpack_headers_free(r->trailers, r->ntrailers);
     free(r->body);
     memset(r, 0, sizeof(*r));
 }
@@ -156,6 +159,12 @@ static void resp_free(Resp *r) {
 static const char *resp_header(const Resp *r, const char *name) {
     for (size_t i = 0; i < r->nh; i++)
         if (!strcmp(r->hdrs[i].name, name)) return r->hdrs[i].value;
+    return NULL;
+}
+
+static const char *resp_trailer(const Resp *r, const char *name) {
+    for (size_t i = 0; i < r->ntrailers; i++)
+        if (!strcmp(r->trailers[i].name, name)) return r->trailers[i].value;
     return NULL;
 }
 
@@ -327,6 +336,32 @@ static int request_finish(SSL *conn, SSL *req, Resp *out) {
                                   ack.len);
                     buffer_free(&ack);
                 }
+            } else if (fr.type == H3_FRAME_HEADERS) {
+                uint64_t req_ic = 0;
+                int dr = -1;
+                for (int tries = 0; tries < 4000; tries++) {
+                    dr = qpack_decoder_decode_section(
+                        &g_qdec, fr.payload, fr.payload_len,
+                        out->trailers, 16, &out->ntrailers, 65536, &req_ic);
+                    if (dr == 0) break;
+                    if (dr != QPACK_ERR_BLOCKED || g_qdec_err) break;
+                    SSL_handle_events(conn);
+                    feed_server_qpack(conn);
+                    usleep(500);
+                }
+                if (dr != 0) {
+                    buffer_free(&body);
+                    goto fail;
+                }
+                if (req_ic > 0) g_dyn_sections++;
+                if (req_ic > 0 && g_qdec_stream) {
+                    Buffer ack = {0};
+                    if (qpack_encode_section_ack(
+                            &ack, SSL_get_stream_id(req)) == 0)
+                        write_all(g_qdec_stream, (const unsigned char *)ack.data,
+                                  ack.len);
+                    buffer_free(&ack);
+                }
             } else if (fr.type == H3_FRAME_DATA) {
                 if (fr.payload_len &&
                     buffer_append(&body, fr.payload, fr.payload_len) != 0) {
@@ -385,6 +420,58 @@ static void test_server_streams(void) {
     check(ok_enc && ok_dec, "server-qpack-unistreams");
 }
 
+/* Graceful-shutdown GOAWAY probe mode: make one request, tell the harness
+ * we are ready, then wait for the server control stream GOAWAY frame. */
+static int run_goaway_mode(SSL *conn) {
+    Resp r;
+    int ok;
+    int seen_goaway = 0, have_type = 0;
+    size_t parse_off = 1;
+    uint64_t last_id = UINT64_MAX;
+    memset(&r, 0, sizeof(r));
+    SSL *req = request_start(conn, "GET", "/index.html", NULL, 0, NULL, 0);
+    ok = req && request_finish(conn, req, &r) == 0 && r.status == 200;
+    if (req) SSL_free(req);
+    resp_free(&r);
+    printf("H3C-READY\n");
+    fflush(stdout);
+    for (int it = 0; it < 1200 && !seen_goaway; it++) {
+        SSL_handle_events(conn);
+        pump_incoming(conn);
+        for (int i = 0; i < nins; i++) {
+            InStream *in = &ins[i];
+            const unsigned char *d = (const unsigned char *)in->data.data;
+            if (in->id != 3 || in->data.len < 1 || d[0] != H3_STREAM_CONTROL)
+                continue;
+            if (!have_type) {
+                parse_off = 1;
+                have_type = 1;
+            }
+            while (parse_off < in->data.len) {
+                H3Frame fr;
+                size_t consumed = 0;
+                int dr = h3_frame_decode(d + parse_off,
+                                         in->data.len - parse_off, &fr,
+                                         &consumed);
+                if (dr != 0) break;
+                parse_off += consumed;
+                if (fr.type == H3_FRAME_GOAWAY) {
+                    size_t ct = 0;
+                    if (h3_varint_decode(fr.payload, fr.payload_len,
+                                         &last_id, &ct) == 0 &&
+                        ct == fr.payload_len) {
+                        seen_goaway = 1;
+                        break;
+                    }
+                }
+            }
+        }
+        usleep(10000);
+    }
+    check(ok && seen_goaway && last_id == 0, "server-goaway-graceful");
+    return failures ? 1 : 0;
+}
+
 int main(int argc, char **argv) {
     int port = argc > 1 ? atoi(argv[1]) : 18171;
     int fd = BIO_socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP, 0);
@@ -433,6 +520,10 @@ int main(int argc, char **argv) {
             cs.qpack_max_table_capacity = 1024;
             cs.qpack_blocked_streams = 16;
             cs.h3_datagram = 1;
+            cs.enable_webtransport = 1;
+            cs.wt_initial_max_streams_uni = 16;
+            cs.wt_initial_max_streams_bidi = 16;
+            cs.wt_initial_max_data = 4u * 1024u * 1024u;
             t = H3_STREAM_CONTROL;
             ok = buffer_append(&b, &t, 1) == 0 &&
                  h3_settings_encode_frame(&b, &cs) == 0 &&
@@ -444,6 +535,20 @@ int main(int argc, char **argv) {
             if (ok) ok = write_all(qdec, &t, 1) == 0;
         }
         check(ok, "client-control-qpack-streams");
+    }
+
+    if (argc > 2 && !strcmp(argv[2], "goaway")) {
+        int grc = run_goaway_mode(conn);
+        for (int i = 0; i < nins; i++) {
+            SSL_free(ins[i].ssl);
+            buffer_free(&ins[i].data);
+        }
+        qpack_decoder_destroy(&g_qdec);
+        g_qdec_ready = 0;
+        SSL_free(conn);
+        SSL_CTX_free(ctx);
+        BIO_ADDR_free(sa);
+        return grc;
     }
 
     /* GET 200. */
@@ -686,6 +791,37 @@ int main(int argc, char **argv) {
         req = request_start(conn, "GET", "/down/x", NULL, 0, NULL, 0);
         ok = req && request_finish(conn, req, &r) == 0 && r.status == 502;
         check(ok, "h3-proxy-backend-down-502");
+        if (req) SSL_free(req);
+        resp_free(&r);
+
+        /* Upstream chunked response trailers forwarded over HTTP/3 (small
+         * buffered response and >256 KiB streamed response). */
+        req = request_start(conn, "GET", "/node/trailers", NULL, 0, NULL, 0);
+        ok = req && request_finish(conn, req, &r) == 0 && r.status == 200 &&
+             r.blen == 13 && memcmp(r.body, "hello-trailer", 13) == 0 &&
+             r.ntrailers >= 1;
+        {
+            const char *th = resp_trailer(&r, "x-h3-end");
+            ok = ok && th && strcmp(th, "done") == 0;
+        }
+        check(ok, "h3-proxy-response-trailers-buffered");
+        if (req) SSL_free(req);
+        resp_free(&r);
+
+        req = request_start(conn, "GET", "/node/trailers-big", NULL, 0, NULL, 0);
+        ok = req && request_finish(conn, req, &r) == 0 && r.status == 200 &&
+             r.blen == 20u * 16384u && r.ntrailers >= 1;
+        if (ok) {
+            for (size_t i = 0; i < r.blen; i++)
+                if (r.body[i] != 0x41) { ok = 0; break; }
+        }
+        {
+            const char *th = resp_trailer(&r, "x-h3-end");
+            const char *ts = resp_trailer(&r, "x-h3-start");
+            ok = ok && th && strcmp(th, "done-big") == 0 &&
+                 ts && strcmp(ts, "begin") == 0;
+        }
+        check(ok, "h3-proxy-response-trailers-streamed");
         if (req) SSL_free(req);
         resp_free(&r);
     }
@@ -947,6 +1083,93 @@ int main(int argc, char **argv) {
             if (wu) SSL_free(wu);
         } else {
             check(0, "wt-uni-stream-sent");
+        }
+        /* Server-initiated WebTransport streams: trigger via the built-in
+         * demo markers; the server opens server-uni (0x54) and server-bidi
+         * (0x41) streams within the client-granted stream limits. */
+        if (wc) {
+            SSL *trig = SSL_new_stream(conn, 0);
+            Buffer b = {0};
+            uint8_t vb[16];
+            int n = h3_varint_encode(vb, sizeof(vb), H3_WT_STREAM_SIGNAL);
+            buffer_append(&b, vb, (size_t)n);
+            n = h3_varint_encode(vb, sizeof(vb), sid);
+            buffer_append(&b, vb, (size_t)n);
+            buffer_append(&b, "open-uni:hello-uni", 18);
+            int ok = trig && write_all(trig, (const unsigned char *)b.data,
+                                       b.len) == 0 && SSL_stream_conclude(trig, 0);
+            buffer_free(&b);
+            int got_srv_uni = 0, srv_uni_id = -1;
+            for (int i = 0; i < 8000 && ok && !got_srv_uni; i++) {
+                SSL_handle_events(conn);
+                pump_incoming(conn);
+                for (int k = 0; k < nins; k++) {
+                    InStream *in = &ins[k];
+                    if (in->id == 15 &&
+                        in->data.len >= 9 + 3 &&
+                        memmem(in->data.data, in->data.len,
+                               "hello-uni", 9) != NULL) {
+                        got_srv_uni = 1;
+                        srv_uni_id = (int)in->id;
+                        break;
+                    }
+                }
+                usleep(500);
+            }
+            check(ok && got_srv_uni && srv_uni_id == 15,
+                  "wt-server-initiated-uni-stream");
+            if (trig) SSL_free(trig);
+
+            SSL *trig2 = SSL_new_stream(conn, 0);
+            Buffer b2 = {0};
+            n = h3_varint_encode(vb, sizeof(vb), H3_WT_STREAM_SIGNAL);
+            buffer_append(&b2, vb, (size_t)n);
+            n = h3_varint_encode(vb, sizeof(vb), sid);
+            buffer_append(&b2, vb, (size_t)n);
+            buffer_append(&b2, "open-bidi:hello-bidi", 20);
+            int ok2 = trig2 && write_all(trig2, (const unsigned char *)b2.data,
+                                         b2.len) == 0 && SSL_stream_conclude(trig2, 0);
+            buffer_free(&b2);
+            int got_srv_bidi = 0, srv_idx = -1, srv_id2 = -1;
+            for (int i = 0; i < 8000 && ok2 && !got_srv_bidi; i++) {
+                SSL_handle_events(conn);
+                pump_incoming(conn);
+                for (int k = 0; k < nins; k++) {
+                    InStream *in = &ins[k];
+                    if (in->id == 1 && in->data.len >= 10 + 3 &&
+                        memmem(in->data.data, in->data.len,
+                               "hello-bidi", 10) != NULL) {
+                        got_srv_bidi = 1;
+                        srv_idx = k;
+                        srv_id2 = (int)in->id;
+                        break;
+                    }
+                }
+                usleep(500);
+            }
+            int bidi_echo_ok = 0;
+            if (got_srv_bidi && srv_idx >= 0) {
+                InStream *in = &ins[srv_idx];
+                const char *reply = "client-reply";
+                if (write_all(in->ssl, (const unsigned char *)reply,
+                              strlen(reply)) == 0) {
+                    for (int i = 0; i < 8000 && !bidi_echo_ok; i++) {
+                        SSL_handle_events(conn);
+                        pump_incoming(conn);
+                        if (in->data.len >= 10 + 3 + strlen(reply) &&
+                            memmem(in->data.data, in->data.len,
+                                   "client-reply", strlen(reply)) != NULL)
+                            bidi_echo_ok = 1;
+                        usleep(500);
+                    }
+                }
+            }
+            check(ok2 && got_srv_bidi && srv_id2 == 1 && bidi_echo_ok,
+                  "wt-server-initiated-bidi-stream-echo");
+            if (trig2) SSL_free(trig2);
+        } else {
+            check(0, "wt-server-initiated-uni-stream");
+            check(0, "wt-server-initiated-bidi-stream-echo");
         }
         /* Close session with WT_CLOSE_SESSION capsule on CONNECT DATA stream;
          * server must send FIN on the CONNECT stream. */
