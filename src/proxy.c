@@ -20,6 +20,7 @@
 #include <sys/socket.h>
 #ifndef _WIN32
 #include <sys/un.h>
+#include "resolver.h"
 #endif
 
 /* Responses larger than this are streamed to the client instead of being
@@ -169,16 +170,23 @@ static void proxy_destroy(Proxy *p) {
 }
 
 static int connect_backend(const Address *address) {
+    Address resolved;
+    const Address *a = address;
+    if (!address) return -1;
+    if (address->is_hostname) {
+        if (resolver_lookup(address, &resolved) != 0) return -1;
+        a = &resolved;
+    }
     int fd, one = 1;
     struct sockaddr_storage addr;
     socklen_t addrlen;
     memset(&addr, 0, sizeof(addr));
 #ifndef _WIN32
-    if (address->is_unix) {
+    if (a->is_unix) {
         struct sockaddr_un un;
         memset(&un, 0, sizeof(un));
         un.sun_family = AF_UNIX;
-        memcpy(un.sun_path, address->path, strlen(address->path) + 1);
+        memcpy(un.sun_path, a->path, strlen(a->path) + 1);
         fd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
         if (fd < 0) return -1;
         if (connect(fd, (struct sockaddr *)&un, sizeof(un)) &&
@@ -189,18 +197,18 @@ static int connect_backend(const Address *address) {
         return fd;
     }
 #endif
-    if (address->ipv6) {
+    if (a->ipv6) {
         struct sockaddr_in6 *a6 = (struct sockaddr_in6 *)&addr;
         a6->sin6_family = AF_INET6;
-        memcpy(&a6->sin6_addr, address->v6, 16);
-        a6->sin6_port = htons(address->port);
+        memcpy(&a6->sin6_addr, a->v6, 16);
+        a6->sin6_port = htons(a->port);
         addrlen = sizeof(*a6);
         fd = socket(AF_INET6, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
     } else {
         struct sockaddr_in *a4 = (struct sockaddr_in *)&addr;
         a4->sin_family = AF_INET;
-        memcpy(&a4->sin_addr, address->v4, 4);
-        a4->sin_port = htons(address->port);
+        memcpy(&a4->sin_addr, a->v4, 4);
+        a4->sin_port = htons(a->port);
         addrlen = sizeof(*a4);
         fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
     }
@@ -628,6 +636,10 @@ static void proxy_upstream_host(const Address *a, char *out, size_t cap) {
     char ip[INET6_ADDRSTRLEN];
     if (!a) { snprintf(out, cap, "localhost"); return; }
     if (a->is_unix) { snprintf(out, cap, "localhost"); return; }
+    if (a->is_hostname) {
+        snprintf(out, cap, "%.100s:%u", a->host, (unsigned)a->port);
+        return;
+    }
     if (a->ipv6) {
         if (inet_ntop(AF_INET6, a->v6, ip, sizeof(ip)))
             snprintf(out, cap, "[%s]:%u", ip, (unsigned)a->port);
