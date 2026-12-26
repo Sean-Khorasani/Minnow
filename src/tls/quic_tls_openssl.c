@@ -9,6 +9,48 @@
 
 #include <string.h>
 
+/* Per-thread reusable EVP_CIPHER_CTX objects. QUIC seals/opens and header
+ * protection run once per packet on the event-loop thread; allocating and
+ * freeing an EVP context for every packet dominated QUIC CPU time. Contexts
+ * are re-keyed with EVP_*Init_ex on each call and live for the thread. */
+static _Thread_local EVP_CIPHER_CTX *tl_seal_ctx[3];
+static _Thread_local EVP_CIPHER_CTX *tl_open_ctx[3];
+static _Thread_local unsigned char tl_seal_key[3][32];
+static _Thread_local size_t tl_seal_key_len[3];
+static _Thread_local int tl_seal_key_ok[3];
+static _Thread_local unsigned char tl_open_key[3][32];
+static _Thread_local size_t tl_open_key_len[3];
+static _Thread_local int tl_open_key_ok[3];
+static _Thread_local EVP_CIPHER_CTX *tl_hp_aes128_ctx;
+static _Thread_local EVP_CIPHER_CTX *tl_hp_aes256_ctx;
+static _Thread_local EVP_CIPHER_CTX *tl_hp_chacha_ctx;
+static _Thread_local unsigned char tl_hp_aes128_key[16];
+static _Thread_local unsigned char tl_hp_aes256_key[32];
+static _Thread_local int tl_hp_aes128_ok;
+static _Thread_local int tl_hp_aes256_ok;
+
+static EVP_CIPHER_CTX *tl_ctx_get(EVP_CIPHER_CTX **slot) {
+    if (!*slot) *slot = EVP_CIPHER_CTX_new();
+    return *slot;
+}
+
+static void __attribute__((destructor)) quic_tls_ctx_cleanup(void) {
+    int i;
+    for (i = 0; i < 3; i++) {
+        if (tl_seal_ctx[i]) EVP_CIPHER_CTX_free(tl_seal_ctx[i]);
+        if (tl_open_ctx[i]) EVP_CIPHER_CTX_free(tl_open_ctx[i]);
+        tl_seal_ctx[i] = NULL;
+        tl_open_ctx[i] = NULL;
+    }
+    if (tl_hp_aes128_ctx) EVP_CIPHER_CTX_free(tl_hp_aes128_ctx);
+    if (tl_hp_aes256_ctx) EVP_CIPHER_CTX_free(tl_hp_aes256_ctx);
+    if (tl_hp_chacha_ctx) EVP_CIPHER_CTX_free(tl_hp_chacha_ctx);
+    tl_hp_aes128_ctx = tl_hp_aes256_ctx = tl_hp_chacha_ctx = NULL;
+    tl_hp_aes128_ok = tl_hp_aes256_ok = 0;
+    memset(tl_seal_key_ok, 0, sizeof(tl_seal_key_ok));
+    memset(tl_open_key_ok, 0, sizeof(tl_open_key_ok));
+}
+
 static int hash_digest(int hash, const EVP_MD **md_out) {
     if (hash == QUIC_HASH_SHA256) {
         *md_out = EVP_sha256();
@@ -104,23 +146,39 @@ int quic_tls_aead_seal(int aead, const unsigned char *key, size_t key_len,
     const EVP_CIPHER *cipher;
     int out_len = 0, final_len = 0;
     int tag_len = 16;
+    int cidx;
 
     if (aead == QUIC_AEAD_AES128GCM) {
         cipher = EVP_aes_128_gcm();
+        cidx = 0;
     } else if (aead == QUIC_AEAD_AES256GCM) {
         cipher = EVP_aes_256_gcm();
+        cidx = 1;
     } else if (aead == QUIC_AEAD_CHACHA20POLY1305) {
         cipher = EVP_chacha20_poly1305();
+        cidx = 2;
     } else {
         return -1;
     }
 
-    ctx = EVP_CIPHER_CTX_new();
+    ctx = tl_ctx_get(&tl_seal_ctx[cidx]);
     if (!ctx) return -1;
 
-    if (EVP_EncryptInit_ex(ctx, cipher, NULL, NULL, NULL) != 1) goto err;
-    if (EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_IVLEN, (int)iv_len, NULL) != 1) goto err;
-    if (EVP_EncryptInit_ex(ctx, NULL, NULL, key, iv) != 1) goto err;
+    if (tl_seal_key_ok[cidx] && tl_seal_key_len[cidx] == key_len &&
+        memcmp(tl_seal_key[cidx], key, key_len) == 0) {
+        if (EVP_EncryptInit_ex(ctx, NULL, NULL, NULL, iv) != 1) goto err;
+    } else {
+        if (EVP_EncryptInit_ex(ctx, cipher, NULL, NULL, NULL) != 1) goto err;
+        if (iv_len != 12 &&
+            EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_IVLEN, (int)iv_len, NULL) != 1)
+            goto err;
+        if (EVP_EncryptInit_ex(ctx, NULL, NULL, key, iv) != 1) goto err;
+        if (key_len <= sizeof(tl_seal_key[cidx])) {
+            memcpy(tl_seal_key[cidx], key, key_len);
+            tl_seal_key_len[cidx] = key_len;
+            tl_seal_key_ok[cidx] = 1;
+        }
+    }
 
     if (aad && aad_len > 0) {
         if (EVP_EncryptUpdate(ctx, NULL, &out_len, aad, (int)aad_len) != 1) goto err;
@@ -129,16 +187,14 @@ int quic_tls_aead_seal(int aead, const unsigned char *key, size_t key_len,
     if (EVP_EncryptUpdate(ctx, ciphertext, &out_len, plaintext, (int)pt_len) != 1) goto err;
     *ct_len = (size_t)out_len;
 
-    if (EVP_EncryptFinal_ex(ctx, ciphertext + out_len, &final_len) != 1) goto err;
+    if (EVP_EncryptFinal_ex(ctx, ciphertext + out_len, &final_len) != 1)
+        goto err;
     *ct_len += (size_t)final_len;
 
     if (EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_GET_TAG, tag_len, ciphertext + *ct_len) != 1) goto err;
     *ct_len += (size_t)tag_len;
-
-    EVP_CIPHER_CTX_free(ctx);
     return 0;
 err:
-    EVP_CIPHER_CTX_free(ctx);
     return -1;
 }
 
@@ -152,6 +208,7 @@ int quic_tls_aead_open(int aead, const unsigned char *key, size_t key_len,
     const EVP_CIPHER *cipher;
     int out_len = 0, final_len = 0;
     int tag_len = 16;
+    int cidx;
     size_t pt_size;
 
     if (ct_len < (size_t)tag_len) return -1;
@@ -159,20 +216,35 @@ int quic_tls_aead_open(int aead, const unsigned char *key, size_t key_len,
 
     if (aead == QUIC_AEAD_AES128GCM) {
         cipher = EVP_aes_128_gcm();
+        cidx = 0;
     } else if (aead == QUIC_AEAD_AES256GCM) {
         cipher = EVP_aes_256_gcm();
+        cidx = 1;
     } else if (aead == QUIC_AEAD_CHACHA20POLY1305) {
         cipher = EVP_chacha20_poly1305();
+        cidx = 2;
     } else {
         return -1;
     }
 
-    ctx = EVP_CIPHER_CTX_new();
+    ctx = tl_ctx_get(&tl_open_ctx[cidx]);
     if (!ctx) return -1;
 
-    if (EVP_DecryptInit_ex(ctx, cipher, NULL, NULL, NULL) != 1) goto err;
-    if (EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_IVLEN, (int)iv_len, NULL) != 1) goto err;
-    if (EVP_DecryptInit_ex(ctx, NULL, NULL, key, iv) != 1) goto err;
+    if (tl_open_key_ok[cidx] && tl_open_key_len[cidx] == key_len &&
+        memcmp(tl_open_key[cidx], key, key_len) == 0) {
+        if (EVP_DecryptInit_ex(ctx, NULL, NULL, NULL, iv) != 1) goto err;
+    } else {
+        if (EVP_DecryptInit_ex(ctx, cipher, NULL, NULL, NULL) != 1) goto err;
+        if (iv_len != 12 &&
+            EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_IVLEN, (int)iv_len, NULL) != 1)
+            goto err;
+        if (EVP_DecryptInit_ex(ctx, NULL, NULL, key, iv) != 1) goto err;
+        if (key_len <= sizeof(tl_open_key[cidx])) {
+            memcpy(tl_open_key[cidx], key, key_len);
+            tl_open_key_len[cidx] = key_len;
+            tl_open_key_ok[cidx] = 1;
+        }
+    }
 
     if (aad && aad_len > 0) {
         if (EVP_DecryptUpdate(ctx, NULL, &out_len, aad, (int)aad_len) != 1) goto err;
@@ -185,11 +257,8 @@ int quic_tls_aead_open(int aead, const unsigned char *key, size_t key_len,
 
     if (EVP_DecryptFinal_ex(ctx, plaintext + out_len, &final_len) != 1) goto err;
     *pt_len += (size_t)final_len;
-
-    EVP_CIPHER_CTX_free(ctx);
     return 0;
 err:
-    EVP_CIPHER_CTX_free(ctx);
     return -1;
 }
 
@@ -211,17 +280,29 @@ int quic_tls_hp_mask(int hp, const unsigned char *hp_key, size_t hp_key_len,
         } else {
             return -1;
         }
-        ctx = EVP_CIPHER_CTX_new();
-        if (!ctx) return -1;
-        if (EVP_EncryptInit_ex(ctx, cipher, NULL, hp_key, NULL) != 1) {
-            EVP_CIPHER_CTX_free(ctx);
-            return -1;
+        if (hp_key_len == 16) {
+            ctx = tl_ctx_get(&tl_hp_aes128_ctx);
+            if (!ctx) return -1;
+            if (!tl_hp_aes128_ok ||
+                memcmp(tl_hp_aes128_key, hp_key, 16) != 0) {
+                if (EVP_EncryptInit_ex(ctx, cipher, NULL, hp_key, NULL) != 1)
+                    return -1;
+                memcpy(tl_hp_aes128_key, hp_key, 16);
+                tl_hp_aes128_ok = 1;
+            }
+        } else {
+            ctx = tl_ctx_get(&tl_hp_aes256_ctx);
+            if (!ctx) return -1;
+            if (!tl_hp_aes256_ok ||
+                memcmp(tl_hp_aes256_key, hp_key, 32) != 0) {
+                if (EVP_EncryptInit_ex(ctx, cipher, NULL, hp_key, NULL) != 1)
+                    return -1;
+                memcpy(tl_hp_aes256_key, hp_key, 32);
+                tl_hp_aes256_ok = 1;
+            }
         }
-        if (EVP_EncryptUpdate(ctx, buf, &out_len, sample, 16) != 1) {
-            EVP_CIPHER_CTX_free(ctx);
+        if (EVP_EncryptUpdate(ctx, buf, &out_len, sample, 16) != 1)
             return -1;
-        }
-        EVP_CIPHER_CTX_free(ctx);
         memcpy(mask, buf, 5);
         return 0;
     } else if (hp == QUIC_HP_CHACHA20) {
@@ -231,14 +312,11 @@ int quic_tls_hp_mask(int hp, const unsigned char *hp_key, size_t hp_key_len,
         unsigned char zeros[5] = {0}, out5[5];
         int outl = 0;
         if (hp_key_len != 32) return -1;
-        ctx = EVP_CIPHER_CTX_new();
+        ctx = tl_ctx_get(&tl_hp_chacha_ctx);
         if (!ctx) return -1;
         if (EVP_EncryptInit_ex(ctx, EVP_chacha20(), NULL, hp_key, sample) != 1 ||
-            EVP_EncryptUpdate(ctx, out5, &outl, zeros, 5) != 1 || outl != 5) {
-            EVP_CIPHER_CTX_free(ctx);
+            EVP_EncryptUpdate(ctx, out5, &outl, zeros, 5) != 1 || outl != 5)
             return -1;
-        }
-        EVP_CIPHER_CTX_free(ctx);
         memcpy(mask, out5, 5);
         return 0;
     }
