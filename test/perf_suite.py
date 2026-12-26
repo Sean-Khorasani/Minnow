@@ -26,6 +26,8 @@ import sys
 import tempfile
 import time
 
+from sign_load import run_signed_wrk
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PORT = 18240
 GW_PORT = 18241
@@ -397,16 +399,24 @@ server {
         ok('gzip c20 rps=%.0f mean_ms=%.3f' %
            (results['gzip_rps'], results['gzip_mean_ms']))
 
-        rpss, mss = [], []
-        for _ in range(2):
-            r, m = run_ab(SIGN_PORT, '/', n=min(2000, n_small), c=20,
-                          headers=signed_headers())
-            rpss.append(r)
-            mss.append(m)
-        results['signing_rps'] = med3(rpss)
-        results['signing_mean_ms'] = med3(mss)
-        ok('signing c20 rps=%.0f mean_ms=%.3f' %
-           (results['signing_rps'], results['signing_mean_ms']))
+        wrk = os.environ.get('WRK') or shutil.which('wrk')
+        if not wrk:
+            cand = os.path.expanduser('~/.local/bin/wrk')
+            if os.path.isfile(cand) and os.access(cand, os.X_OK):
+                wrk = cand
+        if wrk:
+            rpss, mss = [], []
+            for _ in range(2):
+                r, m = run_signed_wrk(wrk, SIGN_PORT, '/index.html',
+                                      duration=1.0, conns=20)
+                rpss.append(r)
+                mss.append(m)
+            results['signing_rps'] = med3(rpss)
+            results['signing_mean_ms'] = med3(mss)
+            ok('signing c20 rps=%.0f mean_ms=%.3f' %
+               (results['signing_rps'], results['signing_mean_ms']))
+        else:
+            print('PERF-SKIP signing (wrk not installed)', flush=True)
 
         # active RSS after the workload (compare with idle_rss_kb below)
         try:
