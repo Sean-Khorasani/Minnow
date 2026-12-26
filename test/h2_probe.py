@@ -401,6 +401,60 @@ def run():
                   [umap[x] for x in order_seen] == [0, 1, 3, 5, 7])
     s.close()
 
+    # 17b. RFC 9218 PRIORITY_UPDATE frame (type 0x10) applied to an idle or
+    # ready stream before dispatch changes urgency ordering.
+    s = connect_h2(HTTP_PORT)
+    ph7 = b'\x00' + enc_int(len(b'priority'), 7) + b'priority' + enc_int(3, 7) + b'u=7'
+    batch = (frame(1, 5, 1, req_block('/', 'GET', ph7)) +
+             frame(1, 5, 3, req_block('/', 'GET', ph7)) +
+             frame(0x10, 0, 0, struct.pack('>I', 1) + b'u=0'))
+    s.sendall(batch)
+    order_seen = []
+    raw = bytearray()
+    t0 = time.time()
+    s.settimeout(0.5)
+    while len(order_seen) < 2 and time.time() - t0 < 4:
+        try:
+            ch = s.recv(65536)
+            if not ch:
+                break
+            raw += ch
+        except socket.timeout:
+            pass
+        while len(raw) >= 9:
+            ln = int.from_bytes(raw[:3], 'big')
+            if len(raw) < 9 + ln:
+                break
+            typ = raw[3]
+            sid = struct.unpack('>I', raw[5:9])[0] & 0x7fffffff
+            del raw[:9 + ln]
+            if typ == 1 and sid not in order_seen:
+                order_seen.append(sid)
+    check_results(results, 'rfc9218-priority-update-frame',
+                  order_seen == [1, 3])
+    s.close()
+
+    # 17c. Request body over site max_body -> 413 (both Content-Length
+    # early rejection and streamed DATA cap) on the 64-byte-limit site.
+    s = connect_h2(SMALL_PORT)
+    extra_cl = lit_hdr(28, '65')
+    s.sendall(frame(1, 5, 1, req_block('/node/echo', 'POST', extra_cl)))
+    r = FrameReader(s)
+    r.pump(3.0, [1])
+    check_results(results, 'h2-request-body-limit-413',
+                  1 in r.end and 1 in r.heads and r.rst.get(1) is None)
+    s.close()
+    # Streamed DATA body exceeding the cap (no Content-Length) is refused
+    # with 413 as well.
+    s = connect_h2(SMALL_PORT)
+    hb = req_block('/node/echo', 'POST')
+    s.sendall(frame(1, 4, 1, hb) + frame(0, 1, 1, b'x' * 65))
+    r = FrameReader(s)
+    r.pump(3.0, [1])
+    ok = (1 in r.end and 1 in r.heads and r.rst.get(1) is None)
+    check_results(results, 'h2-request-body-data-limit-413', ok)
+    s.close()
+
     # 18. Client h2 trailers forwarded to proxy upstream (Node req.trailers).
     s = connect_h2(HTTP_PORT)
     body = b'trailer-body-test'
@@ -423,6 +477,11 @@ def run():
     for label, path, want_len in (('buffered', '/node/trailers', 13),
                                   ('streamed', '/node/trailers-big', 20 * 16384)):
         s = connect_h2(HTTP_PORT)
+        if label == 'streamed':
+            # Widen flow-control windows (1 MiB) so the 320 KiB streamed
+            # response completes without client-side WINDOW_UPDATE frames.
+            s.sendall(frame(4, 0, 0, struct.pack('>HI', 4, 1024 * 1024)) +
+                      frame(8, 0, 0, struct.pack('>I', 1024 * 1024)))
         s.sendall(frame(1, 5, 1, req_block(path)))
         r = FrameReader(s)
         r.pump(8.0, [1])
