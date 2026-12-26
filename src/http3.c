@@ -398,6 +398,8 @@ H3Conn *h3_conn_new(const H3Callbacks *cb, const H3Settings *local_settings) {
     qpack_encoder_init(&h3->qenc);
     h3->next_wt_bidi_id = 1;
     h3->next_wt_uni_id = 15; /* 3,7,11 are server control/QPACK streams */
+    for (size_t i = 0; i < H3_MAX_STREAMS; i++)
+        h3->streams[i].resp_body_fd = -1;
     return h3;
 }
 
