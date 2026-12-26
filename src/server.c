@@ -9430,8 +9430,8 @@ static void quic_hs_flush(int li, QuicUdpConn *c, QuicHs *hs) {
                 /* Only read more body from disk when the tx queue has room;
                  * otherwise a flow-control-blocked stream would accumulate
                  * queued bytes up to the tx cap. */
-                if (hs->tx_bytes < 2048) {
-                    int pr = h3_conn_pump(hs->h3, 1024);
+                if (hs->tx_bytes < 32768) {
+                    int pr = h3_conn_pump(hs->h3, 16384);
                     if (pr < 0) {
                         hs->h3_error = h3_conn_error(hs->h3);
                         break;
