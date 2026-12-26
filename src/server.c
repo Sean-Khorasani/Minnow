@@ -6590,6 +6590,7 @@ struct QuicSentRec {
     int level;
     uint8_t *payload;
     size_t len;
+    int payload_pooled;
 };
 
 typedef struct QuicDgramItem QuicDgramItem;
@@ -6705,13 +6706,17 @@ struct QuicHs {
 };
 
 static MfPool g_quic_sent_pool, g_quic_tx_pool, g_quic_dg_pool;
+static MfSlab g_quic_sent_payload_slab;
 static int g_quic_pools_state; /* 0 uninit, 1 ready, -1 failed */
+#define QUIC_SENT_PAYLOAD_MAX 1400u
 
 static int quic_pools_init(void) {
     if (g_quic_pools_state) return g_quic_pools_state == 1 ? 0 : -1;
     if (mf_pool_init(&g_quic_sent_pool, sizeof(QuicSentRec), 64, 32) != 0 ||
         mf_pool_init(&g_quic_tx_pool, sizeof(QuicTxItem), 64, 64) != 0 ||
-        mf_pool_init(&g_quic_dg_pool, sizeof(QuicDgramItem), 64, 32) != 0) {
+        mf_pool_init(&g_quic_dg_pool, sizeof(QuicDgramItem), 64, 32) != 0 ||
+        mf_slab_init(&g_quic_sent_payload_slab, QUIC_SENT_PAYLOAD_MAX, 16,
+                     32) != 0) {
         g_quic_pools_state = -1;
         return -1;
     }
@@ -6726,8 +6731,13 @@ static QuicSentRec *quic_sent_rec_alloc(void) {
 
 static void quic_sent_rec_free(QuicSentRec *rec) {
     if (!rec) return;
-    free(rec->payload);
+    if (rec->payload_pooled) {
+        mf_slab_free(&g_quic_sent_payload_slab, rec->payload);
+    } else {
+        free(rec->payload);
+    }
     rec->payload = NULL;
+    rec->payload_pooled = 0;
     if (g_quic_pools_state == 1) mf_pool_free(&g_quic_sent_pool, rec);
     else free(rec);
 }
@@ -6790,8 +6800,8 @@ static void quic_hs_free(QuicHs *hs) {
             cr = next;
         }
     }
-    for (i = 0; i < QUIC_REC_MAX_SENT; i++) {
-        if (hs->recovery.sent[i].in_use && hs->recovery.sent[i].user) {
+    for (i = 0; i < hs->recovery.sent_count; i++) {
+        if (hs->recovery.sent[i].user) {
             QuicSentRec *rec = (QuicSentRec *)(uintptr_t)hs->recovery.sent[i].user;
             quic_sent_rec_free(rec);
             hs->recovery.sent[i].user = 0;
@@ -8875,21 +8885,16 @@ static void quic_hs_drop_tx_stream(QuicHs *hs, uint64_t stream_id) {
 static int quic_hs_on_packet(QuicHs *hs, const uint8_t *pkt, size_t pkt_len,
                              int is_long, int level, size_t pn_offset) {
     int space = quic_space_for_level(level);
-    uint8_t *work, *plain;
+    uint8_t work[4096], plain[4096];
     size_t pt_len = 0, hdr_len = 0, off;
     uint64_t pn = 0;
     int new_crypto = 0;
 
-    if (!hs || pkt_len < 2 || pkt_len > 4096) return 0;
+    if (!hs || pkt_len < 2 || pkt_len > sizeof(work)) return 0;
     if (!hs->have_read[level]) return 0;
-    work = (uint8_t *)malloc(pkt_len);
-    plain = (uint8_t *)malloc(pkt_len);
-    if (!work || !plain) { free(work); free(plain); return 0; }
     if (!is_long && level == MF_QUIC_ENC_APPDATA && hs->app_keys_ready) {
         if (!quic_hs_unprotect_app(hs, pkt, pkt_len, (int)pn_offset, work,
                                    plain, &pt_len, &pn, &hdr_len)) {
-            free(work);
-            free(plain);
             return 0;
         }
     } else {
@@ -8898,8 +8903,6 @@ static int quic_hs_on_packet(QuicHs *hs, const uint8_t *pkt, size_t pkt_len,
                                   hs->have_rx_pn[space] ? hs->largest_rx_pn[space] : UINT64_MAX,
                                   work, pkt_len, (int)pn_offset, plain, pkt_len,
                                   &pt_len, &pn, &hdr_len) != 0) {
-            free(work);
-            free(plain);
             return 0;
         }
     }
@@ -9063,8 +9066,6 @@ static int quic_hs_on_packet(QuicHs *hs, const uint8_t *pkt, size_t pkt_len,
             break;
         }
     }
-    free(work);
-    free(plain);
     return new_crypto;
 }
 
@@ -9170,7 +9171,7 @@ static int quic_hs_build_packet(QuicUdpConn *c, QuicHs *hs, int level, int space
                                 size_t *out_len) {
     uint8_t payload[1400], hdr[64], ackbuf[64];
     size_t plen = 0, hdr_len = 0;
-    size_t payload_cap = (level == MF_QUIC_ENC_APPDATA) ? 1150u
+    size_t payload_cap = (level == MF_QUIC_ENC_APPDATA) ? 1350u
                                                          : sizeof(payload);
     const int pn_len = 2;
     const int is_long = (level != MF_QUIC_ENC_APPDATA);
@@ -9381,7 +9382,13 @@ static int quic_hs_build_packet(QuicUdpConn *c, QuicHs *hs, int level, int space
                 rec->space = space;
                 rec->level = level;
                 rec->len = plen;
-                rec->payload = malloc(plen ? plen : 1);
+                if (plen && plen <= QUIC_SENT_PAYLOAD_MAX &&
+                    g_quic_pools_state == 1) {
+                    rec->payload = mf_slab_alloc(&g_quic_sent_payload_slab);
+                    rec->payload_pooled = rec->payload != NULL;
+                }
+                if (!rec->payload)
+                    rec->payload = malloc(plen ? plen : 1);
                 if (!rec->payload) { quic_sent_rec_free(rec); rec = NULL; }
                 else if (plen) memcpy(rec->payload, payload, plen);
             }
@@ -9486,17 +9493,86 @@ static void quic_hs_flush(int li, QuicUdpConn *c, QuicHs *hs) {
         }
         /* Bound the burst per flush so the peer's UDP receive buffer and our
          * sent-packet tracking table are not overwhelmed before ACKs arrive. */
+#ifdef __linux__
+        {
+            uint8_t batch_pkt[8][1800];
+            size_t batch_len[8];
+            int batch_n = 0, bn;
+            for (n = 0; n < 8; n++) {
+                int h3_pending = 0;
+                int r;
+                if (hs->recovery.sent_count + 2 >= QUIC_REC_MAX_SENT)
+                    break; /* wait for ACKs before sending more tracked packets */
+                if (!quic_recovery_can_send(&hs->recovery, 1200))
+                    break; /* congestion window full: wait for ACKs */
+                if (hs->h3 && !hs->h3_error) {
+                    /* Only read more body from disk when the tx queue has room;
+                     * otherwise a flow-control-blocked stream would accumulate
+                     * queued bytes up to the tx cap. */
+                    if (hs->tx_bytes < 32768) {
+                        int pr = h3_conn_pump(hs->h3, 16384);
+                        if (pr < 0) {
+                            hs->h3_error = h3_conn_error(hs->h3);
+                            break;
+                        }
+                    }
+                    h3_pending = h3_conn_has_pending(hs->h3);
+                }
+                r = quic_hs_build_packet(c, hs, MF_QUIC_ENC_APPDATA, 2, 0,
+                                         batch_pkt[batch_n],
+                                         sizeof(batch_pkt[0]),
+                                         &batch_len[batch_n]);
+                if (r != 1 || batch_len[batch_n] == 0) break;
+                if (!quic_aa_can_send(&c->aa, batch_len[batch_n])) break;
+                quic_aa_on_sent(&c->aa, batch_len[batch_n]);
+                batch_n++;
+                hs->ack[2].ack_needed = 0;
+                if (hs->app_keys_ready) {
+                    uint64_t now_u = now_us();
+                    hs->app_tx_packets++;
+                    if (hs->app_tx_packets >= QUIC_KEY_UPDATE_PACKET_INTERVAL &&
+                        hs->write_phase_acked && hs->done &&
+                        now_u - hs->app_last_update_us >= 1000000ull &&
+                        !hs->failed && !hs->h3_error)
+                        (void)quic_hs_advance_app_keys(hs);
+                }
+                if (!hs->tx_head && !hs->dg_head && !hs->send_handshake_done &&
+                    hs->tx[MF_QUIC_ENC_APPDATA].len == 0 && hs->ctrl.len == 0 &&
+                    !h3_pending)
+                    break;
+            }
+            if (batch_n > 0) {
+                struct mmsghdr mm[8];
+                struct iovec iov[8];
+                int sent = -1;
+                memset(mm, 0, sizeof(mm));
+                for (bn = 0; bn < batch_n; bn++) {
+                    iov[bn].iov_base = batch_pkt[bn];
+                    iov[bn].iov_len = batch_len[bn];
+                    mm[bn].msg_hdr.msg_name = &c->peer;
+                    mm[bn].msg_hdr.msg_namelen = c->peer_len;
+                    mm[bn].msg_hdr.msg_iov = &iov[bn];
+                    mm[bn].msg_hdr.msg_iovlen = 1;
+                }
+                do {
+                    sent = (int)sendmmsg(quic_listeners[li].fd, mm,
+                                         (unsigned)batch_n, 0);
+                } while (sent < 0 && errno == EINTR);
+                if (sent < 0) sent = 0;
+                for (bn = sent; bn < batch_n; bn++)
+                    quic_send_to(quic_listeners[li].fd, &c->peer,
+                                 c->peer_len, batch_pkt[bn], batch_len[bn]);
+            }
+        }
+#else
         for (n = 0; n < 8; n++) {
             int h3_pending = 0;
             int r;
             if (hs->recovery.sent_count + 2 >= QUIC_REC_MAX_SENT)
-                break; /* wait for ACKs before sending more tracked packets */
+                break;
             if (!quic_recovery_can_send(&hs->recovery, 1200))
-                break; /* congestion window full: wait for ACKs */
+                break;
             if (hs->h3 && !hs->h3_error) {
-                /* Only read more body from disk when the tx queue has room;
-                 * otherwise a flow-control-blocked stream would accumulate
-                 * queued bytes up to the tx cap. */
                 if (hs->tx_bytes < 32768) {
                     int pr = h3_conn_pump(hs->h3, 16384);
                     if (pr < 0) {
@@ -9514,20 +9590,12 @@ static void quic_hs_flush(int li, QuicUdpConn *c, QuicHs *hs) {
                          pkt, plen);
             quic_aa_on_sent(&c->aa, plen);
             hs->ack[2].ack_needed = 0;
-            if (hs->app_keys_ready) {
-                uint64_t now_u = now_us();
-                hs->app_tx_packets++;
-                if (hs->app_tx_packets >= QUIC_KEY_UPDATE_PACKET_INTERVAL &&
-                    hs->write_phase_acked && hs->done &&
-                    now_u - hs->app_last_update_us >= 1000000ull &&
-                    !hs->failed && !hs->h3_error)
-                    (void)quic_hs_advance_app_keys(hs);
-            }
             if (!hs->tx_head && !hs->dg_head && !hs->send_handshake_done &&
                 hs->tx[MF_QUIC_ENC_APPDATA].len == 0 && hs->ctrl.len == 0 &&
                 !h3_pending)
                 break;
         }
+#endif
     }
 }
 
