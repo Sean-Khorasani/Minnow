@@ -281,6 +281,67 @@ def main():
         for bp in (b_node, b_fcgi, b_ws):
             stop_proc(bp)
 
+    # Graceful shutdown: GOAWAY advertises the last accepted request stream
+    # (stream 0) on the control stream while the server drains on SIGTERM.
+    conf2 = ('workers 1\n'
+             'server {\n'
+             '    listen 127.0.0.1:%d\n'
+             '    root %s\n'
+             '    tls_cert %s\n'
+             '    tls_key %s\n'
+             '    quic_listen 127.0.0.1:%d\n'
+             '    quic_idle_timeout 10\n'
+             '}\n' % (TCP_PORT, root, CERT, KEY, UDP_PORT))
+    p2 = start_server(conf2)
+    try:
+        env = dict(os.environ)
+        env['LD_LIBRARY_PATH'] = (os.path.join(prefix, 'lib') + ':' +
+                                  env.get('LD_LIBRARY_PATH', ''))
+        cp = subprocess.Popen([client_bin, str(UDP_PORT), 'goaway'],
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              text=True, env=env)
+        ready = False
+        goaway_out = ''
+        deadline = time.time() + 20
+        try:
+            while time.time() < deadline:
+                line = cp.stdout.readline()
+                if not line:
+                    break
+                goaway_out += line
+                if line.strip() == 'H3C-READY':
+                    ready = True
+                    break
+            if ready:
+                p2.terminate()
+                try:
+                    rest, err = cp.communicate(timeout=15)
+                except subprocess.TimeoutExpired:
+                    cp.kill()
+                    rest, err = cp.communicate(timeout=5)
+                goaway_out += rest + err
+            else:
+                cp.kill()
+                rest, err = cp.communicate(timeout=5)
+                goaway_out += rest + err
+            p2.wait(timeout=8)
+        except Exception as ex:
+            goaway_out += '\nprobe exception: %r' % (ex,)
+            try:
+                cp.kill()
+            except Exception:
+                pass
+            try:
+                p2.kill()
+                p2.wait(timeout=3)
+            except Exception:
+                pass
+        check('h3-goaway-graceful-shutdown',
+              ready and 'H3C-PASS server-goaway-graceful' in goaway_out,
+              'ready=%r out=%s' % (ready, goaway_out[-500:]))
+    finally:
+        stop_proc(p2)
+
     print('http3 probe: %d passed, %d failed' % (len(PASS), len(FAIL)),
           flush=True)
     if FAIL:
