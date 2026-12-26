@@ -120,42 +120,149 @@ static const QStatic qpack_static[QPACK_STATIC_COUNT] = {
     { "x-frame-options", "sameorigin" },
 };
 
+/* Precomputed lookup data for the static table (generated from the table
+ * above): lengths avoid strlen in the hot encoder path and a small hash
+ * keeps name lookup O(1) instead of scanning all 99 entries per field. */
+static const uint8_t qpack_static_nlen[99] = {
+    10, 5, 3, 19, 14, 6, 4, 4, 17, 13, 13, 4, 8, 7, 10, 7, 7, 7, 7, 7, 7, 7, 7, 7,
+    7, 7, 7, 7, 7, 6, 6, 15, 13, 28, 28, 27, 13, 13, 13, 13, 13, 13, 16, 16, 12, 12, 12, 12,
+    12, 12, 12, 12, 12, 12, 12, 5, 25, 25, 25, 4, 4, 22, 16, 7, 7, 7, 7, 7, 7, 7, 7, 7,
+    15, 32, 32, 28, 28, 28, 28, 29, 30, 29, 29, 7, 13, 23, 10, 9, 9, 8, 6, 7, 6, 19, 25, 10,
+    15, 15, 15,
+};
+static const uint8_t qpack_static_vlen[99] = {
+    0, 1, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 7, 6, 3, 4, 7, 4, 3, 4, 5,
+    3, 3, 3, 3, 3, 3, 23, 17, 5, 13, 12, 1, 9, 15, 14, 8, 8, 24, 2, 4, 23, 22, 16, 33,
+    9, 10, 9, 8, 24, 10, 24, 8, 16, 35, 44, 15, 6, 7, 13, 3, 3, 3, 3, 3, 3, 3, 3, 3,
+    0, 5, 4, 1, 3, 18, 7, 14, 12, 3, 4, 5, 0, 53, 1, 0, 0, 0, 0, 8, 0, 1, 1, 0,
+    0, 4, 10,
+};
+static const int16_t qpack_same_next[99] = {
+    -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, 16, 17, 18, 19, 20, 21, -1, 23, -1,
+    25, 26, 27, 28, 63, 30, -1, -1, -1, 34, 75, -1, 37, 38, 39, 40, 41, -1, 43, -1, 45, 46, 47, 48,
+    49, 50, 51, 52, 53, 54, -1, -1, 57, 58, -1, 60, -1, -1, -1, 64, 65, 66, 67, 68, 69, 70, 71, -1,
+    -1, 74, -1, -1, 77, 78, -1, -1, -1, 82, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    -1, 98, -1,
+};
+typedef struct {
+    const char *name;
+    uint8_t len;
+    uint8_t first;
+} QPackUniqueName;
+static const QPackUniqueName qpack_unique_names[52] = {
+    { ":authority", 10, 0 },
+    { ":path", 5, 1 },
+    { "age", 3, 2 },
+    { "content-disposition", 19, 3 },
+    { "content-length", 14, 4 },
+    { "cookie", 6, 5 },
+    { "date", 4, 6 },
+    { "etag", 4, 7 },
+    { "if-modified-since", 17, 8 },
+    { "if-none-match", 13, 9 },
+    { "last-modified", 13, 10 },
+    { "link", 4, 11 },
+    { "location", 8, 12 },
+    { "referer", 7, 13 },
+    { "set-cookie", 10, 14 },
+    { ":method", 7, 15 },
+    { ":scheme", 7, 22 },
+    { ":status", 7, 24 },
+    { "accept", 6, 29 },
+    { "accept-encoding", 15, 31 },
+    { "accept-ranges", 13, 32 },
+    { "access-control-allow-headers", 28, 33 },
+    { "access-control-allow-origin", 27, 35 },
+    { "cache-control", 13, 36 },
+    { "content-encoding", 16, 42 },
+    { "content-type", 12, 44 },
+    { "range", 5, 55 },
+    { "strict-transport-security", 25, 56 },
+    { "vary", 4, 59 },
+    { "x-content-type-options", 22, 61 },
+    { "x-xss-protection", 16, 62 },
+    { "accept-language", 15, 72 },
+    { "access-control-allow-credentials", 32, 73 },
+    { "access-control-allow-methods", 28, 76 },
+    { "access-control-expose-headers", 29, 79 },
+    { "access-control-request-headers", 30, 80 },
+    { "access-control-request-method", 29, 81 },
+    { "alt-svc", 7, 83 },
+    { "authorization", 13, 84 },
+    { "content-security-policy", 23, 85 },
+    { "early-data", 10, 86 },
+    { "expect-ct", 9, 87 },
+    { "forwarded", 9, 88 },
+    { "if-range", 8, 89 },
+    { "origin", 6, 90 },
+    { "purpose", 7, 91 },
+    { "server", 6, 92 },
+    { "timing-allow-origin", 19, 93 },
+    { "upgrade-insecure-requests", 25, 94 },
+    { "user-agent", 10, 95 },
+    { "x-forwarded-for", 15, 96 },
+    { "x-frame-options", 15, 97 },
+};
+static const int16_t qpack_unique_next[52] = {
+    -1, -1, -1, 47, -1, -1, -1, 21, 34, -1, -1, -1, -1, 20, -1, 24, -1, -1, -1, -1, -1, -1, -1, -1,
+    50, -1, 46, -1, -1, -1, 51, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    -1, -1, -1, -1,
+};
+static const int16_t qpack_name_buckets[256] = {
+    -1, 45, -1, 37, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, 31, -1,
+    -1, -1, -1, -1, -1, 4, -1, -1, -1, 27, -1, -1, -1, -1, -1, 36, -1, 18, -1, -1, -1, -1, 1, -1,
+    -1, -1, -1, -1, -1, -1, -1, -1, 14, -1, -1, -1, -1, -1, 43, -1, -1, -1, -1, -1, -1, 28, -1, -1,
+    30, -1, -1, 40, -1, -1, -1, 44, -1, -1, -1, -1, -1, -1, -1, -1, -1, 6, -1, -1, 3, -1, -1, -1,
+    -1, -1, -1, -1, -1, -1, 13, -1, -1, 11, 16, 10, -1, -1, -1, -1, 41, -1, -1, -1, -1, -1, -1, 9,
+    -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, 48, -1, -1, 15, -1, -1, -1, 32, -1, -1, -1,
+    35, -1, -1, -1, -1, 25, -1, -1, -1, 19, -1, -1, 2, -1, -1, -1, -1, -1, -1, -1, -1, -1, 12, -1,
+    -1, 8, -1, 42, 33, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, 38, 5,
+    7, -1, -1, -1, -1, -1, -1, -1, -1, 29, -1, -1, -1, 23, -1, -1, -1, -1, 26, -1, -1, -1, -1, 17,
+    -1, -1, -1, -1, 39, -1, 0, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, 22, -1, 49, -1,
+    -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+};
 const char *qpack_static_name(size_t index, size_t *len) {
     if (index >= QPACK_STATIC_COUNT) return NULL;
-    if (len) *len = strlen(qpack_static[index].name);
+    if (len) *len = qpack_static_nlen[index];
     return qpack_static[index].name;
 }
 
 const char *qpack_static_value(size_t index, size_t *len) {
     if (index >= QPACK_STATIC_COUNT) return NULL;
-    if (len) *len = strlen(qpack_static[index].value);
+    if (len) *len = qpack_static_vlen[index];
     return qpack_static[index].value;
 }
 
-int qpack_static_find(const char *name, size_t name_len,
-                      const char *value, size_t value_len) {
+int qpack_static_find_name(const char *name, size_t name_len) {
+    uint32_t h = 2166136261u;
     size_t i;
+    int16_t id;
     if (!name && name_len) return -1;
-    if (!value && value_len) return -1;
-    for (i = 0; i < QPACK_STATIC_COUNT; i++) {
-        size_t nl = strlen(qpack_static[i].name);
-        size_t vl = strlen(qpack_static[i].value);
-        if (nl == name_len && vl == value_len &&
-            (name_len == 0 || memcmp(qpack_static[i].name, name, name_len) == 0) &&
-            (value_len == 0 || memcmp(qpack_static[i].value, value, value_len) == 0))
-            return (int)i;
+    for (i = 0; i < name_len; i++)
+        h = (h ^ (uint8_t)name[i]) * 16777619u;
+    id = qpack_name_buckets[h & 255u];
+    while (id >= 0) {
+        const QPackUniqueName *u = &qpack_unique_names[id];
+        if (u->len == name_len &&
+            (name_len == 0 || memcmp(u->name, name, name_len) == 0))
+            return u->first;
+        id = qpack_unique_next[id];
     }
     return -1;
 }
 
-int qpack_static_find_name(const char *name, size_t name_len) {
-    size_t i;
+int qpack_static_find(const char *name, size_t name_len,
+                      const char *value, size_t value_len) {
+    int idx;
     if (!name && name_len) return -1;
-    for (i = 0; i < QPACK_STATIC_COUNT; i++) {
-        size_t nl = strlen(qpack_static[i].name);
-        if (nl == name_len &&
-            (name_len == 0 || memcmp(qpack_static[i].name, name, name_len) == 0))
-            return (int)i;
+    if (!value && value_len) return -1;
+    idx = qpack_static_find_name(name, name_len);
+    while (idx >= 0) {
+        if (qpack_static_vlen[idx] == value_len &&
+            (value_len == 0 ||
+             memcmp(qpack_static[idx].value, value, value_len) == 0))
+            return idx;
+        idx = qpack_same_next[idx];
     }
     return -1;
 }
@@ -997,7 +1104,9 @@ static int qp_enc_find_exact(const QpackEncoder *enc,
 int qpack_encode_section_stream(QpackEncoder *enc, uint64_t stream_id,
                                 Buffer *out, const HpackField *fields,
                                 size_t count, int use_huffman) {
-    QpackAction *acts;
+    QpackAction acts_stack[32];
+    uint64_t refs_stack[32];
+    QpackAction *acts = NULL;
     uint64_t *curr_refs = NULL;
     size_t curr_nrefs = 0;
     size_t i, max_entries;
@@ -1008,12 +1117,27 @@ int qpack_encode_section_stream(QpackEncoder *enc, uint64_t stream_id,
                stream_id != QPACK_NO_STREAM;
     dyn_ok = track_ok && enc->capacity >= 32;
     block_ok = track_ok && qp_enc_can_block(enc, stream_id);
-    acts = count ? calloc(count, sizeof(*acts)) : NULL;
-    if (count && !acts) return -1;
-    if (dyn_ok && count) {
-        curr_refs = malloc(count * sizeof(*curr_refs));
-        if (!curr_refs) { free(acts); return -1; }
+    if (count) {
+        if (count <= 32) acts = acts_stack;
+        else {
+            acts = calloc(count, sizeof(*acts));
+            if (!acts) return -1;
+        }
     }
+    if (dyn_ok && count) {
+        if (count <= 32) curr_refs = refs_stack;
+        else {
+            curr_refs = malloc(count * sizeof(*curr_refs));
+            if (!curr_refs) {
+                if (acts != acts_stack) free(acts);
+                return -1;
+            }
+        }
+    }
+#define QP_FREE_ENC_TMP() do { \
+        if (curr_refs && curr_refs != refs_stack) free(curr_refs); \
+        if (acts && acts != acts_stack) free(acts); \
+    } while (0)
     for (i = 0; i < count; i++) {
         const HpackField *f = &fields[i];
         size_t nl = f->name ? f->name_len : 0;
@@ -1044,8 +1168,7 @@ int qpack_encode_section_stream(QpackEncoder *enc, uint64_t stream_id,
                                         use_huffman, curr_refs, curr_nrefs,
                                         &abs_idx);
                 if (ins < 0) {
-                    free(curr_refs);
-                    free(acts);
+                    QP_FREE_ENC_TMP();
                     return -1;
                 }
                 if (ins > 0 &&
@@ -1068,7 +1191,7 @@ int qpack_encode_section_stream(QpackEncoder *enc, uint64_t stream_id,
     if (req_ic > 0) {
         max_entries = (size_t)(enc->max_capacity / 32);
         if (max_entries == 0) {
-            free(curr_refs); free(acts);
+            QP_FREE_ENC_TMP();
             enc->failed = 1;
             return -1;
         }
@@ -1076,13 +1199,13 @@ int qpack_encode_section_stream(QpackEncoder *enc, uint64_t stream_id,
             uint64_t full_range = (uint64_t)max_entries * 2;
             if (qp_append_int(out, 0, 8, (req_ic % full_range) + 1) != 0 ||
                 qp_append_int(out, 0, 7, 0) != 0) {
-                free(curr_refs); free(acts);
+                QP_FREE_ENC_TMP();
                 return -1;
             }
         }
     } else if (qp_append_int(out, 0, 8, 0) != 0 ||
                qp_append_int(out, 0, 7, 0) != 0) {
-        free(curr_refs); free(acts);
+        QP_FREE_ENC_TMP();
         return -1;
     }
     for (i = 0; i < count; i++) {
@@ -1122,23 +1245,22 @@ int qpack_encode_section_stream(QpackEncoder *enc, uint64_t stream_id,
         }
         }
         if (r != 0) {
-            free(curr_refs); free(acts);
+            QP_FREE_ENC_TMP();
             return -1;
         }
     }
     if (curr_nrefs > 0) {
         if (!qp_enc_add_pending(enc, stream_id, req_ic, curr_refs,
                                 curr_nrefs)) {
-            free(curr_refs); free(acts);
+            QP_FREE_ENC_TMP();
             enc->failed = 1;
             return -1;
         }
     }
-    free(curr_refs);
-    free(acts);
+    QP_FREE_ENC_TMP();
+#undef QP_FREE_ENC_TMP
     return 0;
 }
-
 int qpack_encode_section(QpackEncoder *enc, Buffer *out,
                          const HpackField *fields, size_t count,
                          int use_huffman) {
