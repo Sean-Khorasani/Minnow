@@ -302,6 +302,8 @@ typedef struct {
     int wt_sig_done;
     int wt_session_active;
     int wt_fin_notified;
+    int wt_accounted;         /* incoming WT stream already counted */
+    int outgoing;             /* server-initiated WebTransport stream */
     uint64_t wt_session;
     int has_content_length;
     uint64_t content_length;
@@ -317,6 +319,18 @@ typedef struct {
     uint64_t resp_body_len;
 } H3Stream;
 
+/* WebTransport session state (draft-ietf-webtrans-http3-17): peer-granted
+ * limits govern server-initiated streams/data (tx_*), local SETTINGS limits
+ * govern client-initiated streams/data (rx_*). Capsules update tx_* limits. */
+typedef struct {
+    uint64_t id;
+    int active;
+    uint64_t tx_max_bidi, tx_max_uni, tx_max_data;
+    uint64_t tx_bidi, tx_uni, tx_data;
+    uint64_t rx_max_bidi, rx_max_uni, rx_max_data;
+    uint64_t rx_bidi, rx_uni, rx_data;
+} H3WtSession;
+
 struct H3Conn {
     H3Callbacks cb;
     H3Settings local;
@@ -329,13 +343,20 @@ struct H3Conn {
     uint64_t ctrl_id;
     uint64_t qenc_id;
     uint64_t qdec_id;
+    int goaway_sent;
+    uint64_t goaway_last_id;
+    uint64_t max_req_stream_id;
+    int peer_goaway;
+    uint64_t peer_goaway_last_id;
     int seen_client_control;
     int seen_client_qenc;
     int seen_client_qdec;
     int has_max_push_id;
     uint64_t max_push_id;
-    struct { uint64_t id; int active; } wt_sessions[8];
+    H3WtSession wt_sessions[8];
     size_t wt_session_count;
+    uint64_t next_wt_bidi_id;
+    uint64_t next_wt_uni_id;
     H3Stream streams[H3_MAX_STREAMS];
 };
 
@@ -375,6 +396,8 @@ H3Conn *h3_conn_new(const H3Callbacks *cb, const H3Settings *local_settings) {
     h3_settings_defaults(&h3->peer);
     qpack_decoder_init(&h3->qdec, (size_t)h3->local.qpack_max_table_capacity);
     qpack_encoder_init(&h3->qenc);
+    h3->next_wt_bidi_id = 1;
+    h3->next_wt_uni_id = 15; /* 3,7,11 are server control/QPACK streams */
     return h3;
 }
 
@@ -619,18 +642,33 @@ static int h3_wt_session_active(const H3Conn *h3, uint64_t id) {
     return i >= 0 && h3->wt_sessions[i].active;
 }
 
+static H3WtSession *h3_wt_session_ptr(H3Conn *h3, uint64_t id) {
+    int i = h3_wt_find_session(h3, id);
+    return i >= 0 ? &h3->wt_sessions[i] : NULL;
+}
+
 static int h3_wt_register_session(H3Conn *h3, uint64_t id) {
+    H3WtSession *ws;
     int i = h3_wt_find_session(h3, id);
     if (i >= 0) {
-        h3->wt_sessions[i].active = 1;
-        return 0;
+        ws = &h3->wt_sessions[i];
+    } else {
+        if (h3->wt_session_count >=
+            sizeof(h3->wt_sessions) / sizeof(h3->wt_sessions[0]))
+            return -1;
+        ws = &h3->wt_sessions[h3->wt_session_count++];
     }
-    if (h3->wt_session_count >=
-        sizeof(h3->wt_sessions) / sizeof(h3->wt_sessions[0]))
-        return -1;
-    h3->wt_sessions[h3->wt_session_count].id = id;
-    h3->wt_sessions[h3->wt_session_count].active = 1;
-    h3->wt_session_count++;
+    memset(ws, 0, sizeof(*ws));
+    ws->id = id;
+    ws->active = 1;
+    if (h3->peer_settings_received) {
+        ws->tx_max_bidi = h3->peer.wt_initial_max_streams_bidi;
+        ws->tx_max_uni = h3->peer.wt_initial_max_streams_uni;
+        ws->tx_max_data = h3->peer.wt_initial_max_data;
+    }
+    ws->rx_max_bidi = h3->local.wt_initial_max_streams_bidi;
+    ws->rx_max_uni = h3->local.wt_initial_max_streams_uni;
+    ws->rx_max_data = h3->local.wt_initial_max_data;
     return 0;
 }
 
@@ -1211,9 +1249,27 @@ static uint64_t h3_feed_capsules(H3Conn *h3, H3Stream *st,
                    type == H3_WT_STREAMS_BLOCKED_UNI) {
             uint64_t v = 0;
             size_t vc = 0;
-            if (h3_varint_decode(val, (size_t)clen, &v, &vc) != 0 ||
+            H3WtSession *ws;
+            if (clen == 0 ||
+                h3_varint_decode(val, (size_t)clen, &v, &vc) != 0 ||
                 vc != (size_t)clen)
                 return H3_ERR_MESSAGE_ERROR;
+            ws = h3_wt_session_ptr(h3, st->wt_session);
+            if (!ws || !ws->active) return H3_ERR_MESSAGE_ERROR;
+            if (type == H3_WT_MAX_DATA) {
+                if (v < ws->tx_max_data)
+                    return H3_ERR_WT_FLOW_CONTROL_ERROR;
+                ws->tx_max_data = v;
+            } else if (type == H3_WT_MAX_STREAMS_BIDI) {
+                if (v < ws->tx_max_bidi)
+                    return H3_ERR_WT_FLOW_CONTROL_ERROR;
+                ws->tx_max_bidi = v;
+            } else if (type == H3_WT_MAX_STREAMS_UNI) {
+                if (v < ws->tx_max_uni)
+                    return H3_ERR_WT_FLOW_CONTROL_ERROR;
+                ws->tx_max_uni = v;
+            }
+            /* *BLOCKED capsules are validated above and informational only. */
         } else if (type == 0x00) {
             /* DATAGRAM capsule: payload is the associated HTTP Datagram. */
             if (st->wt_active && h3->cb.wt_datagram)
@@ -1256,6 +1312,20 @@ static uint64_t h3_process_wt_stream(H3Conn *h3, H3Stream *st) {
         if (sid & 3u) return H3_ERR_ID_ERROR;
         st->wt_session_active = h3_wt_session_active(h3, sid) ? 1 : 0;
         if (!st->wt_session_active) st->kind = H3_KIND_IGNORE;
+        if (st->wt_session_active && !st->wt_accounted) {
+            H3WtSession *ws = h3_wt_session_ptr(h3, sid);
+            st->wt_accounted = 1;
+            if (!ws) return H3_ERR_ID_ERROR;
+            if (st->is_uni) {
+                if (ws->rx_uni >= ws->rx_max_uni)
+                    return H3_ERR_WT_FLOW_CONTROL_ERROR;
+                ws->rx_uni++;
+            } else {
+                if (ws->rx_bidi >= ws->rx_max_bidi)
+                    return H3_ERR_WT_FLOW_CONTROL_ERROR;
+                ws->rx_bidi++;
+            }
+        }
     }
     if (st->kind == H3_KIND_IGNORE) {
         h3_stream_consume(st, st->in.len);
@@ -1266,6 +1336,12 @@ static uint64_t h3_process_wt_stream(H3Conn *h3, H3Stream *st) {
     }
     if (st->in.len) {
         size_t len = st->in.len;
+        H3WtSession *ws = h3_wt_session_ptr(h3, st->wt_session);
+        if (!ws || !ws->active) return H3_ERR_WT_SESSION_GONE;
+        if (ws->rx_data > ws->rx_max_data ||
+            len > ws->rx_max_data - ws->rx_data)
+            return H3_ERR_WT_FLOW_CONTROL_ERROR;
+        ws->rx_data += len;
         if (h3->cb.wt_stream)
             h3->cb.wt_stream(h3->cb.arg, st->wt_session, st->id,
                              st->is_uni, (const uint8_t *)st->in.data,
@@ -1278,7 +1354,7 @@ static uint64_t h3_process_wt_stream(H3Conn *h3, H3Stream *st) {
             h3->cb.wt_stream(h3->cb.arg, st->wt_session, st->id,
                              st->is_uni, NULL, 0, 1);
         st->wt_fin_notified = 1;
-        st->finished = 1;
+        if (!st->outgoing) st->finished = 1;
     }
     return 0;
 }
@@ -1290,6 +1366,13 @@ static uint64_t h3_process_request(H3Conn *h3, H3Stream *st) {
     }
     if (st->kind == H3_KIND_WT_BIDI)
         return h3_process_wt_stream(h3, st);
+    /* After GOAWAY, streams above the advertised last stream ID must not be
+     * processed as new requests (RFC 9114 §5.2). */
+    if (h3->goaway_sent && !st->is_uni && st->id > h3->goaway_last_id) {
+        if (st->in.len) h3_stream_consume(st, st->in.len);
+        st->req_served = 1;
+        return 0;
+    }
     /* Client-initiated bidi streams that begin with the WT_STREAM signal
      * (0x41) carry a WebTransport session ID and raw payload; all others are
      * HTTP/3 request streams. */
@@ -1354,6 +1437,8 @@ static uint64_t h3_process_request(H3Conn *h3, H3Stream *st) {
                 uint64_t rc = h3_decode_request_headers(h3, st, f.payload,
                                                         f.payload_len);
                 if (rc) return rc;
+                if (st->id > h3->max_req_stream_id)
+                    h3->max_req_stream_id = st->id;
                 if (st->is_connect) {
                     if (st->is_wt_connect && !h3->peer_settings_received) {
                         st->wt_wait_settings = 1;
@@ -1480,6 +1565,10 @@ static uint64_t h3_process_control(H3Conn *h3, H3Stream *st) {
                 if (h3_varint_decode(f.payload, f.payload_len, &id, &ct) != 0 ||
                     ct != f.payload_len)
                     return H3_ERR_FRAME_ERROR;
+                if (h3->peer_goaway && id > h3->peer_goaway_last_id)
+                    return H3_ERR_ID_ERROR;
+                h3->peer_goaway = 1;
+                h3->peer_goaway_last_id = id;
             }
             break;
         case H3_FRAME_MAX_PUSH_ID:
@@ -1589,8 +1678,13 @@ uint64_t h3_conn_on_stream(H3Conn *h3, uint64_t stream_id, uint64_t offset,
     if (!data && len) return h3_fail(h3, H3_ERR_INTERNAL_ERROR);
     if (offset > UINT64_MAX - len)
         return h3_fail(h3, H3_ERR_GENERAL_PROTOCOL_ERROR);
-    /* Server-initiated stream IDs (odd) must never arrive from the peer. */
-    if (stream_id & 1) return h3_fail(h3, H3_ERR_STREAM_CREATION_ERROR);
+    /* Server-initiated stream IDs (odd) must never arrive from the peer,
+     * except client responses on a locally opened bidirectional WT stream. */
+    if (stream_id & 1) {
+        H3Stream *ex = h3_find_stream(h3, stream_id);
+        if (!ex || ex->is_uni || !ex->outgoing)
+            return h3_fail(h3, H3_ERR_STREAM_CREATION_ERROR);
+    }
     is_uni = (stream_id & 2) != 0;
     st = h3_get_stream(h3, stream_id, is_uni);
     if (!st) return h3_fail(h3, H3_ERR_EXCESSIVE_LOAD);
@@ -1717,6 +1811,62 @@ const H3Settings *h3_conn_local_settings(const H3Conn *h3) {
     return h3 ? &h3->local : NULL;
 }
 
+uint64_t h3_conn_send_goaway(H3Conn *h3, uint64_t last_stream_id) {
+    Buffer out = {0}, payload = {0};
+    uint8_t idbuf[16];
+    int n;
+    uint64_t rc;
+    if (!h3) return H3_ERR_INTERNAL_ERROR;
+    if (h3->error) return h3->error;
+    if (!h3->started || !h3->ctrl_id)
+        return h3_fail(h3, H3_ERR_INTERNAL_ERROR);
+    if (h3->goaway_sent) return 0;
+    /* Client-initiated bidirectional stream IDs are divisible by 4. */
+    last_stream_id &= ~3ull;
+    n = h3_varint_encode(idbuf, sizeof(idbuf), last_stream_id);
+    if (n <= 0) return h3_fail(h3, H3_ERR_INTERNAL_ERROR);
+    if (buffer_append(&payload, idbuf, (size_t)n) != 0 ||
+        h3_frame_encode(&out, H3_FRAME_GOAWAY,
+                        (const uint8_t *)payload.data, payload.len) != 0) {
+        buffer_free(&payload);
+        buffer_free(&out);
+        return h3_fail(h3, H3_ERR_INTERNAL_ERROR);
+    }
+    buffer_free(&payload);
+    rc = h3_send(h3, h3->ctrl_id, (const uint8_t *)out.data, out.len, 0);
+    buffer_free(&out);
+    if (rc) return rc;
+    h3->goaway_sent = 1;
+    h3->goaway_last_id = last_stream_id;
+    return 0;
+}
+
+int h3_conn_goaway_sent(const H3Conn *h3) {
+    return h3 ? h3->goaway_sent : 0;
+}
+
+uint64_t h3_conn_goaway_last_stream(const H3Conn *h3) {
+    return h3 ? h3->goaway_last_id : 0;
+}
+
+uint64_t h3_conn_last_request_stream(const H3Conn *h3) {
+    return h3 ? h3->max_req_stream_id : 0;
+}
+
+int h3_conn_peer_goaway(const H3Conn *h3) {
+    return h3 ? h3->peer_goaway : 0;
+}
+
+size_t h3_conn_active_requests(const H3Conn *h3) {
+    size_t i, n = 0;
+    if (!h3) return 0;
+    for (i = 0; i < H3_MAX_STREAMS; i++) {
+        const H3Stream *st = &h3->streams[i];
+        if (st->in_use && !st->is_uni && !st->finished) n++;
+    }
+    return n;
+}
+
 uint64_t h3_conn_control_stream_id(const H3Conn *h3) {
     return h3 ? h3->ctrl_id : 0;
 }
@@ -1759,6 +1909,97 @@ int h3_conn_send_raw(H3Conn *h3, uint64_t stream_id,
                      const uint8_t *data, size_t len, int fin) {
     if (!h3 || (!data && len)) return -1;
     return h3_send(h3, stream_id, data, len, fin) == 0 ? 0 : -1;
+}
+
+uint64_t h3_conn_wt_open_stream(H3Conn *h3, uint64_t session_id, int is_uni) {
+    H3WtSession *ws;
+    H3Stream *st;
+    uint64_t id;
+    uint8_t prefix[24];
+    int n = 0, nt, ns;
+    if (!h3 || !h3->started || h3->error) return 0;
+    ws = h3_wt_session_ptr(h3, session_id);
+    if (!ws || !ws->active) return 0;
+    if (is_uni) {
+        if (ws->tx_uni >= ws->tx_max_uni) return 0;
+        id = h3->next_wt_uni_id;
+        if (id < 15 || (id & 3u) != 3u) id = 15;
+    } else {
+        if (ws->tx_bidi >= ws->tx_max_bidi) return 0;
+        id = h3->next_wt_bidi_id;
+        if ((id & 3u) != 1u) id = 1;
+    }
+    while (h3_find_stream(h3, id)) id += 4;
+    st = h3_get_stream(h3, id, is_uni);
+    if (!st) return 0;
+    st->kind = is_uni ? H3_KIND_WT_UNI : H3_KIND_WT_BIDI;
+    st->wt_session = session_id;
+    st->wt_session_active = 1;
+    st->wt_sig_done = 1;
+    st->wt_accounted = 1;
+    st->outgoing = 1;
+    nt = h3_varint_encode(prefix, sizeof(prefix),
+                          is_uni ? H3_STREAM_WEBTRANSPORT
+                                 : H3_WT_STREAM_SIGNAL);
+    if (nt <= 0) { st->finished = 1; return 0; }
+    n = nt;
+    ns = h3_varint_encode(prefix + n, sizeof(prefix) - (size_t)n, session_id);
+    if (ns <= 0) { st->finished = 1; return 0; }
+    n += ns;
+    if (h3_send(h3, id, prefix, (size_t)n, 0) != 0) {
+        st->finished = 1;
+        return 0;
+    }
+    if (is_uni) {
+        ws->tx_uni++;
+        h3->next_wt_uni_id = id + 4;
+    } else {
+        ws->tx_bidi++;
+        h3->next_wt_bidi_id = id + 4;
+    }
+    return id;
+}
+
+int h3_conn_wt_send_stream(H3Conn *h3, uint64_t stream_id,
+                           const uint8_t *data, size_t len, int fin) {
+    H3Stream *st;
+    H3WtSession *ws;
+    uint64_t rc;
+    if (!h3 || (!data && len) || h3->error) return -1;
+    st = h3_find_stream(h3, stream_id);
+    if (!st || !st->in_use || st->finished || !st->wt_session_active ||
+        (st->kind != H3_KIND_WT_BIDI && st->kind != H3_KIND_WT_UNI))
+        return -1;
+    if (st->is_uni && !st->outgoing) return -1;
+    ws = h3_wt_session_ptr(h3, st->wt_session);
+    if (!ws || !ws->active) return -1;
+    if (len) {
+        if (ws->tx_data > ws->tx_max_data ||
+            len > ws->tx_max_data - ws->tx_data)
+            return -1;
+        ws->tx_data += len;
+    }
+    rc = h3_send(h3, stream_id, data, len, fin);
+    if (rc) {
+        if (len) ws->tx_data -= len;
+        return -1;
+    }
+    if (fin) st->finished = 1;
+    return 0;
+}
+
+int h3_conn_wt_session_limits(const H3Conn *h3, uint64_t session_id,
+                              uint64_t *max_data, uint64_t *max_bidi,
+                              uint64_t *max_uni, uint64_t *used_data) {
+    int i;
+    if (!h3) return -1;
+    i = h3_wt_find_session(h3, session_id);
+    if (i < 0) return -1;
+    if (max_data) *max_data = h3->wt_sessions[i].tx_max_data;
+    if (max_bidi) *max_bidi = h3->wt_sessions[i].tx_max_bidi;
+    if (max_uni) *max_uni = h3->wt_sessions[i].tx_max_uni;
+    if (used_data) *used_data = h3->wt_sessions[i].tx_data;
+    return h3->wt_sessions[i].active ? 0 : -1;
 }
 
 /* ---------- asynchronous / incremental responses ---------- */
