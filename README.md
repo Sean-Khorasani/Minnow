@@ -577,38 +577,40 @@ worker-scaling data and limitations are in [`BENCHMARKS.md`](BENCHMARKS.md).
 
 | Scenario | Minnow | nginx 1.24.0 | Caddy 2.11.9 |
 |---|---:|---:|---:|
-| Static 1 KiB keep-alive, c=1 | 33,121 req/s | 31,388 req/s (Minnow 1.06x) | 13,547 req/s (2.44x) |
-| Static 1 KiB keep-alive, c=20 | 368,295 req/s | 171,310 req/s (2.15x) | 114,970 req/s (3.20x) |
-| Static 1 KiB keep-alive, c=100 | 349,196 req/s | 200,257 req/s (1.74x) | 136,159 req/s (2.56x) |
-| Connection churn, c=20 | 56,331 req/s | 45,151 req/s (1.25x) | 43,842 req/s (1.28x) |
-| 64 KiB cached, c=20 | 126,436 req/s | 118,783 req/s (1.06x) | 65,079 req/s (1.94x) |
-| 1 MiB streamed, c=8 (`ab`) | 9,496 req/s | 9,503 req/s (1.00x) | 7,332 req/s (1.30x) |
-| 404 / 206 range / 304, c=20 | 235,611 / 242,486 / 226,081 req/s | 165,220 / 167,658 / 160,382 req/s | 113,569 / 109,760 / 101,250 req/s |
+| Static 1 KiB keep-alive, c=1 | 31,566 req/s | 30,699 req/s (Minnow 1.03x) | 14,174 req/s (2.23x) |
+| Static 1 KiB keep-alive, c=20 | 359,720 req/s | 172,686 req/s (2.08x) | 110,860 req/s (3.24x) |
+| Static 1 KiB keep-alive, c=100 | 337,445 req/s | 207,015 req/s (1.63x) | 131,495 req/s (2.57x) |
+| Connection churn, c=20 | 55,517 req/s | 45,421 req/s (1.22x) | 41,846 req/s (1.33x) |
+| 64 KiB cached, c=20 | 123,141 req/s | 111,172 req/s (1.11x) | 62,802 req/s (1.96x) |
+| 1 MiB streamed, 4×c8 (`ab`, non-client-bound) | 25,257 req/s | 21,682 req/s (1.16x) | 7,882 req/s (3.20x) |
+| 404 / 206 range / 304, c=20 | 234,706 / 243,771 / 227,327 req/s | 175,123 / 155,743 / 143,749 req/s | 130,511 / 108,852 / 103,091 req/s |
 
-On a multi-threaded `wrk -t4 -c8 -d2s` 1 MiB comparison (where a single `ab`
-client is no longer the bottleneck), Minnow measured 26,394 req/s versus
-nginx 23,881 req/s (1.11x).
+A single-client `ab -c8` 1 MiB probe is CPU-bound in the load generator
+(9,191–9,689 req/s range across servers) and is treated as a diagnostic;
+the table uses four concurrent `ab -c8` clients. A multi-threaded
+`wrk -t4 -c8 -d2s` 1 MiB comparison measured 26,151 req/s versus nginx
+23,021 req/s (1.14x).
 
 Additional Minnow measurements:
 
 | Scenario | Result |
 |---|---:|
-| Static 1 KiB keep-alive, c=200 / c=100 | 311,510 / 371,909 req/s |
-| API gateway auth + response transform, c=20 | 317,259 req/s |
-| API gateway HMAC signing, c=20 | 142,232 req/s |
-| TLS 1.3 keep-alive, c=20 (`ab` OpenSSL client) | 107,635 req/s |
-| Dynamic gzip / gzip sidecar, c=20 | 195,542 / 259,785 req/s |
-| HTTP/2 cleartext / TLS, 1 KiB, c=20 (`h2load`) | 289,589 / 246,966 req/s |
-| HTTP/2 cleartext / TLS, 1 MiB, c=8 (`h2load`) | 5,685 / 2,018 req/s |
-| HTTP/2 TLS vs nginx HTTP/2 TLS (`h2load`, 1 KiB / 64 KiB / 1 MiB) | 1.83x / 1.38x / 1.24x |
-| HTTP/3 single connection, 1 KiB / 64 KiB / 1 MiB | 67,878 / 12,178 / 833 req/s (763.0 / 833.3 MiB/s at 64 KiB / 1 MiB) |
-| HTTP/3 four workers, 8 connections, 1 KiB / 64 KiB / 1 MiB | 184,011 / 20,075 / 1,445 req/s (1,257.8 / 1,445.9 MiB/s at 64 KiB / 1 MiB) |
-| HTTP/3 vs Caddy (1 KiB / 64 KiB / 1 MiB, single connection) | 2.04x / 1.44x / 1.20x |
-| HTTP/3 vs Caddy (four workers, 8 connections) | 4.06x / 1.29x / 1.39x |
-| Compression sidecar `.br` vs dynamic gzip (64 KiB) | 265,491 vs 177,544 req/s (1.50x) |
-| wrk closed-loop, static 1 KiB c=20 | 305,694 req/s; p50 30 µs, p99 168 µs |
+| Static 1 KiB keep-alive, c=200 / c=100 | 321,561 / 361,511 req/s |
+| API gateway auth + response transform, c=20 | 293,657 req/s |
+| API gateway HMAC signing, c=20 | 140,360 req/s |
+| TLS 1.3 keep-alive, c=20 (`ab` OpenSSL client) | 107,181 req/s |
+| Dynamic gzip / gzip sidecar, c=20 | 194,099 / 251,678 req/s |
+| HTTP/2 cleartext / TLS, 1 KiB, c=20 (`h2load`) | 282,172 / 237,658 req/s |
+| HTTP/2 cleartext / TLS, 1 MiB, c=8 (`h2load`) | 5,402 / 1,976 req/s |
+| HTTP/2 TLS vs nginx HTTP/2 TLS (`h2load`, 1 KiB / 64 KiB / 1 MiB) | 1.81x / 1.37x / 1.29x |
+| HTTP/3 single connection, 1 KiB / 64 KiB / 1 MiB | 63,203 / 11,218 / 780 req/s (702.9 / 780.0 MiB/s at 64 KiB / 1 MiB) |
+| HTTP/3 four workers, 8 connections, 1 KiB / 64 KiB / 1 MiB | 147,718 / 22,425 / 1,566 req/s (1,405.0 / 1,566.6 MiB/s at 64 KiB / 1 MiB) |
+| HTTP/3 vs Caddy (1 KiB / 64 KiB / 1 MiB, single connection) | 1.96x / 1.31x / 1.14x |
+| HTTP/3 vs Caddy (four workers, 8 connections) | 3.20x / 1.44x / 1.51x |
+| Compression sidecar `.br` vs dynamic gzip (64 KiB) | 252,080 vs 170,753 req/s (1.48x) |
+| wrk closed-loop, static 1 KiB c=20 | 298,458 req/s; p50 33 µs, p99 236 µs |
 | Binary size (LTO stripped OpenSSL 4.1.1 zlib release) | 477,424 B |
-| Idle RSS (full TLS/QUIC configuration) | 9,696 KiB |
+| Idle RSS (full TLS/QUIC configuration) | 9,800 KiB |
 
 `wrk` and `ab` are closed-loop load generators; tail numbers are observed
 percentiles, not coordinated-omission-corrected latency. Results vary with
@@ -642,7 +644,8 @@ release/
 ```
 
 - The mbedTLS variant is a fully static ELF executable with no shared-library
-  dependencies; OpenSSL variants use the system or installed OpenSSL shared
+  dependencies; it resolves local user/group names from `/etc/passwd` and
+  `/etc/group`. OpenSSL variants use the system or installed OpenSSL shared
   libraries discovered on the host.
 - Each example bundle includes its own `minnow` binary, preconfigured
   `minnow.conf`, `start.sh`, `stop.sh`, README and required application files.
