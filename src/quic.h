@@ -14,6 +14,10 @@
 
 #define QUIC_VERSION_V1 0x00000001u
 
+/* RFC 9000 §20.1 transport error codes used by the server bridge. */
+#define QUIC_ERR_FRAME_ENCODING_ERROR 0x07
+#define QUIC_ERR_PROTOCOL_VIOLATION   0x0a
+
 /* RFC 9000 §17.2 long packet types (2-bit type field). */
 #define QUIC_PKT_INITIAL   0x0
 #define QUIC_PKT_0RTT      0x1
@@ -271,6 +275,16 @@ int quic_frame_encode_reset_stream(uint8_t *out, size_t cap, uint64_t stream_id,
                                    uint64_t error_code, uint64_t final_size);
 int quic_frame_encode_stop_sending(uint8_t *out, size_t cap, uint64_t stream_id,
                                    uint64_t error_code);
+int quic_frame_encode_new_connection_id(uint8_t *out, size_t cap,
+                                        uint64_t seq, uint64_t retire_prior_to,
+                                        const uint8_t *cid, size_t cid_len,
+                                        const uint8_t reset_token[16]);
+int quic_frame_encode_retire_connection_id(uint8_t *out, size_t cap,
+                                           uint64_t seq);
+int quic_frame_encode_path_challenge(uint8_t *out, size_t cap,
+                                     const uint8_t data[8]);
+int quic_frame_encode_path_response(uint8_t *out, size_t cap,
+                                    const uint8_t data[8]);
 /* RFC 9221 DATAGRAM frames. with_len=1 uses type 0x31 + Length; with_len=0
  * uses type 0x30 and must be the last frame in the packet. */
 int quic_frame_encode_datagram(uint8_t *out, size_t cap,
