@@ -64,6 +64,7 @@ typedef struct {
     uint64_t site_mask;     /* bit i = cfg.sites[i] is served by this listener */
     unsigned max_conns;     /* global cap, snapshotted after config load */
     int tls;                /* 1 = tls_listen (TLS handshake required) */
+    char local_addr[64];    /* cached bound local address string */
 } Listener;
 
 Config cfg; /* non-static: runtime.c reads it (admin CLI site resolution) */
@@ -159,6 +160,7 @@ struct Conn {
     /* Per-connection fast static response template (plaintext keep-alive). */
     int fast_valid;
     int fast_sending;
+    int tcp_corked;         /* plaintext response currently TCP_CORK'd */
     size_t fast_send_off;
     size_t fast_len;
     size_t fast_reqid_off;
@@ -372,6 +374,7 @@ static void local_addr_str(int fd, char *out, size_t cap) {
 static void conn_out_reset(Conn *c) {
     c->fast_valid = 0;
     c->fast_sending = 0;
+    c->tcp_corked = 0;
     c->fast_send_off = 0;
     buffer_clear(&c->out);
 }
@@ -394,7 +397,7 @@ static void conn_close(Conn *c) {
     c->closing = 1;
     dl_clear(c);
     if (c->tls) mf_tls_close_notify(c->tls);
-    epoll_ctl(ep_fd, EPOLL_CTL_DEL, c->fd, NULL);
+    /* close() removes the fd from epoll (no duplicate descriptors). */
     close(c->fd);
     if (c->ctl_slot != UINT32_MAX) {
         mf_conn_del(c->ctl_slot);
@@ -5757,6 +5760,12 @@ static void handle_write_body(Conn *c) {
         if (c->state == 2 && !c->tls && c->entry && !c->entry->data) {
             /* Large static file: stream it with sendfile (cleartext-only). */
             ssize_t n;
+            if (!c->tcp_corked) {
+                int cork = 1;
+                setsockopt(c->fd, IPPROTO_TCP, TCP_CORK, &cork,
+                           sizeof(cork));
+                c->tcp_corked = 1;
+            }
             while (c->out.len) {
                 ssize_t w = write(c->fd, c->out.data, c->out.len);
                 if (w > 0) {
@@ -5772,6 +5781,10 @@ static void handle_write_body(Conn *c) {
                 }
             }
             if (c->file_rem == 0) {
+                int cork = 0;
+                setsockopt(c->fd, IPPROTO_TCP, TCP_CORK, &cork,
+                           sizeof(cork));
+                c->tcp_corked = 0;
                 finish_request(c); /* file/range fully streamed (or HEAD) */
                 return;
             }
@@ -5789,12 +5802,20 @@ static void handle_write_body(Conn *c) {
                         c->file_off += (uint64_t)n;
                         c->file_rem -= (uint64_t)n;
                         if (c->file_rem == 0) {
+                            int cork = 0;
+                            setsockopt(c->fd, IPPROTO_TCP, TCP_CORK, &cork,
+                                       sizeof(cork));
+                            c->tcp_corked = 0;
                             finish_request(c);
                             return;
                         }
                         continue;
                     }
                     if (MF_UNLIKELY(n == 0)) {
+                        int cork = 0;
+                        setsockopt(c->fd, IPPROTO_TCP, TCP_CORK, &cork,
+                                   sizeof(cork));
+                        c->tcp_corked = 0;
                         finish_request(c);
                         return;
                     }
@@ -5987,6 +6008,16 @@ static int make_listener(const Address *address) {
     setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
 #ifdef SO_REUSEPORT
     setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &one, sizeof(one));
+#endif
+    /* Accepted TCP sockets inherit TCP_NODELAY (no per-accept setsockopt). */
+    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+#ifdef TCP_DEFER_ACCEPT
+    {
+        /* Wait for the first request bytes before waking accept(); HTTP
+         * clients send immediately, so this only removes empty wakeups. */
+        int defer = 1;
+        setsockopt(fd, IPPROTO_TCP, TCP_DEFER_ACCEPT, &defer, sizeof(defer));
+    }
 #endif
     if (bind(fd, (struct sockaddr *)&storage, addrlen)) {
         perror("bind");
@@ -10146,16 +10177,9 @@ static void accept_connections(int listener_index) {
         c->client_io.ctx = c;
         c->client_io.write = client_write_cb;
         c->client_io.read = client_read_cb;
-        setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
-#ifdef TCP_NOTSENT_LOWAT
-        {
-            int lowat = 16384;
-            setsockopt(fd, IPPROTO_TCP, TCP_NOTSENT_LOWAT, &lowat,
-                       sizeof(lowat));
-        }
-#endif
+        (void)one;
         addr_to_str((struct sockaddr_storage *)&addr, c->client, sizeof(c->client));
-        local_addr_str(fd, c->local_addr, sizeof(c->local_addr));
+        memcpy(c->local_addr, ln->local_addr, sizeof(c->local_addr));
         /* Site resolution is finalized after the TLS handshake (SNI) and
          * Host header; start on the listener's default site. */
         {
@@ -10465,6 +10489,8 @@ static int run_master(void) {
     for (i = 0; i < listener_count; i++) {
         listeners[i].fd = make_listener(&listeners[i].address);
         listeners[i].max_conns = cfg.max_connections;
+        local_addr_str(listeners[i].fd, listeners[i].local_addr,
+                       sizeof(listeners[i].local_addr));
     }
     if (cfg.pid_file[0] && write_pid_file(cfg.pid_file) != 0) {
         fprintf(stderr, "minnow: pid_file %s: %s\n", cfg.pid_file,
