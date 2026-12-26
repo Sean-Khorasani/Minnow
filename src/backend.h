@@ -31,6 +31,9 @@ typedef struct BackendOps {
     int (*streams)(const Backend *);      /* 1 = body goes direct to client */
     int (*client_blocked)(const Backend *); /* 1 = bytes pending for client */
     int (*finished)(const Backend *);    /* 1 = response fully delivered */
+    /* Raw HTTP/1-style response trailer lines ("name: value\r\n"...) from
+     * the upstream, or NULL/empty when the protocol/response has none. */
+    const Buffer *(*resp_trailers)(const Backend *);
 } BackendOps;
 
 struct Backend { const BackendOps *ops; };
@@ -44,6 +47,9 @@ static inline void backend_destroy(Backend *b) { b->ops->destroy(b); }
 static inline int backend_streams(const Backend *b) { return b->ops->streams(b); }
 static inline int backend_client_blocked(const Backend *b) { return b->ops->client_blocked(b); }
 static inline int backend_finished(const Backend *b) { return b->ops->finished(b); }
+static inline const Buffer *backend_resp_trailers(const Backend *b) {
+    return (b && b->ops->resp_trailers) ? b->ops->resp_trailers(b) : NULL;
+}
 
 /* Creates a nonblocking connection to the route's backend and starts the
  * request pump. The server drives the backend with backend_event() and uses
