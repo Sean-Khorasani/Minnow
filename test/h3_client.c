@@ -561,16 +561,7 @@ int main(int argc, char **argv) {
     unsigned int sellen = 0;
     SSL_get0_alpn_selected(conn, &sel, &sellen);
     check(sel && sellen == 2 && memcmp(sel, "h3", 2) == 0, "alpn-h3");
-    if (argc > 3 && !strcmp(argv[2], "load")) {
-        int total = atoi(argv[3]);
-        int conc = argc > 4 ? atoi(argv[4]) : 8;
-        const char *path = argc > 5 ? argv[5] : "/index.html";
-        int lrc = run_load_mode(conn, total, conc, path);
-        SSL_free(conn);
-        SSL_CTX_free(ctx);
-        BIO_ADDR_free(sa);
-        return lrc;
-    }
+    int is_load = argc > 3 && !strcmp(argv[2], "load");
     qpack_decoder_init(&g_qdec, 1024);
     g_qdec_ready = 1;
 
@@ -588,8 +579,8 @@ int main(int argc, char **argv) {
             h3_settings_defaults(&cs);
             cs.max_field_section_size = 65536;
             cs.has_max_field_section_size = 1;
-            cs.qpack_max_table_capacity = 1024;
-            cs.qpack_blocked_streams = 16;
+            cs.qpack_max_table_capacity = is_load ? 0 : 1024;
+            cs.qpack_blocked_streams = is_load ? 0 : 16;
             cs.h3_datagram = 1;
             cs.enable_webtransport = 1;
             cs.wt_initial_max_streams_uni = 16;
@@ -606,6 +597,17 @@ int main(int argc, char **argv) {
             if (ok) ok = write_all(qdec, &t, 1) == 0;
         }
         check(ok, "client-control-qpack-streams");
+    }
+
+    if (is_load) {
+        int total = atoi(argv[3]);
+        int conc = argc > 4 ? atoi(argv[4]) : 8;
+        const char *path = argc > 5 ? argv[5] : "/index.html";
+        int lrc = run_load_mode(conn, total, conc, path);
+        SSL_free(conn);
+        SSL_CTX_free(ctx);
+        BIO_ADDR_free(sa);
+        return lrc;
     }
 
     if (argc > 2 && !strcmp(argv[2], "goaway")) {
