@@ -248,6 +248,17 @@ int h3_conn_wt_send_datagram(H3Conn *h3, uint64_t session_id,
 uint64_t h3_conn_respond(H3Conn *h3, uint64_t stream_id, int status,
                          const HHeader *headers, size_t header_count,
                          const uint8_t *body, size_t body_len, int fin);
+/* Send a GOAWAY frame on the server control stream carrying the last
+ * client-initiated bidirectional stream ID the server will process. New
+ * request streams above that ID are ignored. Idempotent; returns 0 or an
+ * H3_ERR_* code. */
+uint64_t h3_conn_send_goaway(H3Conn *h3, uint64_t last_stream_id);
+int h3_conn_goaway_sent(const H3Conn *h3);
+uint64_t h3_conn_goaway_last_stream(const H3Conn *h3);
+uint64_t h3_conn_last_request_stream(const H3Conn *h3);
+int h3_conn_peer_goaway(const H3Conn *h3);
+size_t h3_conn_active_requests(const H3Conn *h3);
+
 /* Send only response HEADERS for a deferred stream, keeping it open for
  * subsequent h3_conn_send_data/h3_conn_send_trailers calls. */
 uint64_t h3_conn_respond_headers(H3Conn *h3, uint64_t stream_id, int status,
@@ -260,6 +271,20 @@ uint64_t h3_conn_send_data(H3Conn *h3, uint64_t stream_id,
 uint64_t h3_conn_send_trailers(H3Conn *h3, uint64_t stream_id,
                                const HHeader *headers, size_t header_count,
                                int fin);
+/* Open a server-initiated WebTransport stream for an active session.
+ * Returns the new stream ID (server bidi 1 mod 4 or uni 3 mod 4), or 0 when
+ * the session is inactive or the peer-granted stream limit is exhausted. */
+uint64_t h3_conn_wt_open_stream(H3Conn *h3, uint64_t session_id, int is_uni);
+/* Send raw WebTransport payload on an open bidirectional/outgoing stream.
+ * Counts bytes against the session's peer-granted WT_MAX_DATA limit and
+ * returns 0, or -1 when flow control denies the send or the stream is not
+ * open for sending. fin != 0 closes the stream. */
+int h3_conn_wt_send_stream(H3Conn *h3, uint64_t stream_id,
+                           const uint8_t *data, size_t len, int fin);
+/* Snapshot the current peer-granted tx limits for a WebTransport session. */
+int h3_conn_wt_session_limits(const H3Conn *h3, uint64_t session_id,
+                              uint64_t *max_data, uint64_t *max_bidi,
+                              uint64_t *max_uni, uint64_t *used_data);
 /* Send a Capsule on the WebTransport CONNECT stream as a DATA frame. */
 int h3_conn_wt_send_capsule(H3Conn *h3, uint64_t session_id,
                             uint64_t capsule_type,
