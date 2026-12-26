@@ -25,8 +25,10 @@ The measurements follow established web-server benchmarking practice:
   not coordinated-omission-corrected latency.
 - **Protocol benchmarks:** HTTP/2 uses `h2load` (nghttp2 1.64.0); HTTP/3 uses
   the OpenSSL 4.1.1 QUIC client in `test/h3_client.c` with 8 concurrent
-  streams on one connection. HTTP/2-over-TLS and HTTP/3 comparisons use the
-  same certificates, roots and loopback host.
+  streams per connection. Single-connection HTTP/3 uses one worker; the
+  multi-connection scaling cases run eight independent HTTP/3 connections
+  against four workers. HTTP/2-over-TLS and HTTP/3 comparisons use the same
+  certificates, roots and loopback host.
 
 References: <https://www.techempower.com/benchmarks/>,
 <https://github.com/giltene/wrk2>, <https://github.com/wg/wrk>,
@@ -75,25 +77,25 @@ the same signed request is rejected by the replay cache by design.
 ### Minnow throughput
 
 Measured with the broad matrix (`bench_matrix.py ./minnow --requests 12000
---rounds 3 --wrk-duration 2`):
+--rounds 3 --workers-sweep 1,2,4 --wrk-duration 2`):
 
 | Scenario | Requests/sec | Mean latency |
 |---|---:|---:|
-| Static 1 KiB, keep-alive c=1 | 33,049 | 0.030 ms |
-| Static 1 KiB, keep-alive c=20 | 384,603 | 0.052 ms |
-| Static 1 KiB, keep-alive c=100 | 353,721 | 0.283 ms |
-| Static 1 KiB, keep-alive c=200 | 313,414 | 0.638 ms |
-| Connection churn c=20 | 55,502 | 0.360 ms |
-| 64 KiB cached c=20 | 128,480 | 0.156 ms |
-| 1 MiB streamed c=8 (`ab`) | 9,390 | 0.852 ms |
-| 404 c=20 | 239,846 | 0.083 ms |
-| 304 conditional c=20 | 229,463 | 0.087 ms |
-| 206 range c=20 | 259,202 | 0.077 ms |
-| Dynamic gzip c=20 | 182,216 | 0.110 ms |
-| Gzip sidecar c=20 | 222,850 | 0.090 ms |
-| API gateway auth + transform c=20 | 300,000 | 0.067 ms |
-| API gateway HMAC signing c=20 | 145,723 | 0.058 ms |
-| TLS 1.3 keep-alive c=20 | 105,626 | 0.189 ms |
+| Static 1 KiB, keep-alive c=1 | 35,051 | 0.029 ms |
+| Static 1 KiB, keep-alive c=20 | 374,193 | 0.053 ms |
+| Static 1 KiB, keep-alive c=100 | 371,909 | 0.269 ms |
+| Static 1 KiB, keep-alive c=200 | 311,510 | 0.642 ms |
+| Connection churn c=20 | 57,291 | 0.349 ms |
+| 64 KiB cached c=20 | 132,949 | 0.150 ms |
+| 1 MiB streamed c=8 (`ab`) | 9,871 | 0.810 ms |
+| 404 c=20 | 243,388 | 0.082 ms |
+| 304 conditional c=20 | 234,046 | 0.085 ms |
+| 206 range c=20 | 251,172 | 0.080 ms |
+| Dynamic gzip c=20 | 195,542 | 0.102 ms |
+| Gzip sidecar c=20 | 259,785 | 0.077 ms |
+| API gateway auth + transform c=20 | 317,259 | 0.063 ms |
+| API gateway HMAC signing c=20 | 142,232 | 0.059 ms |
+| TLS 1.3 keep-alive c=20 | 107,635 | 0.186 ms |
 
 ### Tail latency (closed-loop)
 
@@ -102,8 +104,8 @@ non-2xx errors.
 
 | Workload | Requests/sec | p50 | p99 | Max |
 |---|---:|---:|---:|---:|
-| Static 1 KiB | 287,421 | 33 µs | 255 µs | 3,880 µs |
-| Mixed 5 paths | 38,941 | 270 µs | 789 µs | 1,960 µs |
+| Static 1 KiB | 305,694 | 30 µs | 168 µs | 1,170 µs |
+| Mixed 5 paths | 38,807 | 266 µs | 743 µs | 1,720 µs |
 
 ### Worker scaling and shared cache
 
@@ -111,9 +113,9 @@ Aggregate throughput with four concurrent `ab` clients:
 
 | Workers | 4 × c=20 | 4 × c=50 |
 |---:|---:|---:|
-| 1 | 189,723 | 121,212 |
-| 2 | 436,364 | 475,248 |
-| 4 | 979,592 | 1,043,478 |
+| 1 | 173,285 | 118,812 |
+| 2 | 440,367 | 457,143 |
+| 4 | 960,000 | 1,142,857 |
 
 With `workers > 1`, the master preloads the startup document root into its
 bounded cache before fork so workers inherit cached headers and bodies
@@ -129,51 +131,64 @@ Equivalent one-worker configurations, logging disabled, identical files:
 
 | Scenario | Minnow | nginx 1.24.0 | Caddy 2.11.9 | Minnow vs nginx | Minnow vs Caddy |
 |---|---:|---:|---:|---:|---:|
-| Static 1 KiB c=1 | 31,493 | 29,127 | 13,480 | 1.08x | 2.34x |
-| Static 1 KiB c=20 | 373,486 | 179,385 | 112,408 | 2.08x | 3.32x |
-| Static 1 KiB c=100 | 358,819 | 211,474 | 132,434 | 1.70x | 2.71x |
-| Connection churn c=20 | 58,632 | 49,031 | 43,545 | 1.20x | 1.35x |
-| 64 KiB cached c=20 | 122,469 | 112,625 | 61,780 | 1.09x | 1.98x |
-| 1 MiB streamed c=8 (`ab`) | 9,559 | 9,718 | 7,249 | 0.98x | 1.32x |
-| 404 c=20 | 240,355 | 182,906 | 114,243 | 1.31x | 2.10x |
-| 206 range c=20 | 250,918 | 167,690 | 101,720 | 1.50x | 2.47x |
-| 304 conditional c=20 | 228,762 | 179,566 | 107,877 | 1.27x | 2.12x |
+| Static 1 KiB c=1 | 33,121 | 31,388 | 13,547 | 1.06x | 2.44x |
+| Static 1 KiB c=20 | 368,295 | 171,310 | 114,970 | 2.15x | 3.20x |
+| Static 1 KiB c=100 | 349,196 | 200,257 | 136,159 | 1.74x | 2.56x |
+| Connection churn c=20 | 56,331 | 45,151 | 43,842 | 1.25x | 1.28x |
+| 64 KiB cached c=20 | 126,436 | 118,783 | 65,079 | 1.06x | 1.94x |
+| 1 MiB streamed c=8 (`ab`) | 9,496 | 9,503 | 7,332 | 1.00x | 1.30x |
+| 404 c=20 | 235,611 | 165,220 | 113,569 | 1.43x | 2.07x |
+| 206 range c=20 | 242,486 | 167,658 | 109,760 | 1.45x | 2.21x |
+| 304 conditional c=20 | 226,081 | 160,382 | 101,250 | 1.41x | 2.23x |
 
 A single `ab` process saturates one client core on the 1 MiB path and does
-not expose server capacity. With a four-thread `wrk -t4 -c8 -d1s` client on
+not expose server capacity. With a four-thread `wrk -t4 -c8 -d2s` client on
 the same 1 MiB file and identical one-worker configurations, Minnow measured
-27,154 req/s versus nginx 24,180 req/s (1.12x), with Caddy lower. Minnow leads
-the tested HTTP/1.1 scenarios; the single-`ab` 1 MiB result is approximately
-parity within run-to-run noise.
+26,394 req/s versus nginx 23,881 req/s (1.11x). Minnow leads the tested
+HTTP/1.1 scenarios; the single-`ab` 1 MiB result is approximately parity
+within run-to-run noise.
 
 ### HTTP/2 and HTTP/3
 
 Protocol benchmarks use `h2load` for HTTP/2 and the OpenSSL 4.1.1 QUIC client
-for HTTP/3 (8 concurrent streams on one QUIC connection). HTTP/2 results are
-medians of 3 rounds:
+for HTTP/3 (8 concurrent streams per connection). HTTP/2 results are medians
+of 3 rounds:
 
 | Scenario | Minnow | nginx H2 TLS | Minnow vs nginx |
 |---|---:|---:|---:|
-| HTTP/2 cleartext (h2c), 1 KiB, c=20 | 300,734 req/s | — | — |
-| HTTP/2 TLS (ALPN h2), 1 KiB, c=20 | 254,768 req/s | 135,007 req/s | 1.89x |
-| HTTP/2 cleartext, 64 KiB, c=20 | 73,682 req/s | — | — |
-| HTTP/2 TLS, 64 KiB, c=20 | 30,692 req/s | 23,136 req/s | 1.33x |
-| HTTP/2 cleartext, 1 MiB, c=8 | 5,682 req/s (5.8 GiB/s) | — | — |
-| HTTP/2 TLS, 1 MiB, c=8 | 2,052 req/s (2.1 GiB/s) | 1,680 req/s | 1.22x |
+| HTTP/2 cleartext (h2c), 1 KiB, c=20 | 289,589 req/s | — | — |
+| HTTP/2 TLS (ALPN h2), 1 KiB, c=20 | 246,966 req/s | 134,824 req/s | 1.83x |
+| HTTP/2 cleartext, 64 KiB, c=20 | 72,537 req/s | — | — |
+| HTTP/2 TLS, 64 KiB, c=20 | 31,059 req/s | 22,495 req/s | 1.38x |
+| HTTP/2 cleartext, 1 MiB, c=8 | 5,685 req/s | — | — |
+| HTTP/2 TLS, 1 MiB, c=8 | 2,018 req/s (2.0 GiB/s) | 1,627 req/s | 1.24x |
 
-HTTP/3 over QUIC, one connection with 8 concurrent GET streams:
+HTTP/3 over QUIC, one connection with 8 concurrent GET streams (one worker):
 
-| Scenario | Minnow | Caddy H3 | Notes |
-|---|---:|---:|---|
-| 1 KiB | 68,501 req/s | 31,649 req/s | Minnow 2.16x |
-| 64 KiB | 7,158 req/s (448.5 MiB/s) | 8,398 req/s (525.9 MiB/s) | Caddy 0.85x Minnow rate |
-| 1 MiB | 352 req/s (352.3 MiB/s) | 692 req/s (692.7 MiB/s) | Caddy uses multiple CPU cores |
+| Scenario | Minnow | Caddy H3 | Minnow vs Caddy |
+|---|---:|---:|---:|
+| 1 KiB | 67,878 req/s | 33,280 req/s | 2.04x |
+| 64 KiB | 12,178 req/s (763.0 MiB/s) | 8,435 req/s (528.2 MiB/s) | 1.44x |
+| 1 MiB | 833 req/s (833.3 MiB/s) | 692 req/s (692.2 MiB/s) | 1.20x |
 
-Caddy's Go QUIC stack consumed more than two CPU cores on the single
-connection during the 1 MiB run, while the Minnow measurement uses one
-worker on one core; per-core large-file HTTP/3 throughput is therefore
-broadly comparable, and Minnow leads the small-response HTTP/3 case. These
-HTTP/3 numbers are single-connection, single-host loopback measurements.
+HTTP/3 over QUIC, four-worker Minnow against Caddy, eight concurrent
+connections with 8 streams each:
+
+| Scenario | Minnow | Caddy H3 | Minnow vs Caddy |
+|---|---:|---:|---:|
+| 1 KiB | 184,011 req/s | 45,266 req/s | 4.06x |
+| 64 KiB | 20,075 req/s (1,257.8 MiB/s) | 15,530 req/s (972.5 MiB/s) | 1.29x |
+| 1 MiB | 1,445 req/s (1,445.9 MiB/s) | 1,036 req/s (1,036.7 MiB/s) | 1.39x |
+
+Minnow batches UDP output with Linux UDP GSO (falling back to per-datagram
+sends when unavailable) and prioritizes retransmissions ahead of
+flow-control-blocked new data, which keeps single-connection large-file
+throughput high without stalling under loss. Caddy's Go QUIC stack uses
+multiple CPU cores for a single connection while a single-connection Minnow
+run uses one worker on one core; Minnow still leads the tested single- and
+multi-connection HTTP/3 cases. These HTTP/3 numbers are loopback
+measurements and vary with host scheduling and connection-to-worker
+placement.
 
 ### Compression: dynamic gzip versus sidecars
 
@@ -183,16 +198,16 @@ On the same 64 KiB text payload, `ab -k -c20` measured:
 
 | Representation | Requests/sec |
 |---|---:|
-| Identity bytes | 133,351 |
-| Dynamic gzip (built-in) | 173,461 |
-| `.gz` sidecar | 255,898 |
-| `.br` sidecar | 259,821 |
-| `.zst` sidecar | 252,258 |
+| Identity bytes | 132,760 |
+| Dynamic gzip (built-in) | 177,544 |
+| `.gz` sidecar | 257,639 |
+| `.br` sidecar | 265,491 |
+| `.zst` sidecar | 262,151 |
 
-A precompressed sidecar serves about 1.48x the request rate of dynamic gzip for
+A precompressed sidecar serves about 1.50x the request rate of dynamic gzip for
 the same payload because no per-request compression work is performed. The
 offline cost of producing each representation for 64 KiB was measured at
-about 0.17 ms/268 bytes (gzip level 6), 0.11 ms/60 bytes (Brotli quality 9)
+about 0.18 ms/268 bytes (gzip level 6), 0.11 ms/60 bytes (Brotli quality 9)
 and 0.21 ms/70 bytes (Zstandard level 19) using the system libraries. This is
 why dynamic Brotli/Zstandard is intentionally not built in: sidecars avoid
 runtime library dependencies, keep the binary small, allow stronger offline
@@ -206,13 +221,13 @@ Release builds use `-O2 -flto -ffunction-sections -fdata-sections
 
 | Variant | Stripped size |
 |---|---:|
-| mbedTLS 3.6.5, fully static ELF | 1,813,840 B |
+| mbedTLS 3.6.5, fully static ELF | 1,822,032 B |
 | OpenSSL 3.0.13, dynamic | 444,656 B |
 | OpenSSL 4.1.1, dynamic | 477,424 B |
 | OpenSSL 4.1.1 + zlib, dynamic | 477,424 B |
 
-Idle RSS for the full TLS/HTTP2/QUIC configuration is about 9,660 KiB;
-active RSS after the mixed benchmark matrix is about 10,648 KiB.
+Idle RSS for the full TLS/HTTP2/QUIC configuration is about 9,696 KiB;
+active RSS after the mixed benchmark matrix is about 10,576 KiB.
 
 ### Benchmark probe
 
@@ -221,10 +236,10 @@ The small end-to-end probe (`bench_probe.py`) reports:
 | Metric | Result |
 |---|---:|
 | Binary size | 477,424 B |
-| Idle RSS (TLS/HTTP2/QUIC configuration) | 9,660 KiB |
-| HTTP/1.1 keep-alive probe | ~17,650 req/s |
-| TLS 1.3 keep-alive probe | ~14,917 req/s |
-| QUIC handshake average over 10 attempts | ~86.8 ms (10/10 succeeded) |
+| Idle RSS (TLS/HTTP2/QUIC configuration) | 9,696 KiB |
+| HTTP/1.1 keep-alive probe | ~15,922 req/s |
+| TLS 1.3 keep-alive probe | ~15,930 req/s |
+| QUIC handshake average over 10 attempts | ~88.4 ms (10/10 succeeded) |
 
 The probe's keep-alive numbers are short single-stream Python-client runs and
 are intended as a regression smoke signal, not a server-capacity comparison.
@@ -239,9 +254,11 @@ are intended as a regression smoke signal, not a server-capacity comparison.
   one thread, so the four-thread `wrk` result is included separately.
 - nginx 1.24.0 in this environment has no HTTP/3 module, so HTTP/3 comparison
   uses Caddy. Caddy's QUIC implementation uses multiple CPU cores for a single
-  connection while Minnow uses one worker per connection.
-- HTTP/3 benchmarks use one QUIC connection and 8 streams; they do not cover
-  multi-connection aggregate throughput or WAN loss/latency behavior.
+  connection while a single-connection Minnow run uses one worker per core.
+- HTTP/3 single-connection benchmarks use one QUIC connection with 8 streams;
+  the multi-connection table uses 8 connections against four workers. Neither
+  covers WAN loss/latency behavior, and multiple-client throughput varies
+  with connection-to-worker placement and host scheduling.
 - Proxy/FastCGI results depend on the test backend processes and are not
   representative of Minnow core throughput.
 - Dynamic compression is gzip-only; Brotli/Zstandard/dictionary transport is
