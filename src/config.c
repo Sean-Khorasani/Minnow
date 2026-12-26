@@ -1,5 +1,6 @@
 #include "common.h"
 #include "logging.h"
+#include "resolver.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -131,6 +132,28 @@ static int parse_uint(const char *s, unsigned max, unsigned *value) {
     return 0;
 }
 
+/* Hostname syntax accepted for backend route addresses: DNS labels of
+ * letters/digits/hyphens separated by dots (max 253 bytes). */
+static int valid_backend_hostname(const char *h) {
+    size_t n = 0, label = 0;
+    if (!h || !h[0]) return 0;
+    for (; h[n]; n++) {
+        unsigned char c = (unsigned char)h[n];
+        if (c == '.') {
+            if (label == 0 || h[n - 1] == '-') return 0;
+            label = 0;
+        } else if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                   (c >= '0' && c <= '9') || c == '-') {
+            if (label == 0 && c == '-') return 0;
+            if (++label > 63) return 0;
+        } else {
+            return 0;
+        }
+        if (n >= 253) return 0;
+    }
+    return label > 0 && h[n - 1] != '-';
+}
+
 int address_parse(const char *text, Address *address) {
     char host[MF_NAME_LEN];
     const char *port_text;
@@ -159,13 +182,27 @@ int address_parse(const char *text, Address *address) {
     } else {
         const char *colon = strrchr(text, ':');
         size_t len;
+        int numeric_dots = 1;
+        size_t k;
         if (!colon) return -1;
         len = (size_t)(colon - text);
         if (!len || len >= sizeof(host)) return -1;
         memcpy(host, text, len);
         host[len] = 0;
         port_text = colon + 1;
-        if (inet_pton(AF_INET, host, address->v4) != 1) return -1;
+        if (inet_pton(AF_INET, host, address->v4) != 1) {
+            /* Reject malformed dotted-quad literals instead of resolving
+             * them; otherwise accept a valid DNS hostname. */
+            for (k = 0; k < len; k++) {
+                if (!((host[k] >= '0' && host[k] <= '9') || host[k] == '.')) {
+                    numeric_dots = 0;
+                    break;
+                }
+            }
+            if (numeric_dots || !valid_backend_hostname(host)) return -1;
+            address->is_hostname = 1;
+            memcpy(address->host, host, len + 1);
+        }
     }
     errno = 0;
     port = strtoul(port_text, &end, 10);
@@ -177,6 +214,11 @@ int address_parse(const char *text, Address *address) {
 int address_equal(const Address *a, const Address *b) {
     if (a->is_unix != b->is_unix) return 0;
     if (a->is_unix) return !strcmp(a->path, b->path);
+    if (a->is_hostname || b->is_hostname) {
+        return a->is_hostname == b->is_hostname &&
+               a->port == b->port &&
+               !strcmp(a->host, b->host);
+    }
     if (a->ipv6 != b->ipv6) return 0;
     if (a->port != b->port) return 0;
     if (a->ipv6) return !memcmp(a->v6, b->v6, 16);
@@ -332,7 +374,8 @@ static int site_add_listen(Site *site, const char *text, int line) {
     Address address;
     unsigned i;
     if (site->listen_count == MAX_LISTEN) return -1;
-    if (address_parse(text, &address) || address.is_unix) return -1;
+    if (address_parse(text, &address) || address.is_unix ||
+        address.is_hostname) return -1;
     for (i = 0; i < site->listen_count; i++)
         if (address_equal(&site->listen[i], &address)) return -1;
     for (i = 0; i < site->tls_listen_count; i++)
@@ -347,7 +390,8 @@ static int site_add_tls_listen(Site *site, const char *text, int line) {
     Address address;
     unsigned i;
     if (site->tls_listen_count == MAX_LISTEN) return -1;
-    if (address_parse(text, &address) || address.is_unix) return -1;
+    if (address_parse(text, &address) || address.is_unix ||
+        address.is_hostname) return -1;
     for (i = 0; i < site->tls_listen_count; i++)
         if (address_equal(&site->tls_listen[i], &address)) return -1;
     for (i = 0; i < site->listen_count; i++)
@@ -363,7 +407,8 @@ static int site_add_quic_listen(Site *site, const char *text, int line) {
     Address address;
     unsigned i;
     if (site->quic_listen_count == MAX_LISTEN) return -1;
-    if (address_parse(text, &address) || address.is_unix) return -1;
+    if (address_parse(text, &address) || address.is_unix ||
+        address.is_hostname) return -1;
     for (i = 0; i < site->quic_listen_count; i++)
         if (address_equal(&site->quic_listen[i], &address)) return -1;
     site->quic_listen_line[site->quic_listen_count] = line;
@@ -1199,6 +1244,12 @@ static int apply_directive(Parser *ps, char **words, int n) {
                                 : (kind == 2 ? ROUTE_WS : ROUTE_PROXY);
         if (words[1][0] != '/' || copy_string(route->prefix, sizeof(route->prefix), words[1]) ||
             address_parse(words[2], &route->address)) BAD_VALUE();
+        if (route->address.is_hostname) {
+            Address resolved;
+            if (resolver_warm(route->address.host, route->address.port,
+                              &resolved) != 0)
+                BAD_VALUE();
+        }
         if (kind == 1 && copy_string(route->script, sizeof(route->script), words[3])) BAD_VALUE();
     } else {
         FAIL("unknown directive");
