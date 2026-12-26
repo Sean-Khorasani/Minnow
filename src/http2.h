@@ -18,6 +18,7 @@
 #define H2_FRAME_GOAWAY        0x7
 #define H2_FRAME_WINDOW_UPDATE 0x8
 #define H2_FRAME_CONTINUATION  0x9
+#define H2_FRAME_PRIORITY_UPDATE 0x10 /* RFC 9218 §7.1 */
 
 /* Frame flags (RFC 9113 §4.1.1). */
 #define H2_FLAG_END_STREAM  0x01
@@ -99,6 +100,11 @@ typedef struct {
     /* RST_STREAM error code / GOAWAY fields. */
     uint32_t error_code;
     uint32_t goaway_last_stream;
+
+    /* RFC 9218 PRIORITY_UPDATE (HTTP/2 frame type 0x10). */
+    uint32_t priority_element;
+    const uint8_t *priority_field;
+    size_t priority_field_len;
 } H2Frame;
 
 /* Per-connection HTTP/2 state (frame/HPACK/flow-control layer). */
