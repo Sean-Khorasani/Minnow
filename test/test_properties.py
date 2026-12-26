@@ -228,13 +228,19 @@ server {
         except Exception as e:
             bad('hypothesis-http-response-framing', repr(e)[:300])
 
+        signing_seq = [0]
+
         @settings(max_examples=max(15, MAX_EXAMPLES // 2), deadline=None)
         @given(st.text(alphabet='abcdefghijklmnopqrstuvwxyz0123456789?&=-_.',
                        max_size=40),
                st.text(alphabet='abcdefghijklmnopqrstuvwxyz0123456789_.',
                        max_size=30))
         def prop_signing(target_suffix, body_text):
-            target = '/' + target_suffix
+            signing_seq[0] += 1
+            nonce = signing_seq[0]
+            target = ('/' + target_suffix +
+                      ('&' if '?' in target_suffix else '?') +
+                      'pn=%d' % nonce)
             body = body_text.encode()
             hdrs = sign_headers('GET', target, b'')
             stt, hdr, rbody = raw_request(PORT_SIGN, path=target, headers=hdrs)
@@ -245,12 +251,13 @@ server {
             assert stt2 == 401 and b'invalid_signature' in b2, \
                 (bad_target, stt2, b2[:100])
             # Signed POST with arbitrary body is accepted and body-sensitive.
-            sh = sign_headers('POST', '/__signed', body)
+            post_target = '/__signed?pn=%d' % nonce
+            sh = sign_headers('POST', post_target, body)
             stt3, hdr3, b3 = raw_request(PORT_SIGN, method='POST',
-                                         path='/__signed', headers=sh, body=body)
+                                         path=post_target, headers=sh, body=body)
             assert stt3 == 405, (body_text, stt3, b3[:100])
             stt4, hdr4, b4 = raw_request(PORT_SIGN, method='POST',
-                                         path='/__signed', headers=sh,
+                                         path=post_target, headers=sh,
                                          body=body + b'x')
             assert stt4 == 401 and b'invalid_signature' in b4, \
                 (body_text, stt4, b4[:100])
