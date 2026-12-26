@@ -258,6 +258,7 @@ int mf_gateway_rate_limit(MfGateway *gw, const Site *site,
             e->last_ms = now_ms;
         }
         cap_milli = (uint64_t)rule->limit * 1000u;
+        if (e->tokens_milli > cap_milli) e->tokens_milli = cap_milli;
         elapsed = now_ms >= e->last_ms ? now_ms - e->last_ms : 0;
         if (elapsed > (uint64_t)rule->window * 1000u)
             elapsed = (uint64_t)rule->window * 1000u;
@@ -348,12 +349,32 @@ static int parse_timestamp(const char *s, uint64_t *out) {
     return 0;
 }
 
-int mf_gateway_check_signature(const Site *site, const char *raw,
-                               size_t raw_len, const char *method,
-                               size_t method_len, const char *target,
-                               size_t target_len, const char *body,
-                               size_t body_len, uint64_t now_sec,
-                               MfGatewayResult *res) {
+static int gateway_replay_check(MfGateway *gw, const uint8_t fp[32],
+                                uint64_t now_ms, uint64_t ttl_ms) {
+    uint32_t base, i;
+    if (!gw || !fp || ttl_ms == 0) return -1;
+    base = (uint32_t)fp[0] | ((uint32_t)fp[1] << 8) |
+           ((uint32_t)fp[2] << 16) | ((uint32_t)fp[3] << 24);
+    base %= MF_GW_REPLAY_ENTRIES;
+    for (i = 0; i < MF_GW_REPLAY_ENTRIES; i++) {
+        MfGwReplayEntry *e = &gw->replay[(base + i) % MF_GW_REPLAY_ENTRIES];
+        if (!e->used || e->expires_ms <= now_ms) {
+            memcpy(e->hash, fp, 32);
+            e->expires_ms = now_ms + ttl_ms;
+            e->used = 1;
+            return 0;
+        }
+        if (memcmp(e->hash, fp, 32) == 0) return 1;
+    }
+    return -1; /* cache full: fail closed */
+}
+
+int mf_gateway_check_signature(MfGateway *gw, const Site *site,
+                               const char *raw, size_t raw_len,
+                               const char *method, size_t method_len,
+                               const char *target, size_t target_len,
+                               const char *body, size_t body_len,
+                               uint64_t now_sec, MfGatewayResult *res) {
     char keyid[MF_GW_NAME_LEN], ts[32], sig[160];
     char stack_canon[512];
     size_t keyid_len = 0, ts_len = 0, sig_len = 0;
@@ -490,6 +511,30 @@ int mf_gateway_check_signature(const Site *site, const char *raw,
         if (res) { res->status = 401; res->error = "invalid_signature";
                    res->reason = "HMAC mismatch"; }
         return 1;
+    }
+    {
+        unsigned skew = site->signing_max_skew ? site->signing_max_skew : 300u;
+        Sha256 sh;
+        unsigned char fp[32];
+        int rr;
+        sha256_init(&sh);
+        sha256_update(&sh, keyid, keyid_len);
+        sha256_update(&sh, "\n", 1);
+        sha256_update(&sh, ts, ts_len);
+        sha256_update(&sh, "\n", 1);
+        sha256_update(&sh, mac, sizeof(mac));
+        sha256_final(&sh, fp);
+        rr = gateway_replay_check(gw, fp, now_sec * 1000ull,
+                                  ((uint64_t)skew * 2u + 1u) * 1000ull);
+        if (rr != 0) {
+            if (res) {
+                res->status = rr > 0 ? 401 : 503;
+                res->error = rr > 0 ? "replay_detected" : "replay_cache_full";
+                res->reason = rr > 0 ? "signature already used within skew window"
+                                     : "replay cache full";
+            }
+            return 1;
+        }
     }
     if (res) snprintf(res->signer_id, sizeof(res->signer_id), "%s", keyid);
     return 0;
