@@ -41,6 +41,7 @@ typedef struct {
 typedef struct {
     MfGwRateEntry entries[MF_GW_RATE_ENTRIES];
     MfGwReplayEntry replay[MF_GW_REPLAY_ENTRIES];
+    uint32_t replay_cursor;   /* FIFO eviction position when replay full */
 } MfGateway;
 
 typedef struct {
