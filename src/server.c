@@ -3750,7 +3750,6 @@ static int h2_parse_priority_value(const char *v, size_t n, int *urgency,
         while (end > start && (v[end - 1] == ' ' || v[end - 1] == '\t'))
             end--;
         key_end = start;
-        val_start = end;
         while (key_end < end && v[key_end] != '=') key_end++;
         if (key_end < end) {
             val_start = key_end + 1;
@@ -6913,7 +6912,6 @@ static int quic_peer_new_cid(QuicHs *hs, const QuicFrame *f) {
         if (hs->peer_cids[existing].cid_len != f->data_len ||
             memcmp(hs->peer_cids[existing].cid, f->data, f->data_len) != 0)
             return -1;
-        slot = existing;
     } else if (f->seq >= hs->peer_retire_prior_to) {
         if (slot < 0) return 0; /* table full: ignore extra CIDs */
         hs->peer_cids[slot].used = 1;
@@ -7767,7 +7765,7 @@ static int h1_trailers_parse(const Buffer *raw, HHeader **out, size_t *out_n) {
         colon = memchr(line, ':', llen);
         if (!colon || colon == line) continue;
         nlen = (size_t)(colon - line);
-        if (nlen >= 256) continue;
+        if (nlen == 0 || nlen >= 256) continue;
         for (k = 0; k < nlen; k++) {
             unsigned char ch = (unsigned char)line[k];
             if (ch >= 'A' && ch <= 'Z') ch = (unsigned char)(ch + 32);
