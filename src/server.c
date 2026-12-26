@@ -3132,6 +3132,63 @@ static int header_name_skipped_h2(Slice name) {
            slice_ieq(name, "trailer");
 }
 
+/* Emit upstream HTTP/1-style response trailers as an HTTP/2 trailer HEADERS
+ * section (with END_STREAM when end_stream != 0). Returns 1 when sent,
+ * 0 when no trailers are present, -1 on allocation/pack failure. */
+static int h2_emit_trailers(Conn *c, H2Stream *st, int end_stream) {
+    H2Session *s = c ? c->h2s : NULL;
+    const Buffer *tr = c ? backend_resp_trailers(c->backend) : NULL;
+    HpackField fields[32];
+    char names[32][64];
+    size_t n = 0, pos = 0;
+    if (!s || !st || !tr || !tr->len) return 0;
+    while (pos < tr->len && n < 32) {
+        const char *line = tr->data + pos;
+        const char *nl = memchr(line, '\n', tr->len - pos);
+        size_t llen, nlen, vlen, k;
+        const char *colon, *v, *ve;
+        if (!nl) break;
+        llen = (size_t)(nl - line);
+        pos += llen + 1;
+        if (llen && line[llen - 1] == '\r') llen--;
+        if (!llen) continue;
+        colon = memchr(line, ':', llen);
+        if (!colon || colon == line) continue;
+        nlen = (size_t)(colon - line);
+        if (nlen >= sizeof(names[0])) continue;
+        for (k = 0; k < nlen; k++) {
+            unsigned char ch = (unsigned char)line[k];
+            if (ch >= 'A' && ch <= 'Z') ch = (unsigned char)(ch + 32);
+            if (!((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') ||
+                  strchr("!#$%&'*+-.^_`|~", (int)ch)))
+                break;
+            names[n][k] = (char)ch;
+        }
+        if (k != nlen) continue;
+        names[n][nlen] = 0;
+        {
+            Slice nm = { names[n], nlen };
+            if (nm.p[0] == ':' || header_name_skipped_h2(nm) ||
+                slice_ieq(nm, "content-length") || slice_ieq(nm, "host"))
+                continue;
+        }
+        v = colon + 1;
+        ve = line + llen;
+        while (v < ve && (*v == ' ' || *v == '\t')) v++;
+        while (ve > v && (ve[-1] == ' ' || ve[-1] == '\t')) ve--;
+        vlen = (size_t)(ve - v);
+        fields[n].name = names[n];
+        fields[n].name_len = nlen;
+        fields[n].value = v;
+        fields[n].value_len = vlen;
+        fields[n].no_index = 0;
+        n++;
+    }
+    if (!n) return 0;
+    if (h2_pack_fields(s, st->id, end_stream, fields, n)) return -1;
+    return 1;
+}
+
 /* Serialize an HTTP/1.1 response header block (without trailing body) into
  * HTTP/2 response HEADERS with a leading :status pseudo-header. */
 static int h2_emit_http1_headers(Conn *c, const char *data, size_t hdr_len,
@@ -3352,9 +3409,12 @@ static void h2_pump_active_body(Conn *c) {
     c->ctl_bytes = (uint64_t)st->body_sent;
     if (st->active_body_done &&
         st->active_body_off >= st->active_body.len && !st->end_sent) {
-        /* Flow-controlled DATA carrying END_STREAM (empty is legal). */
-        http2_pack_frame(&s->out, H2_FRAME_DATA, H2_FLAG_END_STREAM,
-                         st->id, NULL, 0);
+        int emitted = h2_emit_trailers(c, st, 1);
+        if (emitted <= 0) {
+            /* Flow-controlled DATA carrying END_STREAM (empty is legal). */
+            http2_pack_frame(&s->out, H2_FRAME_DATA, H2_FLAG_END_STREAM,
+                             st->id, NULL, 0);
+        }
         st->end_sent = 1;
         c->ctl_bytes = (uint64_t)st->body_sent;
     }
@@ -4417,8 +4477,12 @@ static void h2_drive_active(Conn *c) {
                 st->active_body_off >= st->active_body.len) {
                 if (st->sse_hdr_sent) {
                     if (!st->end_sent) {
-                        http2_pack_frame(&s->out, H2_FRAME_DATA,
-                                         H2_FLAG_END_STREAM, st->id, NULL, 0);
+                        int emitted = h2_emit_trailers(c, st, 1);
+                        if (emitted <= 0) {
+                            http2_pack_frame(&s->out, H2_FRAME_DATA,
+                                             H2_FLAG_END_STREAM, st->id,
+                                             NULL, 0);
+                        }
                         st->end_sent = 1;
                     }
                     c->ctl_bytes = (uint64_t)st->body_sent;
@@ -5935,10 +5999,20 @@ typedef struct QuicH3Req {
     uint64_t deadline;
 } QuicH3Req;
 
+#define MF_QUIC_MAX_ISSUED_CIDS 8
+typedef struct {
+    int used;
+    uint64_t seq;
+    uint8_t cid[20];
+    size_t cid_len;
+    uint8_t reset_token[16];
+} QuicIssuedCid;
+
 typedef struct {
     int in_use;
     uint8_t scid[20];       /* server-chosen CID (client's next DCID) */
     size_t scid_len;
+    int scid_retired;
     uint8_t odcid[20];      /* original DCID from client's first Initial */
     size_t odcid_len;
     struct sockaddr_storage peer;
@@ -5948,6 +6022,9 @@ typedef struct {
     QuicAntiAmplification aa;
     int address_validated;
     QuicHs *hs;             /* handshake state after Retry validation */
+    QuicIssuedCid cids[MF_QUIC_MAX_ISSUED_CIDS];
+    uint64_t next_cid_seq;
+    uint64_t cid_limit;     /* peer active_connection_id_limit */
 } QuicUdpConn;
 
 static QuicListener quic_listeners[16];
@@ -5955,6 +6032,12 @@ static unsigned quic_listener_count;
 static QuicUdpConn quic_udp_conns[MF_QUIC_UDP_MAX_CONNS];
 static uint8_t quic_secret[32];
 static int quic_secret_ok;
+static int quic_shutdown_active;
+static uint64_t quic_shutdown_deadline;
+static void quic_hs_free(QuicHs *hs);
+static void quic_udp_begin_shutdown(uint64_t deadline);
+static unsigned quic_udp_shutdown_pending(void);
+static void quic_udp_drain_shutdown(uint64_t now_ms);
 
 static int mf_random_bytes(void *out, size_t len) {
     uint8_t *p = (uint8_t *)out;
@@ -6189,6 +6272,11 @@ static const uint8_t quic_retry_nonce[12] = {
     0xf2, 0x23, 0x98, 0x25, 0xbb
 };
 
+static void quic_udp_alloc_init(QuicUdpConn *c) {
+    c->next_cid_seq = 1;
+    c->cid_limit = 2;
+}
+
 static QuicUdpConn *quic_udp_alloc(uint64_t now, uint64_t idle_ms) {
     unsigned i;
     QuicUdpConn *oldest = NULL;
@@ -6197,6 +6285,7 @@ static QuicUdpConn *quic_udp_alloc(uint64_t now, uint64_t idle_ms) {
             memset(&quic_udp_conns[i], 0, sizeof(quic_udp_conns[i]));
             quic_udp_conns[i].last_ms = now;
             quic_udp_conns[i].idle_ms = idle_ms;
+            quic_udp_alloc_init(&quic_udp_conns[i]);
             return &quic_udp_conns[i];
         }
         if (!oldest || quic_udp_conns[i].last_ms < oldest->last_ms)
@@ -6207,6 +6296,7 @@ static QuicUdpConn *quic_udp_alloc(uint64_t now, uint64_t idle_ms) {
     memset(oldest, 0, sizeof(*oldest));
     oldest->last_ms = now;
     oldest->idle_ms = idle_ms;
+    quic_udp_alloc_init(oldest);
     return oldest;
 }
 
@@ -6364,6 +6454,21 @@ struct QuicHs {
     uint64_t app_tx_packets, write_phase_first_pn;
     uint64_t app_last_update_us;
     int write_phase_acked;
+    /* Graceful shutdown drain state. */
+    int draining;
+    uint64_t drain_deadline;
+    /* Transport-level connection error (RFC 9000 §20.1). */
+    uint64_t conn_error;
+    /* Issued peer-facing CIDs and received peer CID set (RFC 9000 §5.1). */
+    int cids_issued;
+    struct {
+        int used;
+        uint64_t seq;
+        uint8_t cid[20];
+        size_t cid_len;
+    } peer_cids[8];
+    uint64_t peer_cur_seq;
+    uint64_t peer_retire_prior_to;
 };
 
 static MfPool g_quic_sent_pool, g_quic_tx_pool, g_quic_dg_pool;
@@ -6460,6 +6565,146 @@ static void quic_hs_free(QuicHs *hs) {
         }
     }
     free(hs);
+}
+
+/* ---------- connection ID management (RFC 9000 §5.1, §19.15-19.16) ---------- */
+
+static unsigned quic_conn_active_cids(const QuicUdpConn *c) {
+    unsigned n = (c && !c->scid_retired) ? 1 : 0, i;
+    if (!c) return 0;
+    for (i = 0; i < MF_QUIC_MAX_ISSUED_CIDS; i++)
+        if (c->cids[i].used) n++;
+    return n;
+}
+
+static int quic_conn_cid_in_use(const QuicUdpConn *c, const uint8_t *cid,
+                                size_t len) {
+    unsigned i;
+    if (!c || !cid || len == 0) return 1;
+    if (!c->scid_retired && c->scid_len == len &&
+        memcmp(c->scid, cid, len) == 0)
+        return 1;
+    for (i = 0; i < MF_QUIC_MAX_ISSUED_CIDS; i++) {
+        const QuicIssuedCid *e = &c->cids[i];
+        if (e->used && e->cid_len == len && memcmp(e->cid, cid, len) == 0)
+            return 1;
+    }
+    return 0;
+}
+
+/* Issue one NEW_CONNECTION_ID (with deterministic stateless reset token)
+ * while the peer's active_connection_id_limit permits another active CID. */
+static int quic_issue_one_cid(QuicUdpConn *c, QuicHs *hs) {
+    uint8_t cid[20], frame[64];
+    int slot = -1, n, tries;
+    unsigned i;
+    uint64_t seq;
+    if (!c || !hs || !hs->peer_tp_ok) return -1;
+    if (quic_conn_active_cids(c) >= (unsigned)c->cid_limit) return 0;
+    for (i = 0; i < MF_QUIC_MAX_ISSUED_CIDS; i++)
+        if (!c->cids[i].used) { slot = (int)i; break; }
+    if (slot < 0) return 0;
+    if (c->scid_len == 0 || c->scid_len > sizeof(cid)) return -1;
+    for (tries = 0; tries < 8; tries++) {
+        if (mf_random_bytes(cid, c->scid_len) != 0) return -1;
+        if (!quic_conn_cid_in_use(c, cid, c->scid_len)) break;
+    }
+    if (tries >= 8) return -1;
+    seq = c->next_cid_seq;
+    {
+        uint8_t tok[16];
+        quic_stateless_reset_token(tok, cid, c->scid_len);
+        n = quic_frame_encode_new_connection_id(frame, sizeof(frame), seq, 0,
+                                                cid, c->scid_len, tok);
+        if (n <= 0 || hs->ctrl.len + (size_t)n > 900) return -1;
+        if (buffer_append(&hs->ctrl, frame, (size_t)n) != 0) return -1;
+        c->next_cid_seq++;
+        c->cids[slot].used = 1;
+        c->cids[slot].seq = seq;
+        c->cids[slot].cid_len = c->scid_len;
+        memcpy(c->cids[slot].cid, cid, c->scid_len);
+        memcpy(c->cids[slot].reset_token, tok, 16);
+    }
+    return 1;
+}
+
+static void quic_issue_cids(QuicUdpConn *c, QuicHs *hs) {
+    while (quic_conn_active_cids(c) < (unsigned)c->cid_limit) {
+        if (quic_issue_one_cid(c, hs) <= 0) break;
+    }
+}
+
+/* Process RETIRE_CONNECTION_ID for one of our server-issued CIDs.
+ * Returns 1 retired, 0 duplicate/already retired, -1 protocol violation. */
+static int quic_local_cid_retire(QuicUdpConn *c, uint64_t seq) {
+    unsigned i;
+    if (!c) return -1;
+    if (seq == 0) {
+        if (c->scid_retired) return 0;
+        c->scid_retired = 1;
+        return 1;
+    }
+    for (i = 0; i < MF_QUIC_MAX_ISSUED_CIDS; i++) {
+        QuicIssuedCid *e = &c->cids[i];
+        if (e->used && e->seq == seq) {
+            e->used = 0;
+            return 1;
+        }
+    }
+    if (seq < c->next_cid_seq) return 0; /* duplicate/retired */
+    return -1;                            /* never issued */
+}
+
+/* Process peer NEW_CONNECTION_ID: track the peer's CIDs, honor
+ * retire_prior_to by retiring old peer CIDs and switching the destination CID.
+ * Returns 0 success, -1 protocol violation. */
+static int quic_peer_new_cid(QuicHs *hs, const QuicFrame *f) {
+    int slot = -1, existing = -1;
+    unsigned i;
+    if (!hs || !f || f->data_len == 0 || f->data_len > 20) return -1;
+    for (i = 0; i < 8; i++) {
+        if (!hs->peer_cids[i].used) { if (slot < 0) slot = (int)i; continue; }
+        if (hs->peer_cids[i].seq == f->seq) { existing = (int)i; break; }
+    }
+    if (existing >= 0) {
+        if (hs->peer_cids[existing].cid_len != f->data_len ||
+            memcmp(hs->peer_cids[existing].cid, f->data, f->data_len) != 0)
+            return -1;
+        slot = existing;
+    } else if (f->seq >= hs->peer_retire_prior_to) {
+        if (slot < 0) return 0; /* table full: ignore extra CIDs */
+        hs->peer_cids[slot].used = 1;
+        hs->peer_cids[slot].seq = f->seq;
+        hs->peer_cids[slot].cid_len = f->data_len;
+        memcpy(hs->peer_cids[slot].cid, f->data, f->data_len);
+    }
+    if (f->retire_prior_to > hs->peer_retire_prior_to) {
+        uint64_t best_seq = UINT64_MAX;
+        int best = -1;
+        hs->peer_retire_prior_to = f->retire_prior_to;
+        for (i = 0; i < 8; i++) {
+            if (!hs->peer_cids[i].used) continue;
+            if (hs->peer_cids[i].seq < f->retire_prior_to) {
+                uint8_t fb[16];
+                int fn = quic_frame_encode_retire_connection_id(
+                    fb, sizeof(fb), hs->peer_cids[i].seq);
+                if (fn > 0 && hs->ctrl.len + (size_t)fn <= 900)
+                    (void)buffer_append(&hs->ctrl, fb, (size_t)fn);
+                hs->peer_cids[i].used = 0;
+            } else if (hs->peer_cids[i].seq < best_seq) {
+                best_seq = hs->peer_cids[i].seq;
+                best = (int)i;
+            }
+        }
+        if (best < 0) return -1;
+        if (best_seq != hs->peer_cur_seq) {
+            hs->peer_cur_seq = best_seq;
+            hs->peer_scid_len = hs->peer_cids[best].cid_len;
+            memcpy(hs->peer_scid, hs->peer_cids[best].cid,
+                   hs->peer_scid_len);
+        }
+    }
+    return 0;
 }
 
 static void quic_hs_prepare_next_read(QuicHs *hs) {
@@ -6621,6 +6866,13 @@ static void quic_hs_got_tp(void *arg, const unsigned char *params, size_t len) {
         hs->peer_tp = tp;
         hs->peer_tp_ok = 1;
         hs->tx_max_data = tp.initial_max_data;
+        if (hs->h3ctx.c) {
+            uint64_t lim = tp.active_connection_id_limit;
+            if (lim < 2) lim = 2;
+            if (lim > MF_QUIC_MAX_ISSUED_CIDS)
+                lim = MF_QUIC_MAX_ISSUED_CIDS;
+            hs->h3ctx.c->cid_limit = lim;
+        }
         for (i = 0; i < sizeof(hs->tx_streams) / sizeof(hs->tx_streams[0]); i++) {
             if (hs->tx_streams[i].used) {
                 uint64_t m = (hs->tx_streams[i].id & 3u) == 0
@@ -6680,6 +6932,7 @@ static int quic_build_local_tp(const QuicUdpConn *c, uint8_t *out, size_t cap,
     tp.max_datagram_frame_size = 65535;
     tp.reset_stream_at = 1;
     tp.disable_active_migration = 1;
+    tp.active_connection_id_limit = 4;
     return quic_transport_params_encode(&tp, out, cap, out_len);
 }
 
@@ -6774,10 +7027,30 @@ static void quic_h3_wt_stream_cb(void *arg, uint64_t session_id,
     QuicH3Ctx *ctx = (QuicH3Ctx *)arg;
     QuicHs *hs = ctx ? ctx->hs : NULL;
     H3Conn *h3 = hs ? hs->h3 : NULL;
-    (void)session_id;
-    if (!h3 || is_uni) return;
-    if (len) h3_conn_send_raw(h3, stream_id, data, len, 0);
-    if (fin) h3_conn_send_raw(h3, stream_id, NULL, 0, 1);
+    if (!h3 || hs->failed || hs->h3_error) return;
+    if (data && len && !is_uni) {
+        /* Built-in WebTransport demo hooks for exercising server-initiated
+         * streams over the wire (hello payload after the marker). */
+        if (len >= 9 && memcmp(data, "open-uni:", 9) == 0) {
+            uint64_t nid = h3_conn_wt_open_stream(h3, session_id, 1);
+            if (nid)
+                (void)h3_conn_wt_send_stream(h3, nid, data + 9, len - 9, 1);
+            (void)h3_conn_wt_send_stream(h3, stream_id, NULL, 0, 1);
+            return;
+        }
+        if (len >= 10 && memcmp(data, "open-bidi:", 10) == 0) {
+            uint64_t nid = h3_conn_wt_open_stream(h3, session_id, 0);
+            if (nid)
+                (void)h3_conn_wt_send_stream(h3, nid, data + 10,
+                                             len - 10, 0);
+            (void)h3_conn_wt_send_stream(h3, stream_id, NULL, 0, 1);
+            return;
+        }
+        if (h3_conn_wt_send_stream(h3, stream_id, data, len, 0) != 0)
+            return;
+    }
+    if (fin)
+        (void)h3_conn_wt_send_stream(h3, stream_id, NULL, 0, 1);
 }
 
 static void quic_h3_wt_datagram_cb(void *arg, uint64_t session_id,
@@ -7226,6 +7499,84 @@ static ssize_t quic_h3_sink_read(void *ctx, void *buf, size_t cap) {
     return -2;
 }
 
+/* Parse an HTTP/1-style trailer line block into owned lower-cased HHeader
+ * fields for HTTP/3 response trailers. Hop-by-hop and framing fields are
+ * skipped. Returns 0 on success (possibly zero fields), -1 on OOM. */
+static int h1_trailers_parse(const Buffer *raw, HHeader **out, size_t *out_n) {
+    HHeader *arr;
+    size_t n = 0, pos = 0;
+    if (out) *out = NULL;
+    if (out_n) *out_n = 0;
+    if (!raw || !raw->len) return 0;
+    arr = calloc(64, sizeof(*arr));
+    if (!arr) return -1;
+    while (pos < raw->len && n < 64) {
+        const char *line = raw->data + pos;
+        const char *nl = memchr(line, '\n', raw->len - pos);
+        size_t llen, nlen, vlen, k;
+        const char *colon, *v, *ve;
+        char *nm, *val;
+        if (!nl) break;
+        llen = (size_t)(nl - line);
+        pos += llen + 1;
+        if (llen && line[llen - 1] == '\r') llen--;
+        if (!llen) continue;
+        colon = memchr(line, ':', llen);
+        if (!colon || colon == line) continue;
+        nlen = (size_t)(colon - line);
+        if (nlen >= 256) continue;
+        for (k = 0; k < nlen; k++) {
+            unsigned char ch = (unsigned char)line[k];
+            if (ch >= 'A' && ch <= 'Z') ch = (unsigned char)(ch + 32);
+            if (!((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') ||
+                  strchr("!#$%&'*+-.^_`|~", (int)ch)))
+                break;
+        }
+        if (k != nlen) continue;
+        {
+            char tmp[256];
+            Slice nm_s;
+            memcpy(tmp, line, nlen);
+            for (k = 0; k < nlen; k++)
+                if (tmp[k] >= 'A' && tmp[k] <= 'Z')
+                    tmp[k] = (char)(tmp[k] + 32);
+            nm_s.p = tmp;
+            nm_s.n = nlen;
+            if (tmp[0] == ':' || header_name_skipped_h2(nm_s) ||
+                slice_ieq(nm_s, "content-length") || slice_ieq(nm_s, "host"))
+                continue;
+        }
+        v = colon + 1;
+        ve = line + llen;
+        while (v < ve && (*v == ' ' || *v == '\t')) v++;
+        while (ve > v && (ve[-1] == ' ' || ve[-1] == '\t')) ve--;
+        vlen = (size_t)(ve - v);
+        nm = malloc(nlen + 1);
+        val = malloc(vlen + 1);
+        if (!nm || !val) { free(nm); free(val); goto fail; }
+        for (k = 0; k < nlen; k++) {
+            char ch = line[k];
+            if (ch >= 'A' && ch <= 'Z') ch = (char)(ch + 32);
+            nm[k] = ch;
+        }
+        nm[nlen] = 0;
+        if (vlen) memcpy(val, v, vlen);
+        val[vlen] = 0;
+        arr[n].name = nm;
+        arr[n].name_len = nlen;
+        arr[n].value = val;
+        arr[n].value_len = vlen;
+        n++;
+    }
+    if (out) *out = arr;
+    if (out_n) *out_n = n;
+    return 0;
+fail:
+    if (n) hpack_headers_free(arr, n);
+    free(arr);
+    return -1;
+}
+
 static void quic_h3_req_finish_stream(QuicH3Req *r) {
     QuicHs *hs;
     if (!r || r->freeing) return;
@@ -7233,7 +7584,22 @@ static void quic_h3_req_finish_stream(QuicH3Req *r) {
     if (!r->stream_fin_sent) {
         r->stream_fin_sent = 1;
         if (hs && hs->h3 && !hs->h3_error) {
-            uint64_t rc = h3_conn_send_data(hs->h3, r->stream_id, NULL, 0, 1);
+            const Buffer *tr = (r->kind == 0 && r->backend && r->head_parsed)
+                                   ? backend_resp_trailers(r->backend)
+                                   : NULL;
+            HHeader *th = NULL;
+            size_t tn = 0;
+            uint64_t rc;
+            if (tr && tr->len &&
+                h1_trailers_parse(tr, &th, &tn) == 0 && tn > 0) {
+                rc = h3_conn_send_trailers(hs->h3, r->stream_id, th, tn, 1);
+            } else {
+                rc = h3_conn_send_data(hs->h3, r->stream_id, NULL, 0, 1);
+            }
+            if (th) {
+                hpack_headers_free(th, tn);
+                free(th);
+            }
             if (rc) hs->h3_error = rc;
         }
     }
@@ -7334,9 +7700,26 @@ static void quic_h3_req_finish_buffered(QuicH3Req *r) {
     }
     blen = r->rc.out.len - hlen;
     {
-        uint64_t rc = h3_conn_respond(hs->h3, r->stream_id, st, hdrs, cnt,
-                                      (const uint8_t *)r->rc.out.data + hlen,
-                                      blen, 1);
+        const Buffer *tr = backend_resp_trailers(r->backend);
+        HHeader *th = NULL;
+        size_t tn = 0;
+        uint64_t rc;
+        if (tr && tr->len &&
+            h1_trailers_parse(tr, &th, &tn) == 0 && tn > 0) {
+            rc = h3_conn_respond(hs->h3, r->stream_id, st, hdrs, cnt,
+                                 (const uint8_t *)r->rc.out.data + hlen,
+                                 blen, 0);
+            if (!rc)
+                rc = h3_conn_send_trailers(hs->h3, r->stream_id, th, tn, 1);
+        } else {
+            rc = h3_conn_respond(hs->h3, r->stream_id, st, hdrs, cnt,
+                                 (const uint8_t *)r->rc.out.data + hlen,
+                                 blen, 1);
+        }
+        if (th) {
+            hpack_headers_free(th, tn);
+            free(th);
+        }
         if (rc) hs->h3_error = rc;
     }
     hpack_headers_free(hdrs, cnt);
@@ -8130,6 +8513,14 @@ static QuicHs *quic_hs_create(int li, QuicUdpConn *c, const QuicHeader *h) {
     }
     memcpy(hs->peer_scid, h->scid, h->scid_len);
     hs->peer_scid_len = h->scid_len;
+    memset(hs->peer_cids, 0, sizeof(hs->peer_cids));
+    hs->peer_cids[0].used = 1;
+    hs->peer_cids[0].seq = 0;
+    hs->peer_cids[0].cid_len = h->scid_len;
+    if (h->scid_len)
+        memcpy(hs->peer_cids[0].cid, h->scid, h->scid_len);
+    hs->peer_cur_seq = 0;
+    hs->peer_retire_prior_to = 0;
     quic_init_to_packet_keys(&ik.client, &hs->read_keys[MF_QUIC_ENC_INITIAL]);
     quic_init_to_packet_keys(&ik.server, &hs->write_keys[MF_QUIC_ENC_INITIAL]);
     hs->have_read[MF_QUIC_ENC_INITIAL] = 1;
@@ -8369,6 +8760,33 @@ static int quic_hs_on_packet(QuicHs *hs, const uint8_t *pkt, size_t pkt_len,
         } else if (f.type == QUIC_FRAME_MAX_STREAM_DATA) {
             QuicTxStream *tse = quic_tx_stream_find(hs, f.stream_id);
             if (tse && f.limit > tse->max) tse->max = f.limit;
+        } else if (f.type == QUIC_FRAME_NEW_CONNECTION_ID) {
+            if (quic_peer_new_cid(hs, &f) != 0) {
+                hs->conn_error = QUIC_ERR_PROTOCOL_VIOLATION;
+                break;
+            }
+        } else if (f.type == QUIC_FRAME_RETIRE_CONNECTION_ID) {
+            int rr = hs->h3ctx.c ? quic_local_cid_retire(hs->h3ctx.c,
+                                                         f.seq) : -1;
+            if (rr < 0) {
+                hs->conn_error = QUIC_ERR_PROTOCOL_VIOLATION;
+                break;
+            }
+            if (rr > 0 && hs->h3ctx.c)
+                quic_issue_cids(hs->h3ctx.c, hs);
+        } else if (f.type == QUIC_FRAME_PATH_CHALLENGE) {
+            uint8_t fb[16];
+            int fn = f.data_len == 8
+                         ? quic_frame_encode_path_response(fb, sizeof(fb),
+                                                           f.data)
+                         : -1;
+            if (fn <= 0 || hs->ctrl.len + (size_t)fn > 900 ||
+                buffer_append(&hs->ctrl, fb, (size_t)fn) != 0) {
+                hs->conn_error = QUIC_ERR_FRAME_ENCODING_ERROR;
+                break;
+            }
+        } else if (f.type == QUIC_FRAME_PATH_RESPONSE) {
+            /* No active path-validation probe outstanding: ignored. */
         } else if (f.type == QUIC_FRAME_RESET_STREAM) {
             if (quic_streams_on_reset(&hs->streams, f.stream_id,
                                       f.final_size) != 0) {
@@ -8825,6 +9243,10 @@ static void quic_hs_flush(int li, QuicUdpConn *c, QuicHs *hs) {
     }
     if (hs->done && hs->have_write[MF_QUIC_ENC_APPDATA]) {
         int n;
+        if (!hs->cids_issued) {
+            hs->cids_issued = 1;
+            quic_issue_cids(c, hs);
+        }
         /* Bound the burst per flush so the peer's UDP receive buffer and our
          * sent-packet tracking table are not overwhelmed before ACKs arrive. */
         for (n = 0; n < 8; n++) {
@@ -8873,11 +9295,19 @@ static void quic_hs_flush(int li, QuicUdpConn *c, QuicHs *hs) {
 }
 
 static QuicUdpConn *quic_udp_find_scid(const uint8_t *cid, size_t len) {
-    unsigned i;
+    unsigned i, k;
     for (i = 0; i < MF_QUIC_UDP_MAX_CONNS; i++) {
-        QuicUdpConn *k = &quic_udp_conns[i];
-        if (k->in_use && k->scid_len == len && memcmp(k->scid, cid, len) == 0)
-            return k;
+        QuicUdpConn *c = &quic_udp_conns[i];
+        if (!c->in_use) continue;
+        if (!c->scid_retired && c->scid_len == len &&
+            memcmp(c->scid, cid, len) == 0)
+            return c;
+        for (k = 0; k < MF_QUIC_MAX_ISSUED_CIDS; k++) {
+            QuicIssuedCid *e = &c->cids[k];
+            if (e->used && e->cid_len == len &&
+                memcmp(e->cid, cid, len) == 0)
+                return c;
+        }
     }
     return NULL;
 }
@@ -8920,8 +9350,106 @@ static void quic_h3_send_close(int li, QuicUdpConn *c, QuicHs *hs,
     quic_udp_send_close_frame(li, c, hs, 1, code);
 }
 
+/* Begin graceful QUIC/HTTP/3 shutdown: advertise GOAWAY with the highest
+ * request stream received, keep draining existing requests, then send
+ * CONNECTION_CLOSE once drained (or at the deadline). */
+static void quic_udp_begin_shutdown(uint64_t deadline) {
+    unsigned i;
+    quic_shutdown_active = 1;
+    quic_shutdown_deadline = deadline;
+    for (i = 0; i < MF_QUIC_UDP_MAX_CONNS; i++) {
+        QuicUdpConn *c = &quic_udp_conns[i];
+        QuicHs *hs;
+        if (!c->in_use) continue;
+        hs = c->hs;
+        if (!hs) continue;
+        hs->draining = 1;
+        hs->drain_deadline = deadline;
+        if (hs->h3 && hs->h3_started && !hs->h3_error &&
+            !h3_conn_goaway_sent(hs->h3)) {
+            uint64_t last = h3_conn_last_request_stream(hs->h3);
+            uint64_t rc = h3_conn_send_goaway(hs->h3, last);
+            if (rc) hs->h3_error = rc;
+        }
+        if (!hs->failed && !hs->h3_error) {
+            (void)quic_h3_reqs_pump(hs);
+            quic_hs_flush((int)i, c, hs);
+        }
+    }
+    quic_udp_drain_shutdown(now_ms());
+}
+
+static unsigned quic_udp_shutdown_pending(void) {
+    unsigned i, n = 0;
+    if (!quic_shutdown_active) return 0;
+    for (i = 0; i < MF_QUIC_UDP_MAX_CONNS; i++)
+        if (quic_udp_conns[i].in_use) n++;
+    return n;
+}
+
+static int quic_hs_drain_done(const QuicHs *hs) {
+    if (!hs) return 1;
+    if (hs->failed || hs->h3_error) return 1;
+    if (hs->h3) {
+        if (h3_conn_has_pending(hs->h3)) return 0;
+        if (h3_conn_active_requests(hs->h3) > 0) return 0;
+    }
+    if (hs->h3_reqs) return 0;
+    if (hs->tx_head || hs->tx_bytes || hs->ctrl.len || hs->dg_head)
+        return 0;
+    if (hs->tx[MF_QUIC_ENC_APPDATA].len) return 0;
+    return 1;
+}
+
+static void quic_udp_drain_shutdown(uint64_t now) {
+    unsigned i;
+    if (!quic_shutdown_active) return;
+    for (i = 0; i < MF_QUIC_UDP_MAX_CONNS; i++) {
+        QuicUdpConn *c = &quic_udp_conns[i];
+        QuicHs *hs;
+        if (!c->in_use) continue;
+        hs = c->hs;
+        if (!hs) {
+            c->in_use = 0;
+            continue;
+        }
+        if (!hs->draining) {
+            hs->draining = 1;
+            hs->drain_deadline = quic_shutdown_deadline;
+        }
+        if (hs->h3 && hs->h3_started && !hs->h3_error &&
+            !h3_conn_goaway_sent(hs->h3)) {
+            uint64_t rc = h3_conn_send_goaway(
+                hs->h3, h3_conn_last_request_stream(hs->h3));
+            if (rc) hs->h3_error = rc;
+        }
+        if (!hs->failed && !hs->h3_error && !hs->conn_error) {
+            (void)quic_h3_reqs_pump(hs);
+            quic_hs_flush((int)i, c, hs);
+        }
+        if (hs->failed || hs->h3_error || hs->conn_error ||
+            quic_hs_drain_done(hs) ||
+            (hs->drain_deadline && now >= hs->drain_deadline)) {
+            if (c->address_validated && !hs->failed) {
+                if (hs->conn_error)
+                    quic_udp_send_close_frame((int)i, c, hs, 0,
+                                              hs->conn_error);
+                else if (hs->h3_error)
+                    quic_udp_send_close_frame((int)i, c, hs, 1,
+                                              hs->h3_error);
+                else
+                    quic_udp_send_close_frame((int)i, c, hs, 0, 0);
+            }
+            quic_hs_free(hs);
+            c->hs = NULL;
+            c->in_use = 0;
+        }
+    }
+}
+
 static void quic_udp_shutdown(void) {
     unsigned i;
+    quic_shutdown_active = 1;
     for (i = 0; i < MF_QUIC_UDP_MAX_CONNS; i++) {
         QuicUdpConn *c = &quic_udp_conns[i];
         if (!c->in_use) continue;
@@ -8933,6 +9461,7 @@ static void quic_udp_shutdown(void) {
         }
         c->in_use = 0;
     }
+    quic_shutdown_active = 0;
 }
 
 static void quic_h3_hs_flush_owned(QuicHs *hs) {
@@ -8944,14 +9473,20 @@ static void quic_h3_hs_flush_owned(QuicHs *hs) {
     if (!c || c->hs != hs) return;
     for (pass = 0; pass < 2; pass++) {
         int prog;
-        if (hs->failed || hs->h3_error) break;
+        if (hs->failed || hs->h3_error || hs->conn_error) break;
         prog = quic_h3_reqs_pump(hs);
-        if (hs->failed || hs->h3_error) break;
+        if (hs->failed || hs->h3_error || hs->conn_error) break;
         quic_hs_flush(li, c, hs);
         if (!prog) break;
-        if (hs->failed || hs->h3_error) break;
+        if (hs->failed || hs->h3_error || hs->conn_error) break;
     }
     if (hs->failed) {
+        quic_hs_free(hs);
+        c->hs = NULL;
+        return;
+    }
+    if (hs->conn_error) {
+        quic_udp_send_close_frame(li, c, hs, 0, hs->conn_error);
         quic_hs_free(hs);
         c->hs = NULL;
         return;
@@ -8965,6 +9500,12 @@ static void quic_h3_hs_flush_owned(QuicHs *hs) {
 
 static void quic_hs_after_rx(int li, QuicUdpConn *c, int new_crypto) {
     if (!c->hs) return;
+    if (c->hs->conn_error) {
+        quic_udp_send_close_frame(li, c, c->hs, 0, c->hs->conn_error);
+        quic_hs_free(c->hs);
+        c->hs = NULL;
+        return;
+    }
     if (c->hs->failed) {
         quic_hs_free(c->hs);
         c->hs = NULL;
@@ -8978,6 +9519,12 @@ static void quic_hs_after_rx(int li, QuicUdpConn *c, int new_crypto) {
     }
     if (new_crypto || !c->hs->done) quic_hs_drive(c->hs);
     if (!c->hs) return;
+    if (c->hs->conn_error) {
+        quic_udp_send_close_frame(li, c, c->hs, 0, c->hs->conn_error);
+        quic_hs_free(c->hs);
+        c->hs = NULL;
+        return;
+    }
     if (c->hs->h3_error) {
         quic_h3_send_close(li, c, c->hs, c->hs->h3_error);
         quic_hs_free(c->hs);
@@ -9002,7 +9549,11 @@ static void quic_hs_after_rx(int li, QuicUdpConn *c, int new_crypto) {
         return;
     }
     if (c->hs) quic_hs_flush(li, c, c->hs);
-    if (c->hs && c->hs->h3_error) {
+    if (c->hs && c->hs->conn_error) {
+        quic_udp_send_close_frame(li, c, c->hs, 0, c->hs->conn_error);
+        quic_hs_free(c->hs);
+        c->hs = NULL;
+    } else if (c->hs && c->hs->h3_error) {
         quic_h3_send_close(li, c, c->hs, c->hs->h3_error);
         quic_hs_free(c->hs);
         c->hs = NULL;
@@ -9028,8 +9579,9 @@ static void quic_handle_datagram(int li, const uint8_t *buf, size_t len,
         if (len < 1 + MF_QUIC_SCID_LEN) return;
         c = quic_udp_find_scid(buf + 1, MF_QUIC_SCID_LEN);
         if (!c) {
-            (void)quic_send_stateless_reset(li, src, srclen, buf + 1,
-                                            MF_QUIC_SCID_LEN, len);
+            if (!quic_shutdown_active)
+                (void)quic_send_stateless_reset(li, src, srclen, buf + 1,
+                                                MF_QUIC_SCID_LEN, len);
             return;
         }
         if (!c->address_validated || !c->hs) return;
@@ -9056,6 +9608,7 @@ static void quic_handle_datagram(int li, const uint8_t *buf, size_t len,
     }
     if (h.packet_type == QUIC_PKT_0RTT) {
         QuicUdpConn *qc = NULL;
+        if (quic_shutdown_active) return;
         for (i = 0; i < MF_QUIC_UDP_MAX_CONNS; i++) {
             QuicUdpConn *k = &quic_udp_conns[i];
             if (k->in_use && k->scid_len == h.dcid_len &&
@@ -9094,10 +9647,10 @@ static void quic_handle_datagram(int li, const uint8_t *buf, size_t len,
         }
     }
     if (c && !quic_peer_equal(&c->peer, src)) {
-        /* Off-path packet reusing a CID from a different address. */
-        if (!c->address_validated) return;
-        c->peer = *src;
-        c->peer_len = srclen;
+        /* disable_active_migration is advertised: packets from a different
+         * address are rejected (no active migration; NAT rebinding requires
+         * a new connection/Retry validation). */
+        return;
     }
 
     if (h.packet_type == QUIC_PKT_HANDSHAKE) {
@@ -9123,6 +9676,7 @@ static void quic_handle_datagram(int li, const uint8_t *buf, size_t len,
             c->aa.address_validated = 1;
         }
     } else {
+        if (quic_shutdown_active) return;
         c = quic_udp_alloc(now, idle_ms);
         if (!c) return;
         if (mf_random_bytes(c->scid, MF_QUIC_SCID_LEN) != 0)
@@ -9235,6 +9789,12 @@ static void quic_udp_handle_timers(void) {
         if (!c->in_use || !c->hs) continue;
         hs = c->hs;
         if (hs->failed) {
+            quic_hs_free(hs);
+            c->hs = NULL;
+            continue;
+        }
+        if (hs->conn_error) {
+            quic_udp_send_close_frame((int)i, c, hs, 0, hs->conn_error);
             quic_hs_free(hs);
             c->hs = NULL;
             continue;
@@ -9731,7 +10291,14 @@ static int cache_global_init(void) {
 
 static pid_t spawn_worker(void) {
     pid_t master = getpid();
-    pid_t pid = fork();
+    pid_t pid;
+    unsigned li;
+    /* Bind a private UDP socket per worker (SO_REUSEPORT) so the kernel's
+     * 4-tuple hash pins each QUIC connection to one worker; sharing a single
+     * inherited UDP socket would scatter packets/ACKs across workers. */
+    for (li = 0; li < quic_listener_count; li++)
+        quic_listeners[li].fd = make_quic_listener(&quic_listeners[li].address);
+    pid = fork();
     if (pid == 0) {
 #ifdef __linux__
         /* If the master disappears, do not linger as an orphaned listener. */
@@ -9740,6 +10307,10 @@ static pid_t spawn_worker(void) {
         if (getppid() != master) _exit(0);
         worker_loop();
         _exit(0);
+    }
+    for (li = 0; li < quic_listener_count; li++) {
+        if (quic_listeners[li].fd >= 0) close(quic_listeners[li].fd);
+        quic_listeners[li].fd = -1;
     }
     return pid;
 }
@@ -9756,8 +10327,6 @@ static int run_master(void) {
         listeners[i].fd = make_listener(&listeners[i].address);
         listeners[i].max_conns = cfg.max_connections;
     }
-    for (i = 0; i < quic_listener_count; i++)
-        quic_listeners[i].fd = make_quic_listener(&quic_listeners[i].address);
     if (cfg.pid_file[0] && write_pid_file(cfg.pid_file) != 0) {
         fprintf(stderr, "minnow: pid_file %s: %s\n", cfg.pid_file,
                 strerror(errno));
@@ -9906,20 +10475,9 @@ static void worker_loop(void) {
         memset(&qev, 0, sizeof(qev));
         qev.events = EPOLLIN;
         qev.data.ptr = (void *)((uintptr_t)((quic_listeners[li].fd << 8) | 6));
-#ifdef EPOLLEXCLUSIVE
-        qev.events |= EPOLLEXCLUSIVE;
-#endif
         if (epoll_ctl(ep_fd, EPOLL_CTL_ADD, quic_listeners[li].fd, &qev)) {
-#ifdef EPOLLEXCLUSIVE
-            qev.events &= ~(unsigned)EPOLLEXCLUSIVE;
-            if (epoll_ctl(ep_fd, EPOLL_CTL_ADD, quic_listeners[li].fd, &qev)) {
-                perror("epoll_ctl quic listen");
-                exit(1);
-            }
-#else
             perror("epoll_ctl quic listen");
             exit(1);
-#endif
         }
     }
     if (cache_global_init() != 0) exit(1);
@@ -9938,7 +10496,8 @@ static void worker_loop(void) {
     {
     int shutting_down = 0;
     uint64_t shutdown_deadline = 0;
-    while (!shutting_down || active_conns > 0) {
+    while (!shutting_down || active_conns > 0 ||
+           quic_udp_shutdown_pending() > 0) {
         int timeout = -1;
         int n, i;
         mf_log_handle_reopen();
@@ -9955,12 +10514,11 @@ static void worker_loop(void) {
                 }
             }
             for (li = 0; li < quic_listener_count; li++) {
-                if (quic_listeners[li].fd >= 0) {
-                    epoll_ctl(ep_fd, EPOLL_CTL_DEL, quic_listeners[li].fd, NULL);
-                    close(quic_listeners[li].fd);
-                    quic_listeners[li].fd = -1;
-                }
+                /* Keep QUIC listeners readable while draining so ACKs and
+                 * stream completion arrive; new connections are rejected in
+                 * quic_handle_datagram() while quic_shutdown_active. */
             }
+            quic_udp_begin_shutdown(shutdown_deadline);
             {
                 Conn *kk = dl_head;
                 while (kk) {
@@ -9983,7 +10541,9 @@ static void worker_loop(void) {
                 }
             }
         }
-        if (shutting_down && active_conns == 0) break;
+        if (shutting_down && active_conns == 0 &&
+            quic_udp_shutdown_pending() == 0)
+            break;
         if (shutting_down && now_ms() >= shutdown_deadline) break;
         /* Zero-downtime config reload: pick up config path/generation
          * published in the SHM control block by the admin `reload`
@@ -10042,6 +10602,7 @@ static void worker_loop(void) {
         dl_sweep();
         quic_udp_sweep(now_ms());
         quic_udp_handle_timers();
+        if (shutting_down) quic_udp_drain_shutdown(now_ms());
         for (i = 0; i < n; i++) {
             if (events[i].data.ptr && (((uintptr_t)events[i].data.ptr & 7u) == 2u)) {
                 /* Listener socket event: data.ptr is (fd << 8) | 2. The
