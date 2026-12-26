@@ -55,11 +55,16 @@ void quic_recovery_init(QuicRecovery *r, const QuicRecoveryCallbacks *cb,
     r->fast_convergence = 0;
 }
 
-static QuicSentPacket *find_free_slot(QuicRecovery *r) {
-    size_t i;
-    for (i = 0; i < QUIC_REC_MAX_SENT; i++)
-        if (!r->sent[i].in_use) return &r->sent[i];
-    return NULL;
+/* Active sent packets are kept compact in sent[0..sent_count-1]. Scanning
+ * only sent_count entries keeps ACK/loss processing O(in-flight) instead of
+ * walking all QUIC_REC_MAX_SENT slots on every ACK. */
+static void sent_remove_at(QuicRecovery *r, size_t idx) {
+    if (idx + 1 < r->sent_count) {
+        memmove(&r->sent[idx], &r->sent[idx + 1],
+                (r->sent_count - idx - 1) * sizeof(r->sent[0]));
+    }
+    r->sent_count--;
+    memset(&r->sent[r->sent_count], 0, sizeof(r->sent[0]));
 }
 
 int quic_recovery_on_packet_sent(QuicRecovery *r, int space, uint64_t pn,
@@ -68,8 +73,8 @@ int quic_recovery_on_packet_sent(QuicRecovery *r, int space, uint64_t pn,
                                  uint64_t user) {
     QuicSentPacket *p;
     if (!r || space < 0 || space >= QUIC_REC_PN_SPACES) return -1;
-    p = find_free_slot(r);
-    if (!p) return -1;
+    if (r->sent_count >= QUIC_REC_MAX_SENT) return -1;
+    p = &r->sent[r->sent_count];
     memset(p, 0, sizeof(*p));
     p->in_use = 1;
     p->space = space;
@@ -220,27 +225,29 @@ static size_t detect_space_lost(QuicRecovery *r, int space, uint64_t now_us,
     if (loss_delay < QUIC_REC_GRANULARITY_US)
         loss_delay = QUIC_REC_GRANULARITY_US;
     lost_send_time = now_us > loss_delay ? now_us - loss_delay : 0;
-    for (i = 0; i < QUIC_REC_MAX_SENT; i++) {
+    for (i = 0; i < r->sent_count; ) {
         QuicSentPacket *p = &r->sent[i];
         int lost = 0;
-        if (!p->in_use || p->space != space) continue;
-        if (p->pn > r->largest_acked[space]) continue;
+        if (p->space != space) { i++; continue; }
+        if (p->pn > r->largest_acked[space]) { i++; continue; }
         if (p->time_sent_us <= lost_send_time ||
             (r->largest_acked[space] >= QUIC_REC_PACKET_THRESHOLD &&
              p->pn <= r->largest_acked[space] - QUIC_REC_PACKET_THRESHOLD))
             lost = 1;
         if (lost) {
-            if (n < outcap) out[n] = *p;
+            QuicSentPacket cp = *p;
+            uint64_t pn = cp.pn, user = cp.user;
+            if (n < outcap) out[n] = cp;
             n++;
-            p->in_use = 0;
-            r->sent_count--;
             if (r->cb.on_lost)
-                r->cb.on_lost(r->cb.arg, space, p->pn, p->user);
+                r->cb.on_lost(r->cb.arg, space, pn, user);
+            sent_remove_at(r, i);
         } else {
             uint64_t lt = p->time_sent_us > UINT64_MAX - loss_delay
                               ? UINT64_MAX : p->time_sent_us + loss_delay;
             if (r->loss_time[space] == 0 || lt < r->loss_time[space])
                 r->loss_time[space] = lt;
+            i++;
         }
     }
     return n;
@@ -315,16 +322,18 @@ size_t quic_recovery_on_ack(QuicRecovery *r, int space, uint64_t largest_acked,
         r->largest_acked[space] = largest_acked;
         r->has_largest_acked[space] = 1;
     }
-    for (i = 0; i < QUIC_REC_MAX_SENT; i++) {
+    for (i = 0; i < r->sent_count; ) {
         QuicSentPacket *p = &r->sent[i];
-        if (!p->in_use || p->space != space) continue;
-        if (!ranges_cover(ranges, nranges, p->pn)) continue;
+        if (p->space != space || !ranges_cover(ranges, nranges, p->pn)) {
+            i++;
+            continue;
+        }
         newly[nnew] = *p;
+        newly[nnew].in_use = 0;
         if (p->pn == largest_acked) largest_new = &newly[nnew];
         if (p->ack_eliciting) has_ack_eliciting = 1;
         nnew++;
-        p->in_use = 0;
-        r->sent_count--;
+        sent_remove_at(r, i);
     }
     if (nnew == 0) return 0;
     if (largest_new) {
@@ -391,14 +400,16 @@ uint64_t quic_recovery_loss_time(const QuicRecovery *r) {
 void quic_recovery_discard_space(QuicRecovery *r, int space) {
     size_t i;
     if (!r || space < 0 || space >= QUIC_REC_PN_SPACES) return;
-    for (i = 0; i < QUIC_REC_MAX_SENT; i++) {
+    for (i = 0; i < r->sent_count; ) {
         QuicSentPacket *p = &r->sent[i];
-        if (!p->in_use || p->space != space) continue;
-        subtract_in_flight(r, p, 1);
-        if (r->cb.on_discarded)
-            r->cb.on_discarded(r->cb.arg, space, p->pn, p->user);
-        p->in_use = 0;
-        r->sent_count--;
+        if (p->space != space) { i++; continue; }
+        {
+            QuicSentPacket cp = *p;
+            subtract_in_flight(r, &cp, 1);
+            if (r->cb.on_discarded)
+                r->cb.on_discarded(r->cb.arg, space, cp.pn, cp.user);
+        }
+        sent_remove_at(r, i);
     }
     r->time_of_last_ack_eliciting_us[space] = 0;
     r->ack_eliciting_in_flight[space] = 0;
