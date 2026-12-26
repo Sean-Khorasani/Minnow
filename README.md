@@ -577,35 +577,38 @@ worker-scaling data and limitations are in [`BENCHMARKS.md`](BENCHMARKS.md).
 
 | Scenario | Minnow | nginx 1.24.0 | Caddy 2.11.9 |
 |---|---:|---:|---:|
-| Static 1 KiB keep-alive, c=1 | 31,493 req/s | 29,127 req/s (Minnow 1.08x) | 13,480 req/s (2.34x) |
-| Static 1 KiB keep-alive, c=20 | 373,486 req/s | 179,385 req/s (2.08x) | 112,408 req/s (3.32x) |
-| Static 1 KiB keep-alive, c=100 | 358,819 req/s | 211,474 req/s (1.70x) | 132,434 req/s (2.71x) |
-| Connection churn, c=20 | 58,632 req/s | 49,031 req/s (1.20x) | 43,545 req/s (1.35x) |
-| 64 KiB cached, c=20 | 122,469 req/s | 112,625 req/s (1.09x) | 61,780 req/s (1.98x) |
-| 1 MiB streamed, c=8 (`ab`) | 9,559 req/s | 9,718 req/s (0.98x) | 7,249 req/s (1.32x) |
-| 404 / 206 range / 304, c=20 | 240,355 / 250,918 / 228,762 req/s | 182,906 / 167,690 / 179,566 req/s | 114,243 / 101,720 / 107,877 req/s |
+| Static 1 KiB keep-alive, c=1 | 33,121 req/s | 31,388 req/s (Minnow 1.06x) | 13,547 req/s (2.44x) |
+| Static 1 KiB keep-alive, c=20 | 368,295 req/s | 171,310 req/s (2.15x) | 114,970 req/s (3.20x) |
+| Static 1 KiB keep-alive, c=100 | 349,196 req/s | 200,257 req/s (1.74x) | 136,159 req/s (2.56x) |
+| Connection churn, c=20 | 56,331 req/s | 45,151 req/s (1.25x) | 43,842 req/s (1.28x) |
+| 64 KiB cached, c=20 | 126,436 req/s | 118,783 req/s (1.06x) | 65,079 req/s (1.94x) |
+| 1 MiB streamed, c=8 (`ab`) | 9,496 req/s | 9,503 req/s (1.00x) | 7,332 req/s (1.30x) |
+| 404 / 206 range / 304, c=20 | 235,611 / 242,486 / 226,081 req/s | 165,220 / 167,658 / 160,382 req/s | 113,569 / 109,760 / 101,250 req/s |
 
-On a multi-threaded `wrk -t4 -c8 -d1s` 1 MiB comparison (where a single `ab`
-client is no longer the bottleneck), Minnow measured 27,154 req/s versus
-nginx 24,180 req/s.
+On a multi-threaded `wrk -t4 -c8 -d2s` 1 MiB comparison (where a single `ab`
+client is no longer the bottleneck), Minnow measured 26,394 req/s versus
+nginx 23,881 req/s (1.11x).
 
 Additional Minnow measurements:
 
 | Scenario | Result |
 |---|---:|
-| Static 1 KiB keep-alive, c=200 / c=100 | 313,414 / 353,721 req/s |
-| API gateway auth + response transform, c=20 | 300,000 req/s |
-| API gateway HMAC signing, c=20 | 145,723 req/s |
-| TLS 1.3 keep-alive, c=20 (`ab` OpenSSL client) | 105,626 req/s |
-| Dynamic gzip / gzip sidecar, c=20 | 182,216 / 222,850 req/s |
-| HTTP/2 cleartext / TLS, 1 KiB, c=20 (`h2load`) | 300,734 / 254,768 req/s |
-| HTTP/2 cleartext / TLS, 1 MiB, c=8 (`h2load`) | 5,682 / 2,052 req/s |
-| HTTP/3, 1 KiB / 64 KiB / 1 MiB (single QUIC connection) | 68,501 / 7,158 / 352 req/s |
-| HTTP/3 TLS 1 MiB vs nginx HTTP/2 TLS (`h2load`) | 2,052 vs 1,680 req/s (1.22x) |
-| Compression sidecar `.br` vs dynamic gzip (64 KiB) | 259,821 vs 173,461 req/s (1.50x) |
-| wrk closed-loop, static 1 KiB c=20 | 287,421 req/s; p50 33 µs, p99 255 µs |
+| Static 1 KiB keep-alive, c=200 / c=100 | 311,510 / 371,909 req/s |
+| API gateway auth + response transform, c=20 | 317,259 req/s |
+| API gateway HMAC signing, c=20 | 142,232 req/s |
+| TLS 1.3 keep-alive, c=20 (`ab` OpenSSL client) | 107,635 req/s |
+| Dynamic gzip / gzip sidecar, c=20 | 195,542 / 259,785 req/s |
+| HTTP/2 cleartext / TLS, 1 KiB, c=20 (`h2load`) | 289,589 / 246,966 req/s |
+| HTTP/2 cleartext / TLS, 1 MiB, c=8 (`h2load`) | 5,685 / 2,018 req/s |
+| HTTP/2 TLS vs nginx HTTP/2 TLS (`h2load`, 1 KiB / 64 KiB / 1 MiB) | 1.83x / 1.38x / 1.24x |
+| HTTP/3 single connection, 1 KiB / 64 KiB / 1 MiB | 67,878 / 12,178 / 833 req/s (763.0 / 833.3 MiB/s at 64 KiB / 1 MiB) |
+| HTTP/3 four workers, 8 connections, 1 KiB / 64 KiB / 1 MiB | 184,011 / 20,075 / 1,445 req/s (1,257.8 / 1,445.9 MiB/s at 64 KiB / 1 MiB) |
+| HTTP/3 vs Caddy (1 KiB / 64 KiB / 1 MiB, single connection) | 2.04x / 1.44x / 1.20x |
+| HTTP/3 vs Caddy (four workers, 8 connections) | 4.06x / 1.29x / 1.39x |
+| Compression sidecar `.br` vs dynamic gzip (64 KiB) | 265,491 vs 177,544 req/s (1.50x) |
+| wrk closed-loop, static 1 KiB c=20 | 305,694 req/s; p50 30 µs, p99 168 µs |
 | Binary size (LTO stripped OpenSSL 4.1.1 zlib release) | 477,424 B |
-| Idle RSS (full TLS/QUIC configuration) | 9,660 KiB |
+| Idle RSS (full TLS/QUIC configuration) | 9,696 KiB |
 
 `wrk` and `ab` are closed-loop load generators; tail numbers are observed
 percentiles, not coordinated-omission-corrected latency. Results vary with
@@ -662,8 +665,10 @@ release/
   reads file-backed bodies directly into DATA frames. Multi-worker startup
   preloads the docroot before fork for copy-on-write sharing across workers.
 - HTTP/2 applies RFC 9218 urgency from Priority headers and `PRIORITY_UPDATE`
-  frames; HTTP/3 QUIC packets batch output and reuse per-thread crypto
-  contexts, with bounded replay/connection-ID tables.
+  frames; HTTP/3 batches UDP output with Linux UDP GSO (per-datagram
+  fallback), prioritizes retransmissions ahead of flow-control-blocked new
+  data, reuses per-thread crypto contexts and keeps bounded
+  replay/connection-ID tables.
 - Backends are nonblocking state machines driven by the same event loop;
   connection deadlines use a sorted timer list as the `epoll_wait` timeout.
 - HTTP/2 (`src/http2.c`, `src/hpack.c`) and HTTP/3/QUIC
