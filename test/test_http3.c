@@ -412,6 +412,18 @@ static int append_varint(Buffer *out, uint64_t v) {
     return buffer_append(out, b, (size_t)n);
 }
 
+static int append_capsule_u64(Buffer *out, uint64_t type, uint64_t value) {
+    Buffer v = {0};
+    int r = 0;
+    if (append_varint(&v, value) != 0 ||
+        append_varint(out, type) != 0 ||
+        append_varint(out, (uint64_t)v.len) != 0 ||
+        (v.len && buffer_append(out, v.data, v.len)) != 0)
+        r = -1;
+    buffer_free(&v);
+    return r;
+}
+
 static int build_request_block(const HpackField *fields, size_t n, Buffer *out) {
     QpackEncoder enc;
     Buffer sec = {0};
@@ -1330,6 +1342,308 @@ static void test_async_response_and_trailers(void) {
     }
 }
 
+static void test_wt_capsule_flow_control(void) {
+    TestCtx ctx;
+    H3Settings local, cs;
+    H3Conn *h3;
+    static const HpackField cf[] = {
+        { ":method", 7, "CONNECT", 7, 0 },
+        { ":scheme", 7, "https", 5, 0 },
+        { ":authority", 10, "alpha.local", 11, 0 },
+        { ":path", 5, "/wt", 3, 0 },
+        { ":protocol", 9, "webtransport-h3", 15, 0 },
+    };
+    Buffer req = {0}, cap = {0}, frame = {0};
+    size_t req_len, pos;
+    uint64_t v = 0, used = 0;
+    SentChunk *sc = NULL;
+    int ok = 1;
+
+    memset(&local, 0, sizeof(local));
+    local.max_field_section_size = 65536;
+    local.has_max_field_section_size = 1;
+    local.enable_connect_protocol = 1;
+    local.h3_datagram = 1;
+    local.enable_webtransport = 1;
+    local.wt_initial_max_streams_uni = 2;
+    local.wt_initial_max_streams_bidi = 2;
+    local.wt_initial_max_data = 8;
+    h3 = make_conn(&ctx, &local);
+    if (!h3 || h3_conn_start(h3) != 0) ok = 0;
+    h3_settings_defaults(&cs);
+    cs.max_field_section_size = 65536;
+    cs.has_max_field_section_size = 1;
+    cs.h3_datagram = 1;
+    cs.enable_webtransport = 1;
+    cs.wt_initial_max_streams_bidi = 1;
+    cs.wt_initial_max_streams_uni = 1;
+    cs.wt_initial_max_data = 5;
+    feed_client_control(h3, &cs, 1);
+    if (build_request_block(cf, 5, &req) != 0) ok = 0;
+    req_len = req.len;
+    if (h3_conn_on_stream(h3, 0, 0, (const uint8_t *)req.data, req.len, 0) != 0)
+        ok = 0;
+    if (!h3_conn_wt_session_active(h3, 0)) ok = 0;
+
+    /* Peer-granted limits: one bidi, one uni, 5 data bytes. */
+    if (h3_conn_wt_session_limits(h3, 0, &v, NULL, NULL, &used) != 0 ||
+        v != 5 || used != 0)
+        ok = 0;
+    if (h3_conn_wt_open_stream(h3, 0, 0) != 1) ok = 0;
+    if (!find_sent(&ctx, 1, 0, &sc) || sc->data.len != 3 ||
+        (uint8_t)sc->data.data[0] != 0x40 ||
+        (uint8_t)sc->data.data[1] != H3_WT_STREAM_SIGNAL ||
+        (uint8_t)sc->data.data[2] != 0)
+        ok = 0;
+    if (h3_conn_wt_open_stream(h3, 0, 0) != 0) ok = 0; /* limit 1 */
+    if (h3_conn_wt_open_stream(h3, 0, 1) != 15) ok = 0;
+    if (!find_sent(&ctx, 15, 0, &sc) || sc->data.len != 3 ||
+        (uint8_t)sc->data.data[0] != 0x40 ||
+        (uint8_t)sc->data.data[1] != H3_STREAM_WEBTRANSPORT ||
+        (uint8_t)sc->data.data[2] != 0)
+        ok = 0;
+    if (h3_conn_wt_open_stream(h3, 0, 1) != 0) ok = 0; /* limit 1 */
+    if (h3_conn_wt_send_stream(h3, 1, (const uint8_t *)"abc", 3, 0) != 0) ok = 0;
+    if (h3_conn_wt_send_stream(h3, 1, (const uint8_t *)"def", 3, 0) != -1)
+        ok = 0; /* 6 > 5 */
+    h3_conn_wt_session_limits(h3, 0, &v, NULL, NULL, &used);
+    if (v != 5 || used != 3) ok = 0;
+
+    /* Client raises MAX_DATA to 20 and MAX_STREAMS_BIDI to 2 by capsule. */
+    {
+        Buffer capb = {0};
+        int n;
+        append_capsule_u64(&capb, H3_WT_MAX_DATA, 20);
+        h3_frame_encode(&frame, H3_FRAME_DATA,
+                        (const uint8_t *)capb.data, capb.len);
+        if (h3_conn_on_stream(h3, 0, req_len, (const uint8_t *)frame.data,
+                              frame.len, 0) != 0)
+            ok = 0;
+        pos = req_len + frame.len;
+        buffer_free(&capb);
+        buffer_free(&frame);
+        append_capsule_u64(&capb, H3_WT_MAX_STREAMS_BIDI, 2);
+        h3_frame_encode(&frame, H3_FRAME_DATA,
+                        (const uint8_t *)capb.data, capb.len);
+        if (h3_conn_on_stream(h3, 0, pos, (const uint8_t *)frame.data,
+                              frame.len, 0) != 0)
+            ok = 0;
+        pos += frame.len;
+        buffer_free(&capb);
+        buffer_free(&frame);
+        (void)n;
+    }
+    h3_conn_wt_session_limits(h3, 0, &v, NULL, NULL, &used);
+    if (v != 20 || used != 3) ok = 0;
+    if (h3_conn_wt_send_stream(h3, 1, (const uint8_t *)"def", 3, 0) != 0) ok = 0;
+    h3_conn_wt_session_limits(h3, 0, &v, NULL, NULL, &used);
+    if (used != 6) ok = 0;
+    if (h3_conn_wt_open_stream(h3, 0, 0) != 5) ok = 0; /* new limit 2 */
+
+    /* Client data on a server-initiated bidi stream reaches wt_stream and
+     * counts against local receive limits (8 bytes across all WT streams). */
+    if (h3_conn_on_stream(h3, 1, 0, (const uint8_t *)"cli", 3, 0) != 0 ||
+        ctx.wt_calls < 1 || ctx.wt_session != 0 || ctx.wt_is_uni != 0)
+        ok = 0;
+
+    /* Local rx limits: 8 bytes total; valid WT bidi streams use ids 4/8. */
+    {
+        Buffer wt = {0};
+        append_varint(&wt, H3_WT_STREAM_SIGNAL);
+        append_varint(&wt, 0);
+        buffer_append(&wt, "1234", 4);
+        if (h3_conn_on_stream(h3, 4, 0, (const uint8_t *)wt.data,
+                              wt.len, 0) != 0)
+            ok = 0;
+        buffer_free(&wt);
+    }
+    {
+        Buffer wt = {0};
+        append_varint(&wt, H3_WT_STREAM_SIGNAL);
+        append_varint(&wt, 0);
+        buffer_append(&wt, "12345", 5); /* 3+4+5 > 8 */
+        if (h3_conn_on_stream(h3, 8, 0, (const uint8_t *)wt.data,
+                              wt.len, 0) != H3_ERR_WT_FLOW_CONTROL_ERROR)
+            ok = 0;
+        buffer_free(&wt);
+    }
+
+    buffer_free(&req);
+    h3_conn_destroy(h3);
+    ctx_free(&ctx);
+
+    /* Decreasing a peer-granted limit is a flow-control error. */
+    {
+        TestCtx c3;
+        H3Settings l3, s3;
+        H3Conn *h3d;
+        Buffer r3 = {0}, cb = {0}, fr = {0};
+        size_t off;
+        int dok = 1;
+        memset(&l3, 0, sizeof(l3));
+        l3.max_field_section_size = 65536;
+        l3.has_max_field_section_size = 1;
+        l3.enable_connect_protocol = 1;
+        l3.h3_datagram = 1;
+        l3.enable_webtransport = 1;
+        l3.wt_initial_max_streams_bidi = 2;
+        l3.wt_initial_max_streams_uni = 2;
+        l3.wt_initial_max_data = 64;
+        h3d = make_conn(&c3, &l3);
+        if (!h3d || h3_conn_start(h3d) != 0) dok = 0;
+        h3_settings_defaults(&s3);
+        s3.h3_datagram = 1;
+        s3.enable_webtransport = 1;
+        s3.wt_initial_max_streams_bidi = 2;
+        s3.wt_initial_max_streams_uni = 2;
+        s3.wt_initial_max_data = 20;
+        feed_client_control(h3d, &s3, 1);
+        if (build_request_block(cf, 5, &r3) != 0) dok = 0;
+        if (h3_conn_on_stream(h3d, 0, 0, (const uint8_t *)r3.data,
+                              r3.len, 0) != 0)
+            dok = 0;
+        off = r3.len;
+        append_capsule_u64(&cb, H3_WT_MAX_DATA, 30);
+        h3_frame_encode(&fr, H3_FRAME_DATA,
+                        (const uint8_t *)cb.data, cb.len);
+        if (h3_conn_on_stream(h3d, 0, off, (const uint8_t *)fr.data,
+                              fr.len, 0) != 0)
+            dok = 0;
+        off += fr.len;
+        buffer_free(&cb); buffer_free(&fr);
+        append_capsule_u64(&cb, H3_WT_MAX_DATA, 4);
+        h3_frame_encode(&fr, H3_FRAME_DATA,
+                        (const uint8_t *)cb.data, cb.len);
+        if (h3_conn_on_stream(h3d, 0, off, (const uint8_t *)fr.data,
+                              fr.len, 0) != H3_ERR_WT_FLOW_CONTROL_ERROR)
+            dok = 0;
+        buffer_free(&cb); buffer_free(&fr);
+        buffer_free(&r3);
+        h3_conn_destroy(h3d);
+        ctx_free(&c3);
+        check(dok, "wt-decreasing-limit-rejected");
+    }
+
+    /* Local stream-count limit: second incoming WT bidi stream exceeds 1. */
+    {
+        TestCtx c2;
+        H3Settings l2, s2;
+        H3Conn *h2;
+        Buffer r2 = {0}, wt = {0};
+        int cok = 1;
+        memset(&l2, 0, sizeof(l2));
+        l2.max_field_section_size = 65536;
+        l2.has_max_field_section_size = 1;
+        l2.enable_connect_protocol = 1;
+        l2.h3_datagram = 1;
+        l2.enable_webtransport = 1;
+        l2.wt_initial_max_streams_bidi = 1;
+        l2.wt_initial_max_streams_uni = 1;
+        l2.wt_initial_max_data = 64;
+        h2 = make_conn(&c2, &l2);
+        if (!h2 || h3_conn_start(h2) != 0) cok = 0;
+        h3_settings_defaults(&s2);
+        s2.h3_datagram = 1;
+        s2.enable_webtransport = 1;
+        s2.wt_initial_max_streams_bidi = 4;
+        s2.wt_initial_max_streams_uni = 4;
+        s2.wt_initial_max_data = 64;
+        feed_client_control(h2, &s2, 1);
+        if (build_request_block(cf, 5, &r2) != 0) cok = 0;
+        if (h3_conn_on_stream(h2, 0, 0, (const uint8_t *)r2.data,
+                              r2.len, 0) != 0)
+            cok = 0;
+        append_varint(&wt, H3_WT_STREAM_SIGNAL);
+        append_varint(&wt, 0);
+        buffer_append(&wt, "a", 1);
+        if (h3_conn_on_stream(h2, 4, 0, (const uint8_t *)wt.data,
+                              wt.len, 0) != 0)
+            cok = 0;
+        if (h3_conn_on_stream(h2, 8, 0, (const uint8_t *)wt.data,
+                              wt.len, 0) != H3_ERR_WT_FLOW_CONTROL_ERROR)
+            cok = 0;
+        buffer_free(&wt);
+        buffer_free(&r2);
+        h3_conn_destroy(h2);
+        ctx_free(&c2);
+        check(cok, "wt-incoming-stream-limit");
+    }
+
+    buffer_free(&cap);
+    check(ok, "http3-wt-capsule-flow-control");
+}
+
+static void test_goaway_and_drain(void) {
+    TestCtx ctx;
+    H3Settings local, cs;
+    H3Conn *h3;
+    static const HpackField fields[] = {
+        { ":method", 7, "GET", 3, 0 },
+        { ":scheme", 7, "https", 5, 0 },
+        { ":authority", 10, "alpha.local", 11, 0 },
+        { ":path", 5, "/", 1, 0 },
+    };
+    static const HHeader rh[] = {
+        { (char *)"content-type", 12, (char *)"text/plain", 10 },
+    };
+    Buffer req = {0};
+    SentChunk *ctrl = NULL;
+    size_t before;
+    int ok = 1;
+
+    memset(&local, 0, sizeof(local));
+    local.max_field_section_size = 65536;
+    local.has_max_field_section_size = 1;
+    h3 = make_conn(&ctx, &local);
+    ctx.defer_serve = 1;
+    if (!h3 || h3_conn_start(h3) != 0) ok = 0;
+    h3_settings_defaults(&cs);
+    feed_client_control(h3, &cs, 1);
+
+    /* One request starts and is deferred. */
+    if (build_request_block(fields, 4, &req) != 0) ok = 0;
+    if (h3_conn_on_stream(h3, 0, 0, (const uint8_t *)req.data,
+                          req.len, 1) != 0) ok = 0;
+    if (ctx.serve_calls != 1 || h3_conn_last_request_stream(h3) != 0 ||
+        h3_conn_active_requests(h3) != 1) ok = 0;
+
+    /* GOAWAY advertises last stream 0 (low bits masked) on control stream. */
+    if (h3_conn_send_goaway(h3, 3) != 0) ok = 0;
+    if (!h3_conn_goaway_sent(h3) || h3_conn_goaway_last_stream(h3) != 0)
+        ok = 0;
+    if (!find_sent(&ctx, 3, 1, &ctrl)) ok = 0;
+    else {
+        H3Frame f;
+        uint64_t id = 1;
+        size_t consumed = 0;
+        if (h3_frame_decode((const uint8_t *)ctrl->data.data,
+                            ctrl->data.len, &f, &consumed) != 0 ||
+            f.type != H3_FRAME_GOAWAY ||
+            h3_varint_decode(f.payload, f.payload_len, &id, &consumed) != 0 ||
+            id != 0)
+            ok = 0;
+    }
+    before = ctx.nsent;
+    if (h3_conn_send_goaway(h3, 0) != 0 || ctx.nsent != before) ok = 0;
+
+    /* New request stream 4 after GOAWAY is ignored; no serve callback. */
+    buffer_clear(&req);
+    if (build_request_block(fields, 4, &req) != 0) ok = 0;
+    if (h3_conn_on_stream(h3, 4, 0, (const uint8_t *)req.data,
+                          req.len, 1) != 0) ok = 0;
+    if (ctx.serve_calls != 1) ok = 0;
+
+    /* Deferred response on the accepted stream still completes. */
+    if (h3_conn_respond(h3, 0, 200, rh, 1,
+                        (const uint8_t *)"ok", 2, 1) != 0) ok = 0;
+    if (h3_conn_active_requests(h3) != 0) ok = 0;
+
+    buffer_free(&req);
+    h3_conn_destroy(h3);
+    ctx_free(&ctx);
+    check(ok, "http3-goaway-drain");
+}
+
 int main(void) {
     test_varint_frame_codec();
     test_settings_codec();
@@ -1343,6 +1657,8 @@ int main(void) {
     test_http3_datagrams_and_webtransport();
     test_http3_datagram_errors();
     test_async_response_and_trailers();
+    test_goaway_and_drain();
+    test_wt_capsule_flow_control();
     if (failures) {
         fprintf(stderr, "%d HTTP/3 test(s) failed\n", failures);
         return 1;
