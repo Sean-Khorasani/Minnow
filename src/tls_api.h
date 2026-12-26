@@ -134,6 +134,11 @@ int mf_tls_context_set_alpn(MfTlsContext *ctx, const char *protocols,
  * called before fork. Returns 0 on success, -1 when tickets are requested
  * but unavailable in this build. */
 int mf_tls_context_set_tickets(MfTlsContext *ctx, int enabled);
+/* Maximum ticket age accepted for QUIC 0-RTT early data (seconds). Ticket
+ * age is additionally checked against the client's obfuscated age by the TLS
+ * stack; this caps how long a ticket may be used for 0-RTT after issuance. */
+#define MF_TLS_EARLY_DATA_MAX_AGE_SEC 60u
+
 /* Enable/disable TLS 1.3 early data (QUIC 0-RTT); returns -1 if unsupported. */
 int mf_tls_context_set_early_data(MfTlsContext *ctx, int enabled);
 /* Load an ECH PEM keypair/config or ECHConfigList file (RFC 9849). Returns 0
