@@ -466,7 +466,6 @@ static int run_load_mode(SSL *conn, int total, int conc, const char *path) {
             streams[i] = streams[--nactive];
         }
         if (nactive == 0 && started >= total) break;
-        if (nactive == 0 && started < total) usleep(200);
     }
     while (nactive > 0) SSL_free(streams[--nactive]);
     clock_gettime(CLOCK_MONOTONIC, &t1);
