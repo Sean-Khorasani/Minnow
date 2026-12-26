@@ -39,6 +39,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -51,6 +52,7 @@
 #include <openssl/ech.h>
 #endif
 #include <openssl/err.h>
+#include <openssl/ocsp.h>
 #include <openssl/opensslv.h>
 #include <openssl/pem.h>
 #include <openssl/rand.h>
@@ -109,6 +111,9 @@ typedef struct {
     size_t alpn_wire_len;
     unsigned char *ocsp_der;      /* per-site DER OCSP staple */
     size_t ocsp_len;
+    char ocsp_path[MF_PATH_LEN];  /* staple file for periodic refresh */
+    int64_t ocsp_mtime_ns;
+    int64_t ocsp_size;
     unsigned verify_client;       /* 0 off, 1 optional, 2 required */
     X509_STORE *client_store;     /* client CA + CRLs for mTLS */
     STACK_OF(X509_NAME) *client_ca_names; /* CA DNs sent in CertificateRequest */
@@ -953,44 +958,105 @@ int mf_tls_context_add_crl(MfTlsContext *ctx, const char *path,
     return 0;
 }
 
-int mf_tls_context_add_ocsp(MfTlsContext *ctx, unsigned site_index,
-                            const char *path,
-                            char *error, size_t error_len) {
+static unsigned char *tls_read_ocsp_file(const char *path, long *size_out,
+                                         int64_t *mtime_ns_out) {
     FILE *f;
     unsigned char *buf;
     long n;
-    if (!ctx || !path || !path[0] || site_index >= MF_MAX_SITES) {
-        if (error && error_len) snprintf(error, error_len, "null context or OCSP path");
-        return -1;
-    }
+    struct stat st;
+    if (!path || !path[0]) return NULL;
     f = fopen(path, "rb");
-    if (!f) {
-        if (error && error_len)
-            snprintf(error, error_len, "failed to open OCSP response %s", path);
-        return -1;
-    }
-    if (fseek(f, 0, SEEK_END) != 0 || (n = ftell(f)) < 0 || fseek(f, 0, SEEK_SET) != 0) {
+    if (!f) return NULL;
+    if (fseek(f, 0, SEEK_END) != 0 || (n = ftell(f)) < 0 ||
+        fseek(f, 0, SEEK_SET) != 0) {
         fclose(f);
-        if (error && error_len) snprintf(error, error_len, "failed to size OCSP response %s", path);
-        return -1;
+        return NULL;
     }
     if (n == 0 || n > (1L << 20)) {
         fclose(f);
-        if (error && error_len) snprintf(error, error_len, "invalid OCSP response size %s", path);
-        return -1;
+        return NULL;
     }
     buf = malloc((size_t)n);
     if (!buf || fread(buf, 1, (size_t)n, f) != (size_t)n) {
         free(buf);
         fclose(f);
-        if (error && error_len) snprintf(error, error_len, "failed to read OCSP response %s", path);
-        return -1;
+        return NULL;
     }
     fclose(f);
+    {
+        const unsigned char *p = buf;
+        OCSP_RESPONSE *resp = d2i_OCSP_RESPONSE(NULL, &p, n);
+        if (!resp || p != buf + (size_t)n) {
+            if (resp) OCSP_RESPONSE_free(resp);
+            free(buf);
+            return NULL;
+        }
+        OCSP_RESPONSE_free(resp);
+    }
+    if (stat(path, &st) == 0) {
+        *mtime_ns_out = (int64_t)st.st_mtim.tv_sec * 1000000000ll +
+                        (int64_t)st.st_mtim.tv_nsec;
+        *size_out = (long)st.st_size;
+    } else {
+        *mtime_ns_out = 0;
+        *size_out = n;
+    }
+    return buf;
+}
+
+int mf_tls_context_add_ocsp(MfTlsContext *ctx, unsigned site_index,
+                            const char *path,
+                            char *error, size_t error_len) {
+    unsigned char *buf;
+    long n = 0;
+    int64_t mtime_ns = 0;
+    if (!ctx || !path || !path[0] || site_index >= MF_MAX_SITES) {
+        if (error && error_len) snprintf(error, error_len, "null context or OCSP path");
+        return -1;
+    }
+    buf = tls_read_ocsp_file(path, &n, &mtime_ns);
+    if (!buf) {
+        if (error && error_len)
+            snprintf(error, error_len, "failed to load OCSP response %s", path);
+        return -1;
+    }
     free(ctx->site_mat[site_index].ocsp_der);
     ctx->site_mat[site_index].ocsp_der = buf;
     ctx->site_mat[site_index].ocsp_len = (size_t)n;
+    snprintf(ctx->site_mat[site_index].ocsp_path,
+             sizeof(ctx->site_mat[site_index].ocsp_path), "%s", path);
+    ctx->site_mat[site_index].ocsp_mtime_ns = mtime_ns;
+    ctx->site_mat[site_index].ocsp_size = n;
     return 0;
+}
+
+int mf_tls_context_refresh_ocsp(MfTlsContext *ctx) {
+    unsigned i;
+    int changed = 0;
+    if (!ctx || !ctx->site_mat) return -1;
+    for (i = 0; i < MF_MAX_SITES; i++) {
+        SiteTlsMaterial *mat = &ctx->site_mat[i];
+        struct stat st;
+        int64_t mtime_ns;
+        unsigned char *buf;
+        long n = 0;
+        if (!mat->loaded || !mat->ocsp_path[0]) continue;
+        if (stat(mat->ocsp_path, &st) != 0) continue;
+        mtime_ns = (int64_t)st.st_mtim.tv_sec * 1000000000ll +
+                   (int64_t)st.st_mtim.tv_nsec;
+        if (mtime_ns == mat->ocsp_mtime_ns &&
+            (int64_t)st.st_size == mat->ocsp_size)
+            continue;
+        buf = tls_read_ocsp_file(mat->ocsp_path, &n, &mtime_ns);
+        if (!buf) continue; /* keep last valid cached staple */
+        free(mat->ocsp_der);
+        mat->ocsp_der = buf;
+        mat->ocsp_len = (size_t)n;
+        mat->ocsp_mtime_ns = mtime_ns;
+        mat->ocsp_size = n;
+        changed++;
+    }
+    return changed;
 }
 
 int mf_tls_context_update_site_names(MfTlsContext *ctx, unsigned site_index,
