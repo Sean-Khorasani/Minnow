@@ -48,6 +48,7 @@
 #include <sys/wait.h>
 #include <time.h>
 #ifdef __linux__
+#include <netinet/udp.h>
 #include <sys/prctl.h>
 #include <sys/sendfile.h>
 #include <sys/random.h>
@@ -6606,6 +6607,7 @@ struct QuicTxItem {
     const uint8_t *data;
     size_t len;
     int fin;
+    int retransmit;          /* queued from loss recovery: exempt from flow control */
     uint8_t *base;           /* allocation backing data */
     QuicTxItem *next;
 };
@@ -6664,6 +6666,7 @@ struct QuicHs {
     size_t tx_bytes;
     Buffer ctrl;            /* queued 1-RTT control frames (MAX_DATA, ...) */
     QuicTxStream tx_streams[256];
+    QuicTxStream *tx_stream_cache;
     uint64_t tx_max_data;  /* peer connection-level receive limit */
     uint64_t tx_data_sent;  /* unique stream bytes put on the wire */
     QuicTransportParams peer_tp;
@@ -7181,9 +7184,15 @@ static int quic_build_local_tp(const QuicUdpConn *c, uint8_t *out, size_t cap,
 
 static QuicTxStream *quic_tx_stream_find(QuicHs *hs, uint64_t id) {
     size_t i;
+    if (!hs) return NULL;
+    if (hs->tx_stream_cache && hs->tx_stream_cache->used &&
+        hs->tx_stream_cache->id == id)
+        return hs->tx_stream_cache;
     for (i = 0; i < sizeof(hs->tx_streams) / sizeof(hs->tx_streams[0]); i++) {
-        if (hs->tx_streams[i].used && hs->tx_streams[i].id == id)
+        if (hs->tx_streams[i].used && hs->tx_streams[i].id == id) {
+            hs->tx_stream_cache = &hs->tx_streams[i];
             return &hs->tx_streams[i];
+        }
     }
     return NULL;
 }
@@ -7222,6 +7231,7 @@ static QuicTxStream *quic_tx_stream_get(QuicHs *hs, uint64_t id) {
     e->used = 1;
     e->id = id;
     e->max = quic_peer_stream_max(hs, id);
+    hs->tx_stream_cache = e;
     return e;
 }
 
@@ -8705,9 +8715,18 @@ static void quic_rec_on_lost(void *arg, int space, uint64_t pn, uint64_t user) {
             it->offset = f.offset;
             it->len = f.data_len;
             it->fin = f.fin;
-            if (hs->tx_tail) hs->tx_tail->next = it;
-            else hs->tx_head = it;
-            hs->tx_tail = it;
+            it->retransmit = 1;
+            /* Retransmissions take priority over queued new data: a new
+             * stream item blocked at its flow-control limit must not strand
+             * retransmissions needed to fill receive holes (which would
+             * otherwise prevent the peer from consuming and granting more
+             * stream credit). */
+            if (hs->tx_head) {
+                it->next = hs->tx_head;
+                hs->tx_head = it;
+            } else {
+                hs->tx_head = hs->tx_tail = it;
+            }
             hs->tx_bytes += f.data_len;
         } else if (f.type == QUIC_FRAME_HANDSHAKE_DONE) {
             hs->handshake_done_sent = 0;
@@ -8904,18 +8923,30 @@ static int quic_hs_on_packet(QuicHs *hs, const uint8_t *pkt, size_t pkt_len,
             return 0;
         }
     }
-    (void)quic_ack_record(&hs->ack[space], pn);
-    if (!hs->have_rx_pn[space] || pn > hs->largest_rx_pn[space]) {
-        hs->largest_rx_pn[space] = pn;
-        hs->have_rx_pn[space] = 1;
-    }
-    off = 0;
-    while (off < pt_len) {
-        QuicFrame f;
-        size_t consumed = 0;
-        if (quic_frame_decode(plain + off, pt_len - off, &f, &consumed) != 0)
-            break;
-        off += consumed;
+    {
+        int ack_was_needed = hs->ack[space].ack_needed;
+        int ack_eliciting = 0;
+        (void)quic_ack_record(&hs->ack[space], pn);
+        if (!hs->have_rx_pn[space] || pn > hs->largest_rx_pn[space]) {
+            hs->largest_rx_pn[space] = pn;
+            hs->have_rx_pn[space] = 1;
+        }
+        off = 0;
+        while (off < pt_len) {
+            QuicFrame f;
+            size_t consumed = 0;
+            if (quic_frame_decode(plain + off, pt_len - off, &f, &consumed) != 0)
+                break;
+            off += consumed;
+            /* RFC 9000 §13.2: ACK, PADDING and CONNECTION_CLOSE frames are
+             * not ack-eliciting; do not send ACK-only packets in response
+             * to a packet containing only those frames (in particular,
+             * acknowledge peer ACKs only when carrying other frames). */
+            if (f.type != QUIC_FRAME_ACK && f.type != QUIC_FRAME_ACK_ECN &&
+                f.type != QUIC_FRAME_PADDING &&
+                f.type != QUIC_FRAME_CONNECTION_CLOSE &&
+                f.type != QUIC_FRAME_CONNECTION_CLOSE_APP)
+                ack_eliciting = 1;
         if (f.type == QUIC_FRAME_CRYPTO) {
             if (f.data_len == 0) continue;
             if (quic_crypto_receive(&hs->rx[level], f.offset, f.data, f.data_len) != 0) {
@@ -9063,6 +9094,8 @@ static int quic_hs_on_packet(QuicHs *hs, const uint8_t *pkt, size_t pkt_len,
             hs->failed = 1;
             break;
         }
+        }
+        hs->ack[space].ack_needed = ack_eliciting ? 1 : ack_was_needed;
     }
     return new_crypto;
 }
@@ -9142,25 +9175,6 @@ static void quic_hs_drive(QuicHs *hs) {
     }
 }
 
-static void quic_payload_flags(const uint8_t *payload, size_t plen,
-                               size_t pad, int *ack_eliciting, int *in_flight) {
-    size_t off = 0;
-    int ae = 0, infl = pad ? 1 : 0;
-    while (off < plen) {
-        QuicFrame f;
-        size_t consumed = 0;
-        if (quic_frame_decode(payload + off, plen - off, &f, &consumed) != 0)
-            break;
-        off += consumed;
-        if (f.type == QUIC_FRAME_ACK || f.type == QUIC_FRAME_ACK_ECN)
-            continue;
-        if (f.type == QUIC_FRAME_PADDING) { infl = 1; continue; }
-        ae = 1;
-    }
-    *ack_eliciting = ae;
-    *in_flight = (ae || infl);
-}
-
 /* Build one protected packet for (level, space) if it has ACK/CRYPTO/done/
  * STREAM content. `pad` appends PADDING frames. Returns 1 if a packet was
  * written, 0 if nothing to send, -1 on error. */
@@ -9169,6 +9183,7 @@ static int quic_hs_build_packet(QuicUdpConn *c, QuicHs *hs, int level, int space
                                 size_t *out_len) {
     uint8_t payload[1400], hdr[64], ackbuf[64];
     size_t plen = 0, hdr_len = 0;
+    int ack_eliciting = 0, in_flight = pad ? 1 : 0;
     size_t payload_cap = (level == MF_QUIC_ENC_APPDATA) ? 1350u
                                                          : sizeof(payload);
     const int pn_len = 2;
@@ -9197,6 +9212,7 @@ static int quic_hs_build_packet(QuicUdpConn *c, QuicHs *hs, int level, int space
                                           cr->offset, cr->data, chunk);
             if (cn > 0) {
                 plen += (size_t)cn;
+                ack_eliciting = 1;
                 cr->offset += chunk;
                 cr->data += chunk;
                 cr->len -= chunk;
@@ -9227,6 +9243,7 @@ static int quic_hs_build_packet(QuicUdpConn *c, QuicHs *hs, int level, int space
                                       (const uint8_t *)hs->tx[level].data, chunk);
         if (cn > 0) {
             plen += (size_t)cn;
+            ack_eliciting = 1;
             hs->tx_off[level] += chunk;
             memmove(hs->tx[level].data, hs->tx[level].data + chunk,
                     hs->tx[level].len - chunk);
@@ -9238,10 +9255,12 @@ static int quic_hs_build_packet(QuicUdpConn *c, QuicHs *hs, int level, int space
         payload[plen++] = QUIC_FRAME_HANDSHAKE_DONE;
         hs->handshake_done_sent = 1;
         hs->send_handshake_done = 0;
+        ack_eliciting = 1;
     }
     if (hs->pending_ping[space] && plen < payload_cap) {
         payload[plen++] = QUIC_FRAME_PING;
         hs->pending_ping[space] = 0;
+        ack_eliciting = 1;
     }
     if (level == MF_QUIC_ENC_APPDATA && hs->dg_head) {
         QuicDgramItem *dg = hs->dg_head;
@@ -9252,6 +9271,7 @@ static int quic_hs_build_packet(QuicUdpConn *c, QuicHs *hs, int level, int space
                                                dg->data, dg->len, 1);
             if (n > 0) {
                 plen += (size_t)n;
+                ack_eliciting = 1;
                 hs->dg_head = dg->next;
                 if (!hs->dg_head) hs->dg_tail = NULL;
                 hs->dg_bytes = hs->dg_bytes > dg->len
@@ -9265,6 +9285,7 @@ static int quic_hs_build_packet(QuicUdpConn *c, QuicHs *hs, int level, int space
         memcpy(payload + plen, hs->ctrl.data, hs->ctrl.len);
         plen += hs->ctrl.len;
         hs->ctrl.len = 0;
+        ack_eliciting = 1;
     }
     if (level == MF_QUIC_ENC_APPDATA) {
         while (hs->tx_head && plen < payload_cap) {
@@ -9278,6 +9299,7 @@ static int quic_hs_build_packet(QuicUdpConn *c, QuicHs *hs, int level, int space
                                              NULL, 0, it->fin, 1, 1);
                 if (n <= 0) break;
                 plen += (size_t)n;
+                ack_eliciting = 1;
                 hs->tx_head = it->next;
                 if (!hs->tx_head) hs->tx_tail = NULL;
                 quic_tx_item_free(it);
@@ -9288,23 +9310,27 @@ static int quic_hs_build_packet(QuicUdpConn *c, QuicHs *hs, int level, int space
                 uint64_t lim = hs->tx_max_data;
                 size_t chunk = it->len;
                 size_t maxc = payload_cap - plen - 24;
-                if (tse && tse->max < lim) lim = tse->max;
-                if (tse && it->offset < tse->sent) {
-                    /* Retransmission of already-counted bytes. */
-                    if (tse->sent < lim) lim = tse->sent;
-                } else {
-                    uint64_t conn_left =
-                        hs->tx_max_data > hs->tx_data_sent
-                            ? hs->tx_max_data - hs->tx_data_sent : 0;
-                    if (conn_left < UINT64_MAX - it->offset &&
-                        it->offset + conn_left < lim)
-                        lim = it->offset + conn_left;
-                    else if (conn_left > UINT64_MAX - it->offset)
-                        lim = UINT64_MAX;
+                if (!it->retransmit) {
+                    if (tse && tse->max < lim) lim = tse->max;
+                    if (tse && it->offset < tse->sent) {
+                        /* Retransmission of already-counted bytes queued
+                         * before the dedicated retransmit flag existed, or
+                         * a partially sent item moved back by other paths. */
+                        if (tse->sent < lim) lim = tse->sent;
+                    } else {
+                        uint64_t conn_left =
+                            hs->tx_max_data > hs->tx_data_sent
+                                ? hs->tx_max_data - hs->tx_data_sent : 0;
+                        if (conn_left < UINT64_MAX - it->offset &&
+                            it->offset + conn_left < lim)
+                            lim = it->offset + conn_left;
+                        else if (conn_left > UINT64_MAX - it->offset)
+                            lim = UINT64_MAX;
+                    }
+                    if (it->offset >= lim) break;
                 }
-                if (it->offset >= lim) break;
                 if (chunk > maxc) chunk = maxc;
-                if ((uint64_t)chunk > lim - it->offset)
+                if (!it->retransmit && (uint64_t)chunk > lim - it->offset)
                     chunk = (size_t)(lim - it->offset);
                 if (chunk == 0) break;
                 n = quic_frame_encode_stream(payload + plen,
@@ -9315,7 +9341,8 @@ static int quic_hs_build_packet(QuicUdpConn *c, QuicHs *hs, int level, int space
                                              1, 1);
                 if (n <= 0) break;
                 plen += (size_t)n;
-                {
+                ack_eliciting = 1;
+                if (!it->retransmit) {
                     uint64_t endoff = it->offset + chunk;
                     uint64_t old_sent = tse ? tse->sent : 0;
                     if (tse && endoff > old_sent) {
@@ -9372,9 +9399,8 @@ static int quic_hs_build_packet(QuicUdpConn *c, QuicHs *hs, int level, int space
         return -1;
     hs->next_pn[space] = pn + 1;
     {
-        int ack_eliciting = 0, in_flight = 0;
-        quic_payload_flags(payload, plen, pad, &ack_eliciting, &in_flight);
-        if (in_flight) {
+        if (ack_eliciting || in_flight) {
+            in_flight = 1;
             QuicSentRec *rec = quic_sent_rec_alloc();
             if (rec) {
                 rec->space = space;
@@ -9428,6 +9454,76 @@ static size_t quic_hs_initial_plen(const QuicHs *hs) {
     if (hs->pending_ping[0]) plen += 1;
     return plen;
 }
+
+#ifdef __linux__
+#ifndef UDP_SEGMENT
+#define UDP_SEGMENT 103
+#endif
+#define QUIC_TX_BURST_MAX 64
+#define QUIC_GSO_BUF_MAX 65000u
+static int g_quic_gso_disabled;
+static pthread_mutex_t g_quic_gso_lock = PTHREAD_MUTEX_INITIALIZER;
+
+/* Send one batch of equal-sized QUIC packets, using UDP GSO on Linux so the
+ * kernel segments them in one sendmsg. The last segment may be shorter. */
+static void quic_send_gso_batch(int fd, const struct sockaddr_storage *peer,
+                                socklen_t peer_len, const uint8_t *buf,
+                                size_t seg_size, size_t count,
+                                size_t total_len) {
+    if (count == 0 || total_len == 0) return;
+    if (count == 1) {
+        quic_send_to(fd, peer, peer_len, buf, total_len);
+        return;
+    }
+    if (!g_quic_gso_disabled && seg_size > 0 && seg_size <= 65535) {
+        struct iovec iov;
+        char cbuf[CMSG_SPACE(sizeof(uint16_t))];
+        struct msghdr msg;
+        struct cmsghdr *cm;
+        uint16_t seg = (uint16_t)seg_size;
+        ssize_t r;
+        iov.iov_base = (void *)buf;
+        iov.iov_len = total_len;
+        memset(&msg, 0, sizeof(msg));
+        memset(cbuf, 0, sizeof(cbuf));
+        msg.msg_name = (void *)peer;
+        msg.msg_namelen = peer_len;
+        msg.msg_iov = &iov;
+        msg.msg_iovlen = 1;
+        msg.msg_control = cbuf;
+        msg.msg_controllen = sizeof(cbuf);
+        cm = CMSG_FIRSTHDR(&msg);
+        cm->cmsg_level = SOL_UDP;
+        cm->cmsg_type = UDP_SEGMENT;
+        cm->cmsg_len = CMSG_LEN(sizeof(uint16_t));
+        memcpy(CMSG_DATA(cm), &seg, sizeof(seg));
+        do {
+            r = sendmsg(fd, &msg, MSG_DONTWAIT);
+        } while (r < 0 && errno == EINTR);
+        if (r == (ssize_t)total_len) return;
+        if (r < 0 && errno != EAGAIN && errno != ENOBUFS) {
+            if (!g_quic_gso_disabled) {
+                pthread_mutex_lock(&g_quic_gso_lock);
+                g_quic_gso_disabled = 1;
+                pthread_mutex_unlock(&g_quic_gso_lock);
+            }
+        }
+    }
+    /* Fallback: send each datagram separately. */
+    {
+        size_t off = 0, i;
+        for (i = 0; i < count && off < total_len; i++) {
+            size_t l = (i + 1 < count) ? seg_size : total_len - off;
+            if (l > total_len - off) l = total_len - off;
+            if (l == 0) break;
+            quic_send_to(fd, peer, peer_len, buf + off, l);
+            off += l;
+        }
+    }
+}
+#else
+#define QUIC_TX_BURST_MAX 8
+#endif
 
 /* Send pending Initial/Handshake/1-RTT packets. Initial and Handshake are
  * emitted as separate datagrams; 1-RTT packets are built repeatedly until
@@ -9493,12 +9589,14 @@ static void quic_hs_flush(int li, QuicUdpConn *c, QuicHs *hs) {
          * sent-packet tracking table are not overwhelmed before ACKs arrive. */
 #ifdef __linux__
         {
-            uint8_t batch_pkt[8][1800];
-            size_t batch_len[8];
-            int batch_n = 0, bn;
-            for (n = 0; n < 8; n++) {
+            uint8_t gso_buf[QUIC_GSO_BUF_MAX];
+            uint8_t pkt[1800];
+            size_t gso_used = 0, gso_seg = 0, gso_count = 0;
+            int lfd = quic_listeners[li].fd;
+            for (n = 0; n < QUIC_TX_BURST_MAX; n++) {
                 int h3_pending = 0;
                 int r;
+                size_t plen_n = 0;
                 if (hs->recovery.sent_count + 2 >= QUIC_REC_MAX_SENT)
                     break; /* wait for ACKs before sending more tracked packets */
                 if (!quic_recovery_can_send(&hs->recovery, 1200))
@@ -9517,13 +9615,10 @@ static void quic_hs_flush(int li, QuicUdpConn *c, QuicHs *hs) {
                     h3_pending = h3_conn_has_pending(hs->h3);
                 }
                 r = quic_hs_build_packet(c, hs, MF_QUIC_ENC_APPDATA, 2, 0,
-                                         batch_pkt[batch_n],
-                                         sizeof(batch_pkt[0]),
-                                         &batch_len[batch_n]);
-                if (r != 1 || batch_len[batch_n] == 0) break;
-                if (!quic_aa_can_send(&c->aa, batch_len[batch_n])) break;
-                quic_aa_on_sent(&c->aa, batch_len[batch_n]);
-                batch_n++;
+                                         pkt, sizeof(pkt), &plen_n);
+                if (r != 1 || plen_n == 0) break;
+                if (!quic_aa_can_send(&c->aa, plen_n)) break;
+                quic_aa_on_sent(&c->aa, plen_n);
                 hs->ack[2].ack_needed = 0;
                 if (hs->app_keys_ready) {
                     uint64_t now_u = now_us();
@@ -9534,36 +9629,43 @@ static void quic_hs_flush(int li, QuicUdpConn *c, QuicHs *hs) {
                         !hs->failed && !hs->h3_error)
                         (void)quic_hs_advance_app_keys(hs);
                 }
+                /* Queue into a contiguous GSO batch: all segments except the
+                 * final one must have the first packet's size. */
+                if (gso_count == 0) {
+                    memcpy(gso_buf, pkt, plen_n);
+                    gso_seg = plen_n;
+                    gso_used = plen_n;
+                    gso_count = 1;
+                } else if (gso_count < 64 && plen_n <= gso_seg &&
+                           gso_used + plen_n <= sizeof(gso_buf)) {
+                    memcpy(gso_buf + gso_used, pkt, plen_n);
+                    gso_used += plen_n;
+                    gso_count++;
+                    if (plen_n < gso_seg) {
+                        quic_send_gso_batch(lfd, &c->peer, c->peer_len,
+                                            gso_buf, gso_seg, gso_count,
+                                            gso_used);
+                        gso_used = gso_seg = gso_count = 0;
+                    }
+                } else {
+                    quic_send_gso_batch(lfd, &c->peer, c->peer_len,
+                                        gso_buf, gso_seg, gso_count, gso_used);
+                    memcpy(gso_buf, pkt, plen_n);
+                    gso_seg = plen_n;
+                    gso_used = plen_n;
+                    gso_count = 1;
+                }
                 if (!hs->tx_head && !hs->dg_head && !hs->send_handshake_done &&
                     hs->tx[MF_QUIC_ENC_APPDATA].len == 0 && hs->ctrl.len == 0 &&
                     !h3_pending)
                     break;
             }
-            if (batch_n > 0) {
-                struct mmsghdr mm[8];
-                struct iovec iov[8];
-                int sent = -1;
-                memset(mm, 0, sizeof(mm));
-                for (bn = 0; bn < batch_n; bn++) {
-                    iov[bn].iov_base = batch_pkt[bn];
-                    iov[bn].iov_len = batch_len[bn];
-                    mm[bn].msg_hdr.msg_name = &c->peer;
-                    mm[bn].msg_hdr.msg_namelen = c->peer_len;
-                    mm[bn].msg_hdr.msg_iov = &iov[bn];
-                    mm[bn].msg_hdr.msg_iovlen = 1;
-                }
-                do {
-                    sent = (int)sendmmsg(quic_listeners[li].fd, mm,
-                                         (unsigned)batch_n, 0);
-                } while (sent < 0 && errno == EINTR);
-                if (sent < 0) sent = 0;
-                for (bn = sent; bn < batch_n; bn++)
-                    quic_send_to(quic_listeners[li].fd, &c->peer,
-                                 c->peer_len, batch_pkt[bn], batch_len[bn]);
-            }
+            if (gso_count > 0)
+                quic_send_gso_batch(lfd, &c->peer, c->peer_len, gso_buf,
+                                    gso_seg, gso_count, gso_used);
         }
 #else
-        for (n = 0; n < 8; n++) {
+        for (n = 0; n < QUIC_TX_BURST_MAX; n++) {
             int h3_pending = 0;
             int r;
             if (hs->recovery.sent_count + 2 >= QUIC_REC_MAX_SENT)
