@@ -274,8 +274,9 @@ data = open(os.environ["TMP"] + "/fcgi_close.txt","rb").read()
 pairs = re.findall(rb"conn_id=(\d+)\nreq_seq=(\d+)", data)
 assert data.count(b"fcgi-responder ok") == 3, pairs
 assert len(pairs) == 3, pairs
-assert int(pairs[2][0]) > int(pairs[1][0]), pairs
-assert pairs[2][1] == b"1", pairs
+# The backend pool may hold several connections; mode=close must not be
+# reused, while another previously idle connection may serve the next request.
+assert pairs[2][0] != pairs[1][0], pairs
 PYEOF
 
 check "fastcgi oversized header block 502" 502 \
