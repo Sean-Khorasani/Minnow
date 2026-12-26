@@ -21,6 +21,7 @@
  * (capacity = limit, refill = limit tokens per window seconds). */
 
 #define MF_GW_RATE_ENTRIES 1024
+#define MF_GW_REPLAY_ENTRIES 1024
 
 typedef struct {
     int used;
@@ -32,7 +33,14 @@ typedef struct {
 } MfGwRateEntry;
 
 typedef struct {
+    uint32_t used;
+    uint8_t hash[32];
+    uint64_t expires_ms;
+} MfGwReplayEntry;
+
+typedef struct {
     MfGwRateEntry entries[MF_GW_RATE_ENTRIES];
+    MfGwReplayEntry replay[MF_GW_REPLAY_ENTRIES];
 } MfGateway;
 
 typedef struct {
@@ -73,13 +81,15 @@ int mf_gateway_rate_limit(MfGateway *gw, const Site *site,
                           const char *api_key_id, uint64_t now_ms,
                           MfGatewayResult *res);
 
-/* Request signature validation. 0 = ok (allowed / disabled), 1 = denied. */
-int mf_gateway_check_signature(const Site *site, const char *raw,
-                               size_t raw_len, const char *method,
-                               size_t method_len, const char *target,
-                               size_t target_len, const char *body,
-                               size_t body_len, uint64_t now_sec,
-                               MfGatewayResult *res);
+/* Request signature validation including a bounded replay cache in `gw`
+ * (HMAC-verified signatures cannot be reused within the skew window).
+ * 0 = ok (allowed / disabled), 1 = denied (res describes replay/error). */
+int mf_gateway_check_signature(MfGateway *gw, const Site *site,
+                               const char *raw, size_t raw_len,
+                               const char *method, size_t method_len,
+                               const char *target, size_t target_len,
+                               const char *body, size_t body_len,
+                               uint64_t now_sec, MfGatewayResult *res);
 
 /* Construct the v1 canonical string. Returns length or -1 if out_cap too
  * small. */
