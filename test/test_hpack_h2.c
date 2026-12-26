@@ -463,7 +463,47 @@ static int test_h2_parse_valid(void) {
         buffer_free(&b);
     }
 
-    if (!ok) fprintf(stderr, "  h2 valid stage %d failed\n", stage);
+    if (!ok) { fprintf(stderr, "  h2 valid stage %d failed\n", stage); http2_conn_destroy(h2); return ok; }
+
+    /* RFC 9218 PRIORITY_UPDATE frame (type 0x10 on stream 0). */
+    {
+        Buffer b = {0};
+        uint8_t payload[16];
+        memset(payload, 0, 4);
+        payload[3] = 5; /* Prioritized Element ID 5 */
+        memcpy(payload + 4, "u=1, i", 6);
+        if (http2_pack_frame(&b, H2_FRAME_PRIORITY_UPDATE, 0, 0, payload, 10) ||
+            http2_frame_parse(h2, (const uint8_t *)b.data, b.len, &consumed,
+                              &f) != 1 ||
+            f.type != H2_FRAME_PRIORITY_UPDATE || f.priority_element != 5 ||
+            f.priority_field_len != 6 ||
+            memcmp(f.priority_field, "u=1, i", 6) != 0)
+            ok = 0;
+        buffer_free(&b);
+        if (ok) {
+            int err0 = h2->last_error;
+            /* Too-short PRIORITY_UPDATE is FRAME_SIZE_ERROR; stream != 0 is
+             * PROTOCOL_ERROR. */
+            Buffer bad = {0};
+            http2_pack_frame(&bad, H2_FRAME_PRIORITY_UPDATE, 0, 0, payload, 3);
+            if (http2_frame_parse(h2, (const uint8_t *)bad.data, bad.len,
+                                  &consumed, &f) != -1 ||
+                h2->last_error != H2_ERR_FRAME_SIZE_ERROR)
+                ok = 0;
+            h2->last_error = err0;
+            buffer_free(&bad);
+            if (ok) {
+                http2_pack_frame(&bad, H2_FRAME_PRIORITY_UPDATE, 0, 5,
+                                 payload, 10);
+                if (http2_frame_parse(h2, (const uint8_t *)bad.data, bad.len,
+                                      &consumed, &f) != -1 ||
+                    h2->last_error != H2_ERR_PROTOCOL_ERROR)
+                    ok = 0;
+                buffer_free(&bad);
+            }
+        }
+        if (!ok) fprintf(stderr, "  h2 priority-update stage failed\n");
+    }
     http2_conn_destroy(h2);
     return ok;
 }
