@@ -367,7 +367,7 @@ static void fuzz_gateway(int iters) {
                                                 res.api_key_id, rnd64(),
                                                 &res);
         sink += (uint64_t)mf_gateway_check_signature(
-            &site, (const char *)buf, len, "POST", 4, "/api/v1?x=1", 10,
+            &gw, &site, (const char *)buf, len, "POST", 4, "/api/v1?x=1", 10,
             "body", 4, 1700000000ULL + rndn(600), &res);
         memset(&vars, 0, sizeof(vars));
         vars.api_key_id = "client-a";
