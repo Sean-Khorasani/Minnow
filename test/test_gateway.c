@@ -237,9 +237,11 @@ static void sign_request(const char *secret, const char *keyid,
 
 static int test_signing(void) {
     Site site;
+    MfGateway gw;
     MfGatewayResult res;
     char raw[1024], sig[160];
     int ok = 1;
+    mf_gateway_init(&gw);
     uint64_t now = 1700000000ULL;
     const char *ts = "1700000000";
     memset(&site, 0, sizeof(site));
@@ -256,33 +258,41 @@ static int test_signing(void) {
              "X-MF-Key-Id: signer1\r\nX-MF-Timestamp: %s\r\n"
              "X-MF-Signature: %s\r\n\r\nhello-body", ts, sig);
     memset(&res, 0, sizeof(res));
-    if (mf_gateway_check_signature(&site, raw, strstr(raw, "\r\n\r\n") - raw + 4,
+    if (mf_gateway_check_signature(&gw, &site, raw, strstr(raw, "\r\n\r\n") - raw + 4,
                                    "POST", 4, "/api/v1?x=1", 11,
                                    "hello-body", 10, now, &res) != 0 ||
         strcmp(res.signer_id, "signer1") != 0) ok = 0;
 
     /* body tampering fails */
     memset(&res, 0, sizeof(res));
-    if (mf_gateway_check_signature(&site, raw, strstr(raw, "\r\n\r\n") - raw + 4,
+    if (mf_gateway_check_signature(&gw, &site, raw, strstr(raw, "\r\n\r\n") - raw + 4,
                                    "POST", 4, "/api/v1?x=1", 11,
                                    "hello-BODY", 10, now, &res) != 1 ||
         strcmp(res.error, "invalid_signature") != 0) ok = 0;
     /* target/method tampering fails */
     memset(&res, 0, sizeof(res));
-    if (mf_gateway_check_signature(&site, raw, strstr(raw, "\r\n\r\n") - raw + 4,
+    if (mf_gateway_check_signature(&gw, &site, raw, strstr(raw, "\r\n\r\n") - raw + 4,
                                    "POST", 4, "/api/v2?x=1", 11,
                                    "hello-body", 10, now, &res) != 1) ok = 0;
     memset(&res, 0, sizeof(res));
-    if (mf_gateway_check_signature(&site, raw, strstr(raw, "\r\n\r\n") - raw + 4,
+    if (mf_gateway_check_signature(&gw, &site, raw, strstr(raw, "\r\n\r\n") - raw + 4,
                                    "PUT", 3, "/api/v1?x=1", 11,
                                    "hello-body", 10, now, &res) != 1) ok = 0;
     /* stale timestamp (diff 301 > 300) */
     memset(&res, 0, sizeof(res));
-    if (mf_gateway_check_signature(&site, raw, strstr(raw, "\r\n\r\n") - raw + 4,
+    if (mf_gateway_check_signature(&gw, &site, raw, strstr(raw, "\r\n\r\n") - raw + 4,
                                    "POST", 4, "/api/v1?x=1", 11,
                                    "hello-body", 10, now + 301, &res) != 1 ||
         strcmp(res.error, "stale_timestamp") != 0) ok = 0;
-    if (mf_gateway_check_signature(&site, raw, strstr(raw, "\r\n\r\n") - raw + 4,
+    /* Replaying an already accepted signed request is rejected; a fresh
+     * cache with a different (still in-window) timestamp accepts it. */
+    memset(&res, 0, sizeof(res));
+    if (mf_gateway_check_signature(&gw, &site, raw, strstr(raw, "\r\n\r\n") - raw + 4,
+                                   "POST", 4, "/api/v1?x=1", 11,
+                                   "hello-body", 10, now, &res) != 1 ||
+        strcmp(res.error, "replay_detected") != 0) ok = 0;
+    mf_gateway_init(&gw);
+    if (mf_gateway_check_signature(&gw, &site, raw, strstr(raw, "\r\n\r\n") - raw + 4,
                                    "POST", 4, "/api/v1?x=1", 11,
                                    "hello-body", 10, now - 300, &res) != 0) ok = 0;
 
@@ -296,13 +306,13 @@ static int test_signing(void) {
                  "GET / HTTP/1.1\r\nX-MF-Key-Id: nope\r\n"
                  "X-MF-Timestamp: %s\r\nX-MF-Signature: %s\r\n\r\n", ts, sig);
         memset(&res, 0, sizeof(res));
-        if (mf_gateway_check_signature(&site, raw2, strlen(raw2),
+        if (mf_gateway_check_signature(&gw, &site, raw2, strlen(raw2),
                                        "GET", 3, "/", 1, "", 0, now, &res) != 1 ||
             strcmp(res.error, "unknown_signing_key") != 0) ok = 0;
     }
     /* missing header */
     memset(&res, 0, sizeof(res));
-    if (mf_gateway_check_signature(&site, "GET / HTTP/1.1\r\nHost: x\r\n\r\n", 25,
+    if (mf_gateway_check_signature(&gw, &site, "GET / HTTP/1.1\r\nHost: x\r\n\r\n", 25,
                                    "GET", 3, "/", 1, "", 0, now, &res) != 1 ||
         strcmp(res.error, "missing_signature") != 0) ok = 0;
     /* malformed signature */
@@ -313,7 +323,7 @@ static int test_signing(void) {
                  "X-MF-Timestamp: %s\r\nX-MF-Signature: v1=deadbeef\r\n\r\n",
                  ts);
         memset(&res, 0, sizeof(res));
-        if (mf_gateway_check_signature(&site, bad, strlen(bad), "GET", 3,
+        if (mf_gateway_check_signature(&gw, &site, bad, strlen(bad), "GET", 3,
                                        "/", 1, "", 0, now, &res) != 1 ||
             strcmp(res.error, "invalid_signature") != 0) ok = 0;
     }
@@ -325,14 +335,14 @@ static int test_signing(void) {
                  "X-MF-Timestamp: %s\r\nX-MF-Signature: %s\r\n"
                  "X-MF-Signature: %s\r\n\r\n", ts, sig, sig);
         memset(&res, 0, sizeof(res));
-        if (mf_gateway_check_signature(&site, dup, strstr(dup, "\r\n\r\n") - dup + 4,
+        if (mf_gateway_check_signature(&gw, &site, dup, strstr(dup, "\r\n\r\n") - dup + 4,
                                        "POST", 4, "/api/v1?x=1", 11,
                                        "hello-body", 10, now, &res) != 1) ok = 0;
     }
     /* signing disabled allows unsigned requests */
     site.request_signing = 0;
     memset(&res, 0, sizeof(res));
-    if (mf_gateway_check_signature(&site, "GET / HTTP/1.1\r\n\r\n", 18,
+    if (mf_gateway_check_signature(&gw, &site, "GET / HTTP/1.1\r\n\r\n", 18,
                                    "GET", 3, "/", 1, "", 0, now, &res) != 0) ok = 0;
     (void)ok;
     return ok;
