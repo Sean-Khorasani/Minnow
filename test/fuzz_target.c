@@ -252,7 +252,7 @@ static void target_gateway(const uint8_t *d, size_t n) {
     (void)mf_gateway_authenticate(&site, raw, 20 + len, &res);
     (void)mf_gateway_rate_limit(&gw, &site, 0, "127.0.0.1", res.api_key_id,
                                 n * 1000ULL, &res);
-    (void)mf_gateway_check_signature(&site, raw, 20 + len, "GET", 3, "/", 1,
+    (void)mf_gateway_check_signature(&gw, &site, raw, 20 + len, "GET", 3, "/", 1,
                                      (const char *)d, len, 1700000000ULL,
                                      &res);
     memset(&vars, 0, sizeof(vars));
