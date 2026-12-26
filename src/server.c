@@ -6769,7 +6769,7 @@ static void quic_dg_item_free(QuicDgramItem *dg) {
 }
 
 static void quic_hs_free(QuicHs *hs) {
-    int i;
+    size_t i;
     QuicTxItem *it;
     if (!hs) return;
     if (hs->qtls) mf_quic_tls_destroy(hs->qtls);
