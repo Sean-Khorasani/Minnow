@@ -157,7 +157,7 @@ release:
 	@bash scripts/build_releases.sh
 
 # Standalone RFC 7541 HPACK + RFC 9113 frame codec unit tests (no TLS needed).
-test-codecs: test/test_hpack_h2 test/test_qpack test/test_http3 test/test_deflate test/test_simd test/test_memory test/test_uring test/test_gateway test/test_quic_recovery test/test_quic test/test_quic_crypto
+test-codecs: test/test_hpack_h2 test/test_qpack test/test_http3 test/test_deflate test/test_simd test/test_memory test/test_uring test/test_gateway test/test_resolver test/test_quic_recovery test/test_quic test/test_quic_crypto
 	./test/test_hpack_h2
 	./test/test_qpack
 	./test/test_http3
@@ -166,6 +166,7 @@ test-codecs: test/test_hpack_h2 test/test_qpack test/test_http3 test/test_deflat
 	./test/test_memory
 	./test/test_uring
 	./test/test_gateway
+	./test/test_resolver
 	./test/test_quic_recovery
 	./test/test_quic
 	./test/test_quic_crypto
@@ -193,6 +194,9 @@ test/test_uring: test/test_uring.c src/uring.c src/uring.h
 
 test/test_gateway: test/test_gateway.c src/gateway.c src/gateway.h src/sha256.c src/sha256.h src/util.c src/util.h src/common.h
 	$(CC) $(CFLAGS) -Isrc -o $@ test/test_gateway.c src/gateway.c src/sha256.c src/util.c
+
+test/test_resolver: test/test_resolver.c src/resolver.c src/resolver.h src/common.h
+	$(CC) $(CFLAGS) -Isrc -o $@ test/test_resolver.c src/resolver.c
 
 test/test_quic_recovery: test/test_quic_recovery.c src/quic_recovery.c src/quic_recovery.h
 	$(CC) $(CFLAGS) -Isrc -o $@ test/test_quic_recovery.c src/quic_recovery.c
