@@ -35,6 +35,8 @@ import sys
 import tempfile
 import time
 
+from sign_load import run_signed_wrk
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PASS = 0
 FAIL = 0
@@ -479,9 +481,6 @@ def bench_minnow(ws, root, tmp, args, idx_body):
             ('gateway_auth_xform_c20', lambda: _ab(
                 base(ports[1]), '/', 20, min(1500, req), True,
                 ['X-API-Key: matrix-secret'])),
-            ('gateway_signing_c20', lambda: _ab(
-                base(ports[2]), '/', 20, min(1500, req), True,
-                sign_headers('/'))),
         ]
         if use_tls:
             specs.append((
@@ -546,6 +545,19 @@ end
                     mx.get('max_us', 0)))
             except Exception as e:
                 bad('wrk-mixed_c20', str(e)[:200])
+            # HMAC signing path with fresh unique signatures per request
+            # (replaying one static signature is rejected by design).
+            try:
+                r = run_spec(
+                    lambda: run_signed_wrk(
+                        wrk, ports[2], '/index.html',
+                        duration=args.wrk_duration, conns=20),
+                    rnd)
+                results['scenarios']['gateway_signing_c20'] = r
+                ok('gateway_signing_c20',
+                   'rps=%.0f mean_ms=%.3f' % (r['rps'], r['mean_ms']))
+            except Exception as e:
+                bad('gateway_signing_c20', str(e)[:200])
         elif not args.no_wrk:
             skip('wrk-tail-latency', 'wrk not installed (set WRK=...)')
 
