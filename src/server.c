@@ -3347,6 +3347,68 @@ static int h2_serve_static_fast(Conn *c, CacheEntry *entry, int is_head) {
     return 1;
 }
 
+/* Emit flow-controlled DATA frames for a file-backed static body by reading
+ * directly into the outbound frame buffer (kernel -> out buffer copy only). */
+static void h2_pump_file_direct(Conn *c) {
+    H2Session *s = c->h2s;
+    H2Stream *st = c->h2_stream;
+    if (!s || !st || st->end_sent || !c->entry || c->entry->data) return;
+    while (c->file_rem > 0 && s->out.len < 256u * 1024u) {
+        int64_t cw = (int64_t)s->fr->connection_window;
+        int64_t sw = st->send_window;
+        size_t n = (size_t)c->file_rem;
+        ssize_t r;
+        char *dst;
+        if (cw <= 0 || sw <= 0) break;
+        if (n > s->fr->peer_max_frame_size) n = s->fr->peer_max_frame_size;
+        if ((int64_t)n > cw) n = (size_t)cw;
+        if ((int64_t)n > sw) n = (size_t)sw;
+        if (!n) break;
+        if (buffer_reserve(&s->out, 9 + n)) break;
+        dst = s->out.data + s->out.len;
+        do {
+            r = pread(c->entry->file, dst + 9, n, (off_t)c->file_off);
+        } while (r < 0 && errno == EINTR);
+        if (r <= 0) {
+            if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
+            c->file_rem = 0;
+            st->active_eof = 1;
+            break;
+        }
+        {
+            size_t rn = (size_t)r;
+            uint32_t sid = st->id;
+            dst[0] = (char)((rn >> 16) & 0xff);
+            dst[1] = (char)((rn >> 8) & 0xff);
+            dst[2] = (char)(rn & 0xff);
+            dst[3] = H2_FRAME_DATA;
+            dst[4] = 0;
+            dst[5] = (char)((sid >> 24) & 0x7f);
+            dst[6] = (char)((sid >> 16) & 0xff);
+            dst[7] = (char)((sid >> 8) & 0xff);
+            dst[8] = (char)(sid & 0xff);
+            s->out.len += 9 + rn;
+            s->out.data[s->out.len] = 0;
+            c->file_off += (uint64_t)rn;
+            c->file_rem -= (uint64_t)rn;
+            s->fr->connection_window -= (uint32_t)rn;
+            st->send_window -= (int64_t)rn;
+            st->body_sent += rn;
+        }
+    }
+    c->ctl_bytes = (uint64_t)st->body_sent;
+    if (c->file_rem == 0) st->active_eof = 1;
+    if (st->active_eof && c->file_rem == 0 && !st->end_sent) {
+        if (http2_pack_frame(&s->out, H2_FRAME_DATA, H2_FLAG_END_STREAM,
+                             st->id, NULL, 0) == 0) {
+            st->end_sent = 1;
+            st->active_body_done = 1;
+        }
+    }
+    if (st->end_sent && c->file_rem == 0)
+        h2_finish_stream_ctx(c, 1);
+}
+
 /* Emit flow-controlled DATA frames directly from c->mem_body (cached static
  * body) without copying into st->active_body first. */
 static void h2_pump_mem_body(Conn *c) {
@@ -4690,6 +4752,11 @@ static void h2_drive_active(Conn *c) {
             if (buffer_append(&st->active_body, c->out.data, c->out.len)) return;
             c->out.len = 0;
             if (c->out.data) c->out.data[0] = 0;
+        }
+        if (c->entry && !c->entry->data &&
+            st->active_body_off >= st->active_body.len) {
+            h2_pump_file_direct(c);
+            return;
         }
         if (c->entry && !c->entry->data) {
             while (c->file_rem > 0 &&
