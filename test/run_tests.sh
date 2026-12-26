@@ -796,6 +796,36 @@ if [ "$TLS_BACKEND_NAME" = openssl ]; then
             bad "OCSP staple delivered ($verflag)"
         fi
     done
+    # Cached staple refresh loop: touching the configured file must be picked
+    # up without an admin/config reload (logged at info).
+    sleep 0.6
+    touch "$TLS_TMP/rel/ocsp.resp"
+    ocsp_refreshed=0
+    for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+        if grep -q "refreshed OCSP staple" "$TMP/ws_tls_ocsp.log" 2>/dev/null; then
+            ocsp_refreshed=1
+            break
+        fi
+        sleep 0.15
+    done
+    if [ "$ocsp_refreshed" = 1 ]; then
+        ok "OCSP staple file refreshed without reload"
+    else
+        bad "OCSP staple file refreshed without reload"
+    fi
+    # Replacing the staple with invalid bytes must keep serving the last
+    # valid cached response rather than dropping stapling or crashing.
+    cp "$TLSDIR/ocsp.resp" "$TLS_TMP/rel/ocsp.prev"
+    printf 'not-a-der-ocsp-response' > "$TLS_TMP/rel/ocsp.resp"
+    sleep 0.8
+    ocsp_out=$( (sleep 0.3) | timeout 5 openssl s_client -connect 127.0.0.1:18099 \
+        -servername alpha.local -status -CAfile "$TLSDIR/ocsp-ca.crt" -tls1_3 2>&1 ) || true
+    if printf '%s' "$ocsp_out" | grep -q "Cert Status: good"; then
+        ok "invalid OCSP refresh keeps last valid cached staple"
+    else
+        bad "invalid OCSP refresh keeps last valid cached staple"
+    fi
+    mv "$TLS_TMP/rel/ocsp.prev" "$TLS_TMP/rel/ocsp.resp"
 else
     expect_tls_reject "tls_ocsp_staple fails closed on mbedTLS backend" \
         "$TLS_TMP/rel/ocsp.conf" "OCSP stapling is not supported"
@@ -1641,7 +1671,9 @@ if "${CC:-cc}" -O2 -Wall -Wextra -Isrc \
                http3-datagrams-and-webtransport \
                http3-datagram-webtransport-errors \
                http3-async-response-trailers \
-               http3-connect-data-callback; do
+               http3-connect-data-callback http3-goaway-drain \
+               wt-decreasing-limit-rejected wt-incoming-stream-limit \
+               http3-wt-capsule-flow-control; do
         case "$H3_OUT" in
             *"UNIT-PASS $grp"*) ok "http3 unit group $grp" ;;
             *) bad "http3 unit group $grp ($(cat $TMP/test_http3.err | head -3))" ;;
@@ -1649,7 +1681,7 @@ if "${CC:-cc}" -O2 -Wall -Wextra -Isrc \
     done
 else
     bad "HTTP/3 unit test compiles warning-free ($(cat $TMP/test_http3_build.log | head -3))"
-    for grp in 1 2 3 4 5 6 7 8 9 10 11 12 13; do bad "http3 unit group #$grp (build failed)"; done
+    for grp in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17; do bad "http3 unit group #$grp (build failed)"; done
 fi
 
 # Runtime-dispatched SIMD helpers (plain-run URL scan, header-end dispatch).
@@ -1720,6 +1752,23 @@ if "${CC:-cc}" -O2 -Wall -Wextra -Isrc \
 else
     bad "gateway unit test compiles/runs warning-free ($(head -3 $TMP/test_gateway_build.log $TMP/test_gateway.err 2>/dev/null))"
     for grp in 1 2 3 4 5 6; do bad "gateway unit group #$grp (failed)"; done
+fi
+
+# Cached backend hostname resolver unit groups.
+if "${CC:-cc}" -O2 -Wall -Wextra -Isrc \
+    test/test_resolver.c src/resolver.c \
+    -o "$TMP/test_resolver" >$TMP/test_resolver_build.log 2>&1; then
+    ok "resolver unit test compiles warning-free"
+    RES_OUT=$("$TMP/test_resolver" 2>$TMP/test_resolver.err || true)
+    for grp in resolver-literal-passthrough resolver-warm-and-cached-lookup \
+               resolver-invalid-host-fails; do
+        case "$RES_OUT" in
+            *"UNIT-PASS $grp"*) ok "resolver unit group $grp" ;;
+            *) bad "resolver unit group $grp ($(cat $TMP/test_resolver.err | head -3))" ;;
+        esac
+    done
+else
+    bad "resolver unit test compiles warning-free ($(cat $TMP/test_resolver_build.log | head -3))"
 fi
 
 # QUIC RFC 9002 loss detection / recovery + CUBIC unit groups.
@@ -2005,6 +2054,7 @@ server {
     http2 1
     http2_prior_knowledge 1
     http2_max_streams 2
+    max_body 64
 }
 server {
     listen 127.0.0.1:18123
@@ -2098,7 +2148,7 @@ check "h2 across 2 SO_REUSEPORT workers (8 connections)" 8 "$H2_W2_OK"
 
 # 8. Wire-level multiplexing / flow-control / HPACK / abuse probe (24 checks).
 H2P_OUT=$(python3 test/h2_probe.py 18120 18122 "$H2ROOT/index.html" /ws 2>$TMP/h2probe.err || true)
-for grp in multiplex-8-streams decreasing-new-stream-id-goaway continuation-assembly post-flow-windows-body content-length-mismatch-stream-error pseudo-header-stream-error-isolation hpack-table-size-zero-shrink max-concurrent-refused-hpack-sync continuation-interleave-goaway continuation-wrong-stream-goaway oversize-frame-goaway settings-max-frame-invalid-goaway ping-ack-and-settings-ack rapid-reset-goaway rst-idle-stream-goaway push-promise-from-client-goaway sse-stream-then-next-on-same-conn rfc9218-priority-urgency-order h2-request-trailers-forwarded-upstream enable-connect-protocol-advertised rfc8441-ext-connect-welcome-pingpong rfc8441-ws-plus-http-multiplexed rfc8441-tunnel-close-and-conn-reuse rfc8441-cancel-and-nonws-path; do
+for grp in multiplex-8-streams decreasing-new-stream-id-goaway continuation-assembly post-flow-windows-body content-length-mismatch-stream-error pseudo-header-stream-error-isolation hpack-table-size-zero-shrink max-concurrent-refused-hpack-sync continuation-interleave-goaway continuation-wrong-stream-goaway oversize-frame-goaway settings-max-frame-invalid-goaway ping-ack-and-settings-ack rapid-reset-goaway rst-idle-stream-goaway push-promise-from-client-goaway sse-stream-then-next-on-same-conn rfc9218-priority-urgency-order rfc9218-priority-update-frame h2-request-trailers-forwarded-upstream h2-response-trailers-forwarded-buffered h2-response-trailers-forwarded-streamed h2-request-body-limit-413 h2-request-body-data-limit-413 enable-connect-protocol-advertised rfc8441-ext-connect-welcome-pingpong rfc8441-ws-plus-http-multiplexed rfc8441-tunnel-close-and-conn-reuse rfc8441-cancel-and-nonws-path; do
     case "$H2P_OUT" in
         *"H2P-PASS $grp"*) ok "h2 wire probe: $grp" ;;
         *) bad "h2 wire probe: $grp ($(printf '%s' "$H2P_OUT" | grep 'H2P-FAIL' | head -3 | tr '\n' ';'))" ;;
@@ -2151,7 +2201,7 @@ for i in 1 2 3 4 5 6 7 8 9 10; do
     sleep 0.2
 done
 UC_OUT=$(python3 test/upload_cache_probe.py 18140 18141 "$UCCC" 2>$TMP/ucprobe.err || true)
-for grp in expect-100-interim-before-body expect-100-curl-libcurl-post expect-100-omitted-when-body-arrived expect-unsupported-417 expect-oversize-cl-413-no-100 expect-100-chunked-body chunked-basic-decoded chunked-extensions-and-uppercase-hex chunked-trailers-forwarded-upstream chunked-forbidden-trailer-400 te-cl-smuggling-400-and-close duplicate-transfer-encoding-400 transfer-encoding-list-400 non-chunked-transfer-coding-501 chunked-invalid-hex-size-400 chunked-bad-data-terminator-400 chunked-trailer-obs-fold-400 chunked-fastcgi-body-decoded pipelined-after-chunked-body-wire-offset fragmented-chunked-100-and-trailers cache-no-cache-forces-origin-revalidate cache-max-age-zero-and-quoted-forces-revalidate cache-no-store-and-pragma-fallback-revalidate cache-pragma-with-cc-ignored-and-quoted-safe cache-refresh-updates-body-and-length; do
+for grp in expect-100-interim-before-body expect-100-curl-libcurl-post expect-100-omitted-when-body-arrived expect-unsupported-417 expect-oversize-cl-413-no-100 oversize-content-length-413 oversize-chunked-413 expect-100-chunked-body chunked-basic-decoded chunked-extensions-and-uppercase-hex chunked-trailers-forwarded-upstream chunked-forbidden-trailer-400 te-cl-smuggling-400-and-close duplicate-transfer-encoding-400 transfer-encoding-list-400 non-chunked-transfer-coding-501 chunked-invalid-hex-size-400 chunked-bad-data-terminator-400 chunked-trailer-obs-fold-400 chunked-fastcgi-body-decoded pipelined-after-chunked-body-wire-offset fragmented-chunked-100-and-trailers cache-no-cache-forces-origin-revalidate cache-max-age-zero-and-quoted-forces-revalidate cache-no-store-and-pragma-fallback-revalidate cache-pragma-with-cc-ignored-and-quoted-safe cache-refresh-updates-body-and-length; do
     case "$UC_OUT" in
         *"UC-PASS $grp"*) ok "upload/cache: $grp" ;;
         *) bad "upload/cache: $grp ($(printf '%s' "$UC_OUT" | grep 'UC-FAIL' | head -4 | tr '\n' ';'))" ;;
@@ -2562,6 +2612,37 @@ if [ "$H3_PASSES" -lt 1 ]; then
 fi
 fuser -k 18180/tcp 18181/udp >/dev/null 2>&1 || true
 
+# External independent HTTP/3 client (aioquic): GET, 0-RTT acceptance,
+# fail-closed replay rejection, ticket refresh and workers=2 routing.
+if command -v python3 >/dev/null 2>&1; then
+    AIQ_RC=0
+    AIQ_OUT=$(timeout 90 python3 test/aioquic_probe.py "$WS" 2>$TMP/aioquic.err) || AIQ_RC=$?
+    if [ "$AIQ_RC" -eq 2 ]; then
+        ok "aioquic external HTTP/3 probe skipped ($(head -1 $TMP/aioquic.err))"
+    else
+        AIQ_PASSES=0
+        AIQ_FAILS=0
+        while IFS= read -r qline; do
+            case "$qline" in
+                AIOQUIC-PASS\ *)
+                    ok "aioquic: ${qline#AIOQUIC-PASS }"
+                    AIQ_PASSES=$((AIQ_PASSES + 1))
+                    ;;
+                AIOQUIC-FAIL\ *)
+                    bad "aioquic: ${qline#AIOQUIC-FAIL }"
+                    AIQ_FAILS=$((AIQ_FAILS + 1))
+                    ;;
+            esac
+        done <<EOF
+$AIQ_OUT
+EOF
+        if [ "$AIQ_RC" -ne 0 ] || [ "$AIQ_FAILS" -ne 0 ]; then
+            bad "aioquic probe failed rc=$AIQ_RC fails=$AIQ_FAILS ($(head -2 $TMP/aioquic.err))"
+        fi
+    fi
+    fuser -k 18400/tcp 18401/udp >/dev/null 2>&1 || true
+fi
+
 # --- ECH (RFC 9849) + HPKE (RFC 9180) ------------------------------------
 echo
 echo "--- ECH / HPKE ---"
@@ -2690,6 +2771,54 @@ esac
 fuser -k 18087/tcp >/dev/null 2>&1 || true
 rm -f "$RELOAD_ADMIN_SOCK"
 
+
+# --- Backend DNS hostname resolution + root-only privilege/chroot ----------
+echo
+echo "--- Backend DNS resolution, privilege drop and chroot ---"
+DNS_RC=0
+DNS_OUT=$(timeout 60 python3 test/dns_probe.py "$WS" 2>$TMP/dns.err) || DNS_RC=$?
+DNS_PASSES=0
+while IFS= read -r qline; do
+    case "$qline" in
+        DNS-PASS\ *)
+            ok "dns: ${qline#DNS-PASS }"
+            DNS_PASSES=$((DNS_PASSES + 1))
+            ;;
+        DNS-FAIL\ *)
+            bad "dns: ${qline#DNS-FAIL }"
+            ;;
+    esac
+done <<EOF
+$DNS_OUT
+EOF
+if [ "$DNS_RC" -ne 0 ]; then
+    bad "dns_probe exited rc=$DNS_RC ($(head -2 $TMP/dns.err))"
+fi
+fuser -k 18260/tcp 18261/tcp 18262/tcp >/dev/null 2>&1 || true
+
+PRIV_RC=0
+PRIV_OUT=$(timeout 45 python3 test/priv_probe.py "$WS" 2>$TMP/priv.err) || PRIV_RC=$?
+if [ "$PRIV_RC" -eq 2 ]; then
+    ok "privilege/chroot probe skipped ($(head -1 $TMP/priv.err))"
+else
+    PRIV_PASSES=0
+    while IFS= read -r qline; do
+        case "$qline" in
+            PRIV-PASS\ *)
+                ok "priv: ${qline#PRIV-PASS }"
+                PRIV_PASSES=$((PRIV_PASSES + 1))
+                ;;
+            PRIV-FAIL\ *)
+                bad "priv: ${qline#PRIV-FAIL }"
+                ;;
+        esac
+    done <<EOF
+$PRIV_OUT
+EOF
+    if [ "$PRIV_RC" -ne 0 ]; then
+        bad "priv_probe exited rc=$PRIV_RC ($(head -2 $TMP/priv.err))"
+    fi
+fi
 
 # --- ML-KEM known-answer tests (NIST ACVP vector subset) --------------------
 echo
