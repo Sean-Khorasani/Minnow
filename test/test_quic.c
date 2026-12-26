@@ -371,6 +371,41 @@ static void test_frames(void) {
             f.type != QUIC_FRAME_STOP_SENDING || f.stream_id != 2 ||
             f.error_code != 9) ok = 0;
 
+        /* Encoder round-trips for CID management + path validation frames. */
+        {
+            uint8_t cid[4] = { 0xaa, 0xbb, 0xcc, 0xdd };
+            uint8_t tok[16];
+            uint8_t path[8] = { 1, 2, 3, 4, 5, 6, 7, 8 };
+            for (i = 0; i < 16; i++) tok[i] = (uint8_t)(0xf0 - i);
+            n = quic_frame_encode_new_connection_id(buf, sizeof(buf), 5, 3,
+                                                    cid, 4, tok);
+            if (n < 0 || quic_frame_decode(buf, (size_t)n, &f, &consumed) != 0 ||
+                f.type != QUIC_FRAME_NEW_CONNECTION_ID || f.seq != 5 ||
+                f.retire_prior_to != 3 || f.data_len != 4 ||
+                memcmp(f.data, cid, 4) != 0 || f.reset_token[0] != 0xf0)
+                ok = 0;
+            n = quic_frame_encode_retire_connection_id(buf, sizeof(buf), 7);
+            if (n < 0 || quic_frame_decode(buf, (size_t)n, &f, &consumed) != 0 ||
+                f.type != QUIC_FRAME_RETIRE_CONNECTION_ID || f.seq != 7)
+                ok = 0;
+            n = quic_frame_encode_path_challenge(buf, sizeof(buf), path);
+            if (n != 9 || quic_frame_decode(buf, 9, &f, &consumed) != 0 ||
+                f.type != QUIC_FRAME_PATH_CHALLENGE || f.data_len != 8 ||
+                memcmp(f.data, path, 8) != 0)
+                ok = 0;
+            n = quic_frame_encode_path_response(buf, sizeof(buf), path);
+            if (n != 9 || quic_frame_decode(buf, 9, &f, &consumed) != 0 ||
+                f.type != QUIC_FRAME_PATH_RESPONSE || f.data_len != 8 ||
+                memcmp(f.data, path, 8) != 0)
+                ok = 0;
+            /* Encoder rejects invalid retire_prior_to or empty CID. */
+            if (quic_frame_encode_new_connection_id(buf, sizeof(buf), 2, 3,
+                                                    cid, 4, tok) >= 0 ||
+                quic_frame_encode_new_connection_id(buf, sizeof(buf), 2, 0,
+                                                    cid, 0, tok) >= 0)
+                ok = 0;
+        }
+
         /* HANDSHAKE_DONE */
         uint8_t hd[] = {0x1e};
         if (quic_frame_decode(hd, 1, &f, &consumed) != 0 ||
