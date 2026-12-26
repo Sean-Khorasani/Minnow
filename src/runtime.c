@@ -519,6 +519,10 @@ static void fmt_addr(const Address *a, char *out, size_t cap) {
         snprintf(out, cap, "unix:%.60s", a->path);
         return;
     }
+    if (a->is_hostname) {
+        snprintf(out, cap, "%.60s:%u", a->host, (unsigned)a->port);
+        return;
+    }
     if (a->ipv6) {
         inet_ntop(AF_INET6, a->v6, ip, sizeof(ip));
     } else {
