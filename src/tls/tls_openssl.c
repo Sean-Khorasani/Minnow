@@ -30,6 +30,8 @@
 #include "deflate.h"
 #include "quic_tls.h"
 #include "common.h"
+#include "runtime.h"
+#include "sha256.h"
 #include "util.h"
 
 #include <ctype.h>
@@ -37,6 +39,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <openssl/bio.h>
@@ -1200,9 +1203,43 @@ int mf_tls_context_set_tickets(MfTlsContext *ctx, int enabled) {
     return 0;
 }
 
+#if OPENSSL_VERSION_NUMBER >= 0x30500000L
+/* Ticket-age + bounded anti-replay gate for TLS 1.3 early data (QUIC 0-RTT).
+ * OpenSSL calls this after verifying the PSK binder and ticket age; failing
+ * closed rejects early data and continues with a full handshake. */
+static int tls_early_data_allow_cb(SSL *s, void *arg) {
+    SSL_SESSION *sess;
+    const unsigned char *id;
+    unsigned int idlen = 0;
+    unsigned char fp[32];
+    struct timespec ts;
+    uint64_t now_ms;
+    time_t issued, now;
+    (void)arg;
+    if (!s) return 0;
+    sess = SSL_get_session(s);
+    if (!sess) return 0;
+    id = SSL_SESSION_get_id(sess, &idlen);
+    if (!id || idlen == 0) return 0;
+#if OPENSSL_VERSION_NUMBER >= 0x30400000L
+    issued = SSL_SESSION_get_time_ex(sess);
+#else
+    issued = SSL_SESSION_get_time(sess);
+#endif
+    now = time(NULL);
+    if (issued <= 0 || now < issued) return 0;
+    if ((uint64_t)(now - issued) > (uint64_t)MF_TLS_EARLY_DATA_MAX_AGE_SEC)
+        return 0;
+    sha256_buf(id, idlen, fp);
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+    now_ms = (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
+    return mf_replay_check_record(
+               fp, now_ms,
+               (uint64_t)MF_TLS_EARLY_DATA_MAX_AGE_SEC * 1000u) == 0 ? 1 : 0;
+}
+
 int mf_tls_context_set_early_data(MfTlsContext *ctx, int enabled) {
     if (!ctx || !ctx->ssl_ctx) return -1;
-#if OPENSSL_VERSION_NUMBER >= 0x30500000L
     ctx->early_data = enabled ? 1 : 0;
     if (SSL_CTX_set_max_early_data(ctx->ssl_ctx,
                                    enabled ? 0xffffffffu : 0u) != 1)
@@ -1210,12 +1247,25 @@ int mf_tls_context_set_early_data(MfTlsContext *ctx, int enabled) {
     if (SSL_CTX_set_recv_max_early_data(ctx->ssl_ctx,
                                         enabled ? 0xffffffffu : 0u) != 1)
         return -1;
+    if (enabled) {
+        /* Stateless tickets across workers; anti-replay is enforced above by
+         * the fail-closed bounded cache. OpenSSL still verifies ticket age. */
+        SSL_CTX_set_options(ctx->ssl_ctx, SSL_OP_NO_ANTI_REPLAY);
+        SSL_CTX_set_allow_early_data_cb(ctx->ssl_ctx,
+                                        tls_early_data_allow_cb, ctx);
+    } else {
+        SSL_CTX_clear_options(ctx->ssl_ctx, SSL_OP_NO_ANTI_REPLAY);
+        SSL_CTX_set_allow_early_data_cb(ctx->ssl_ctx, NULL, NULL);
+    }
     return 0;
+}
 #else
+int mf_tls_context_set_early_data(MfTlsContext *ctx, int enabled) {
+    (void)ctx;
     (void)enabled;
     return -1;
-#endif
 }
+#endif
 
 int mf_tls_context_add_ech(MfTlsContext *ctx, const char *path,
                            char *error, size_t error_len) {
@@ -1451,6 +1501,8 @@ int mf_tls_context_finalize(MfTlsContext *ctx, char *error, size_t error_len) {
                              i);
                 return -1;
             }
+            SSL_CTX_set_options(sc, SSL_OP_NO_ANTI_REPLAY);
+            SSL_CTX_set_allow_early_data_cb(sc, tls_early_data_allow_cb, ctx);
         }
 #if !defined(OPENSSL_NO_ECH)
         if (ctx->ech_store && SSL_CTX_set1_echstore(sc, ctx->ech_store) != 1) {
