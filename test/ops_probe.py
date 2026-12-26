@@ -384,6 +384,55 @@ def main():
             except OSError:
                 pass
 
+        # 3b. Shared rate-limit buckets persist across admin reload (workers 2).
+        rp = free_port()
+        radmin = os.path.join(TMP, 'ops_rate_admin.sock')
+        try:
+            os.unlink(radmin)
+        except OSError:
+            pass
+        rtext = ('workers 2\nadmin_listen %s\nlisten 127.0.0.1:%d\nroot %s\n'
+                 'rate_limit 2 60 ip\nlog_level silent\n' %
+                 (radmin, rp, opsroot))
+        rproc = start_server(rtext, rp)
+        try:
+            def hget(port):
+                try:
+                    sk = socket.create_connection(('127.0.0.1', port), 2)
+                    sk.sendall(b'GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n')
+                    data = b''
+                    while True:
+                        try:
+                            c = sk.recv(65536)
+                        except OSError:
+                            break
+                        if not c:
+                            break
+                        data += c
+                    sk.close()
+                    return data.split(b' ', 2)[1] if b' ' in data else b''
+                except OSError:
+                    return b''
+            a1 = hget(rp)
+            for _ in range(30):
+                if os.path.exists(radmin):
+                    break
+                time.sleep(0.05)
+            reply = admin_cmd(radmin, 'reload')
+            time.sleep(0.25)
+            a2 = hget(rp)
+            a3 = hget(rp)
+            check('rate-limit-buckets-persist-across-reload',
+                  a1 == b'200' and reply.startswith('OK') and
+                  a2 == b'200' and a3 == b'429',
+                  'codes=%r,%r,%r reply=%r' % (a1, a2, a3, reply[:80]))
+        finally:
+            stop_proc(rproc)
+            try:
+                os.unlink(radmin)
+            except OSError:
+                pass
+
         # 4. Two instances have distinct SHM namespaces and admin state; SHM
         # blocks are unlinked when the master exits.
         try:
