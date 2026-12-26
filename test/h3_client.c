@@ -429,6 +429,7 @@ static int run_load_mode(SSL *conn, int total, int conc, const char *path) {
     int nactive = 0, started = 0, done = 0, failures = 0;
     struct timespec t0, t1;
     double secs, rps;
+    unsigned long long total_bytes = 0;
     if (total <= 0 || conc <= 0 || conc > (int)(sizeof(streams) /
                                                 sizeof(streams[0]))) {
         check(0, "h3-load-args");
@@ -448,7 +449,7 @@ static int run_load_mode(SSL *conn, int total, int conc, const char *path) {
             unsigned char tmp[8192];
             size_t n = 0;
             int r = SSL_read_ex(streams[i], tmp, sizeof(tmp), &n);
-            if (r == 1) { i++; continue; }
+            if (r == 1) { total_bytes += n; i++; continue; }
             int ec = SSL_get_error(streams[i], r);
             if (ec == SSL_ERROR_WANT_READ || ec == SSL_ERROR_WANT_WRITE) {
                 i++;
@@ -473,8 +474,9 @@ static int run_load_mode(SSL *conn, int total, int conc, const char *path) {
            (double)(t1.tv_nsec - t0.tv_nsec) / 1e9;
     if (secs <= 0) secs = 1e-9;
     rps = (double)done / secs;
-    printf("H3LOAD done=%d failures=%d seconds=%.4f rps=%.0f\n",
-           done, failures, secs, rps);
+    printf("H3LOAD done=%d failures=%d seconds=%.4f rps=%.0f bytes=%llu mbps=%.1f\n",
+           done, failures, secs, rps, total_bytes,
+           (double)total_bytes / secs / (1024.0 * 1024.0));
     fflush(stdout);
     return failures ? 1 : 0;
 }
@@ -809,6 +811,33 @@ int main(int argc, char **argv) {
                   a.status == 200 && a.blen == sizeof(INDEX_BODY) - 1;
         int ok2 = q2 && request_finish(conn, q2, &b) == 0 && b.status == 404;
         check(ok1 && ok2, "concurrent-two-requests");
+        if (q1) SSL_free(q1);
+        if (q2) SSL_free(q2);
+        resp_free(&a);
+        resp_free(&b);
+    }
+
+    /* Two concurrent streamed file responses on the same connection: both
+     * must stream their full bodies from separately owned file descriptors
+     * (fresh stream slots must not close another request's cached fd). */
+    {
+        const size_t flen = 160u * 1024u;
+        SSL *q1 = request_start(conn, "GET", "/stream.bin", NULL, 0, NULL, 0);
+        SSL *q2 = request_start(conn, "GET", "/stream.bin", NULL, 0, NULL, 0);
+        Resp a, b;
+        memset(&a, 0, sizeof(a));
+        memset(&b, 0, sizeof(b));
+        int ok1 = q1 && request_finish(conn, q1, &a) == 0 &&
+                  a.status == 200 && a.blen == flen;
+        int ok2 = q2 && request_finish(conn, q2, &b) == 0 &&
+                  b.status == 200 && b.blen == flen;
+        if (ok1)
+            ok1 = a.body[0] == 5 && a.body[a.blen - 1] ==
+                  (unsigned char)(((flen - 1) * 13 + 5) & 0xff);
+        if (ok2)
+            ok2 = b.body[0] == 5 && b.body[b.blen - 1] ==
+                  (unsigned char)(((flen - 1) * 13 + 5) & 0xff);
+        check(ok1 && ok2, "concurrent-two-streamed-files");
         if (q1) SSL_free(q1);
         if (q2) SSL_free(q2);
         resp_free(&a);
