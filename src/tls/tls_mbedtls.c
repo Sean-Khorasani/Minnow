@@ -508,6 +508,11 @@ int mf_tls_context_add_ocsp(MfTlsContext *ctx, unsigned site_index,
     return -1;
 }
 
+int mf_tls_context_refresh_ocsp(MfTlsContext *ctx) {
+    (void)ctx;
+    return -1;
+}
+
 int mf_tls_context_update_site_names(MfTlsContext *ctx, unsigned site_index,
                                      const SiteName *names,
                                      unsigned name_count, int is_default) {
