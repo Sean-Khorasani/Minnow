@@ -213,6 +213,8 @@ def main():
         f.write(LARGE_BODY)
     with open(os.path.join(root, 'large5m.bin'), 'wb') as f:
         f.write(bytes((i * 7 + 3) & 0xff for i in range(5 * 1024 * 1024)))
+    with open(os.path.join(root, 'stream.bin'), 'wb') as f:
+        f.write(bytes((i * 13 + 5) & 0xff for i in range(160 * 1024)))
     conf = ('workers 1\n'
             'server {\n'
             '    listen 127.0.0.1:%d\n'
