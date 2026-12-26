@@ -279,6 +279,20 @@ int http2_frame_parse(struct H2Conn *h2, const uint8_t *data, size_t len,
         out->hdr_block_len = plen;
         break;
 
+    case H2_FRAME_PRIORITY_UPDATE:
+        /* RFC 9218 §7.1: Prioritized Element ID (31 bits) + Priority Field
+         * Value ASCII string; only sent on stream 0. */
+        if (stream_id != 0)
+            return set_err(h2, H2_ERR_PROTOCOL_ERROR, 0, 0);
+        if (plen < 4)
+            return set_err(h2, H2_ERR_FRAME_SIZE_ERROR, 0, 0);
+        out->priority_element = read_be31(payload);
+        if (out->priority_element == 0)
+            return set_err(h2, H2_ERR_PROTOCOL_ERROR, 0, 0);
+        out->priority_field = payload + 4;
+        out->priority_field_len = plen - 4;
+        break;
+
     default:
         /* Unknown frame types MUST be ignored (RFC 9113 §4.1). */
         break;
