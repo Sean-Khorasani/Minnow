@@ -708,29 +708,35 @@ static int gateway_apply_request(Conn *c, const char *raw, size_t raw_len) {
         }
         snprintf(c->api_key_id, sizeof(c->api_key_id), "%s", res.api_key_id);
     }
-    if (c->site->rate_limit_count) {
+    {
         int shared = (mf_ctl && cfg.workers > 1);
         MfGateway *gw = shared ? &mf_ctl->gateway : &g_gateway;
-        int limited;
-        if (shared) mf_ctl_gateway_lock();
-        limited = mf_gateway_rate_limit(gw, c->site,
-                                        (unsigned)(c->site - cfg.sites),
-                                        c->client, c->api_key_id, now_ms(),
-                                        &res);
-        if (shared) mf_ctl_gateway_unlock();
-        if (limited) {
-            send_gateway_error(c, &res, NULL);
-            return -1;
+        if (c->site->rate_limit_count) {
+            int limited;
+            if (shared) mf_ctl_gateway_lock();
+            limited = mf_gateway_rate_limit(gw, c->site,
+                                            (unsigned)(c->site - cfg.sites),
+                                            c->client, c->api_key_id, now_ms(),
+                                            &res);
+            if (shared) mf_ctl_gateway_unlock();
+            if (limited) {
+                send_gateway_error(c, &res, NULL);
+                return -1;
+            }
         }
-    }
-    if (c->site->request_signing) {
-        if (mf_gateway_check_signature(c->site, raw, raw_len,
-                                       c->req.method.p, c->req.method.n,
-                                       c->req.target.p, c->req.target.n,
-                                       c->req.body, c->req.body_len,
-                                       (uint64_t)time(NULL), &res)) {
-            send_gateway_error(c, &res, "Minnow-Signature");
-            return -1;
+        if (c->site->request_signing) {
+            int bad;
+            if (shared) mf_ctl_gateway_lock();
+            bad = mf_gateway_check_signature(gw, c->site, raw, raw_len,
+                                             c->req.method.p, c->req.method.n,
+                                             c->req.target.p, c->req.target.n,
+                                             c->req.body, c->req.body_len,
+                                             (uint64_t)time(NULL), &res);
+            if (shared) mf_ctl_gateway_unlock();
+            if (bad) {
+                send_gateway_error(c, &res, "Minnow-Signature");
+                return -1;
+            }
         }
     }
     if (mf_gateway_has_request_transform(c->site)) {
@@ -2752,6 +2758,7 @@ struct H2Stream {
     int64_t recv_window;     /* client -> server stream window */
     int is_ws;               /* RFC 8441 Extended CONNECT websocket tunnel */
     int urgency;             /* RFC 9218 urgency 0..7 (default 3) */
+    int incremental;         /* RFC 9218 incremental flag */
     WsTunnel *ws;            /* active Extended CONNECT tunnel */
     MfClient ws_io;          /* sink/source callbacks handed to WsTunnel */
     int ws_ep_done;
@@ -2793,6 +2800,12 @@ struct H2Session {
     int close_after_flush;   /* GOAWAY sent or fatal close pending */
     int end_sent;            /* active stream END_STREAM emitted */
     int run_again;           /* READY streams remain for next tick */
+    struct {
+        int used;
+        uint32_t id;
+        int urgency;
+        int incremental;
+    } pending_prio[16];
 
     /* Abuse counters */
     unsigned rst_count;
@@ -2801,6 +2814,12 @@ struct H2Session {
 
 static int h2_flush_socket(Conn *c);
 static int h2_flush_socket_impl(Conn *c);
+static int h2_parse_priority_value(const char *v, size_t n, int *urgency,
+                                   int *incremental);
+static void h2_pending_prio_set(H2Session *s, uint32_t id, int urgency,
+                                int incremental);
+static int h2_pending_prio_take(H2Session *s, uint32_t id, int *urgency,
+                                int *incremental);
 static void h2_pump_active_body(Conn *c);
 static void h2_drive_active(Conn *c);
 
@@ -2957,6 +2976,14 @@ static H2Stream *h2_alloc_stream(Conn *c, uint32_t id) {
         st->state = H2ST_HEADERS;
         st->send_window = (int64_t)s->fr->peer_initial_window_size;
         st->recv_window = (int64_t)H2_DEFAULT_WINDOW_SIZE;
+        st->urgency = 3;
+        {
+            int pu = 3, pi = 0;
+            if (h2_pending_prio_take(s, id, &pu, &pi)) {
+                st->urgency = pu;
+                st->incremental = pi;
+            }
+        }
         s->open_count++;
         if (id > s->last_stream_id) s->last_stream_id = id;
         return st;
@@ -3639,22 +3666,96 @@ static ssize_t h2_client_write_cb(Conn *c, const char *data, size_t len) {
 
 /* ---- CONTINUATION / header block completion ---- */
 
-static int h2_hdrs_urgency(const HHeader *hdr, size_t count) {
+/* Parse an RFC 9218 Priority Field Value (Structured Fields Dictionary):
+ * members u (integer 0..7) and i (boolean). Unknown members/parameters are
+ * ignored; malformed values are rejected so callers keep prior/default
+ * priority. Returns 0 valid (defaults apply for absent members), -1 invalid. */
+static int h2_parse_priority_value(const char *v, size_t n, int *urgency,
+                                   int *incremental) {
+    size_t pos = 0;
+    int u = 3, inc = 0;
+    while (pos < n) {
+        size_t start, end, key_end, val_start, val_end;
+        while (pos < n && (v[pos] == ' ' || v[pos] == '\t' || v[pos] == ','))
+            pos++;
+        if (pos >= n) break;
+        start = pos;
+        while (pos < n && v[pos] != ',' && v[pos] != ';') pos++;
+        end = pos;
+        while (end > start && (v[end - 1] == ' ' || v[end - 1] == '\t'))
+            end--;
+        key_end = start;
+        val_start = end;
+        while (key_end < end && v[key_end] != '=') key_end++;
+        if (key_end < end) {
+            val_start = key_end + 1;
+            while (val_start < end &&
+                   (v[val_start] == ' ' || v[val_start] == '\t'))
+                val_start++;
+            val_end = end;
+            while (val_end > val_start &&
+                   (v[val_end - 1] == ' ' || v[val_end - 1] == '\t'))
+                val_end--;
+        } else {
+            val_start = val_end = end;
+        }
+        if (key_end == start) return -1;
+        if (key_end - start == 1 && v[start] == 'u') {
+            if (key_end == end || val_end - val_start != 1 ||
+                v[val_start] < '0' || v[val_start] > '7')
+                return -1;
+            u = v[val_start] - '0';
+        } else if (key_end - start == 1 && v[start] == 'i') {
+            if (key_end == end) inc = 1;
+            else if (val_end - val_start == 2 && v[val_start] == '?' &&
+                     v[val_start + 1] == '1') inc = 1;
+            else if (val_end - val_start == 2 && v[val_start] == '?' &&
+                     v[val_start + 1] == '0') inc = 0;
+            else return -1;
+        }
+        /* Skip any member parameters after ';'. */
+        while (pos < n && v[pos] == ';') {
+            pos++;
+            while (pos < n && v[pos] != ',' && v[pos] != ';') pos++;
+        }
+        if (pos < n && v[pos] == ',') pos++;
+    }
+    *urgency = u;
+    *incremental = inc;
+    return 0;
+}
+
+static void h2_pending_prio_set(H2Session *s, uint32_t id, int urgency,
+                                int incremental) {
+    size_t i, free_i = 16;
+    for (i = 0; i < 16; i++) {
+        if (s->pending_prio[i].used && s->pending_prio[i].id == id) {
+            s->pending_prio[i].urgency = urgency;
+            s->pending_prio[i].incremental = incremental;
+            return;
+        }
+        if (free_i == 16 && !s->pending_prio[i].used) free_i = i;
+    }
+    if (free_i < 16) {
+        s->pending_prio[free_i].used = 1;
+        s->pending_prio[free_i].id = id;
+        s->pending_prio[free_i].urgency = urgency;
+        s->pending_prio[free_i].incremental = incremental;
+    }
+}
+
+static int h2_pending_prio_take(H2Session *s, uint32_t id, int *urgency,
+                                int *incremental) {
     size_t i;
-    for (i = 0; i < count; i++) {
-        if (hdr[i].name_len == 8 && !memcmp(hdr[i].name, "priority", 8) &&
-            hdr[i].value) {
-            const char *v = hdr[i].value;
-            size_t n = hdr[i].value_len, k;
-            for (k = 0; k + 2 < n; k++) {
-                if (v[k] == 'u' && v[k + 1] == '=' &&
-                    v[k + 2] >= '0' && v[k + 2] <= '7' &&
-                    (k == 0 || v[k - 1] == ' ' || v[k - 1] == ','))
-                    return v[k + 2] - '0';
-            }
+    for (i = 0; i < 16; i++) {
+        if (s->pending_prio[i].used && s->pending_prio[i].id == id) {
+            *urgency = s->pending_prio[i].urgency;
+            *incremental = s->pending_prio[i].incremental;
+            s->pending_prio[i].used = 0;
+            return 1;
         }
     }
-    return 3; /* RFC 9218 default urgency */
+    return 0;
 }
 
 static void h2_finish_stream_headers(Conn *c, H2Stream *st) {
@@ -3760,7 +3861,25 @@ static void h2_finish_stream_headers(Conn *c, H2Stream *st) {
                 return;
             }
         }
-        st->urgency = h2_hdrs_urgency(hdr, count);
+        if (st->has_content_length && st->content_length > c->site->max_body) {
+            hpack_headers_free(hdr, count);
+            free(hdr);
+            h2_reject_preactive(c, st, 413, 0);
+            return;
+        }
+        st->urgency = 3;
+        st->incremental = 0;
+        for (i = 0; i < count; i++) {
+            if (hdr[i].name_len == 8 && !memcmp(hdr[i].name, "priority", 8) &&
+                hdr[i].value) {
+                int pu = 3, pi = 0;
+                if (h2_parse_priority_value(hdr[i].value, hdr[i].value_len,
+                                            &pu, &pi) == 0) {
+                    st->urgency = pu;
+                    st->incremental = pi;
+                }
+            }
+        }
         st->is_ws = is_ws;
         hpack_headers_free(st->hdrs, st->hdr_count);
         free(st->hdrs);
@@ -4234,8 +4353,24 @@ static void h2_consume_input(Conn *c) {
             break;
         }
 
+        case H2_FRAME_PRIORITY_UPDATE: {
+            int pu = 3, pi = 0;
+            if (h2_parse_priority_value((const char *)f.priority_field,
+                                        f.priority_field_len, &pu, &pi) == 0) {
+                H2Stream *pst = h2_find_stream(s, f.priority_element);
+                if (pst && pst->used) {
+                    pst->urgency = pu;
+                    pst->incremental = pi;
+                } else {
+                    h2_pending_prio_set(s, f.priority_element, pu, pi);
+                }
+            }
+            break;
+        }
+
         default:
-            /* PRIORITY and unknown extension frames ignored (RFC 9113 §4.1). */
+            /* PRIORITY and unknown extension frames ignored (RFC 9113 §4.1,
+             * RFC 9218 obsoletes the dependency tree). */
             break;
         }
     }
@@ -8019,6 +8154,10 @@ static int quic_h3_serve_bridge(void *arg, const H3Request *req,
         resp->status = 421;
         return 0;
     }
+    if (req->body_len > site->max_body) {
+        resp->status = 413;
+        return 0;
+    }
     if (req->is_connect) {
         if (req->protocol && req->protocol_len == 15 &&
             memcmp(req->protocol, "webtransport-h3", 15) == 0) {
@@ -10496,11 +10635,19 @@ static void worker_loop(void) {
     {
     int shutting_down = 0;
     uint64_t shutdown_deadline = 0;
+    uint64_t next_ocsp_refresh = 0;
     while (!shutting_down || active_conns > 0 ||
            quic_udp_shutdown_pending() > 0) {
         int timeout = -1;
         int n, i;
         mf_log_handle_reopen();
+        if (tls_ctx && now_ms() >= next_ocsp_refresh) {
+            int refreshed = mf_tls_context_refresh_ocsp(tls_ctx);
+            if (refreshed > 0)
+                mf_log(MF_LOG_INFO,
+                       "tls: refreshed OCSP staple for %d site(s)", refreshed);
+            next_ocsp_refresh = now_ms() + 500;
+        }
         if (!shutting_down && stopping) {
             shutting_down = 1;
             shutdown_deadline = now_ms() + 5000;
@@ -10559,18 +10706,17 @@ static void worker_loop(void) {
             if (path[0]) {
                 if (mf_cfg_reload(path, err, sizeof(err))) {
                     mf_log(MF_LOG_ERROR, "reload: %s", err);
-                } else if (mf_ctl && cfg.workers > 1) {
-                    /* Shared rate table: reset once per config generation. */
+                } else {
+                    /* Preserve live rate-limit buckets and HMAC replay cache
+                     * across config reloads; rules are read from the swapped
+                     * site config on each request (tokens clamp to new caps). */
                     uint64_t gen = __atomic_load_n(&mf_ctl->config_gen,
                                                     __ATOMIC_ACQUIRE);
-                    mf_ctl_gateway_lock();
-                    if (mf_ctl->gateway_reset_gen != gen) {
-                        mf_gateway_init(&mf_ctl->gateway);
+                    if (mf_ctl) {
+                        mf_ctl_gateway_lock();
                         mf_ctl->gateway_reset_gen = gen;
+                        mf_ctl_gateway_unlock();
                     }
-                    mf_ctl_gateway_unlock();
-                } else {
-                    mf_gateway_init(&g_gateway);
                 }
             }
         }
@@ -11420,6 +11566,10 @@ static void config_dump_addr(const Address *a, char *out, size_t cap) {
     char ip[INET6_ADDRSTRLEN];
     if (a->is_unix) {
         snprintf(out, cap, "unix:%.60s", a->path);
+        return;
+    }
+    if (a->is_hostname) {
+        snprintf(out, cap, "%.64s:%u", a->host, (unsigned)a->port);
         return;
     }
     if (a->ipv6) {
