@@ -17,6 +17,7 @@ Usage: python3 test/fcgi_responder.py [host:port]
 """
 import socket
 import sys
+import threading
 import time
 
 # Record type values per the FastCGI spec / official SDK.
@@ -169,6 +170,26 @@ def handle_request(sock, req_id, conn_id, req_seq, keep):
     return keep_flag
 
 
+def serve_connection(conn, conn_id):
+    req_seq = 0
+    try:
+        while True:
+            hdr = read_exact(conn, 8)
+            clen = (hdr[4] << 8) | hdr[5]
+            content = read_exact(conn, clen) if clen else b""
+            if hdr[1] != T_BEGIN_REQUEST:
+                continue
+            req_seq += 1
+            keep = bool(content[2] & 1) if len(content) >= 3 else False
+            req_id = (hdr[2] << 8) | hdr[3]
+            if not handle_request(conn, req_id, conn_id, req_seq, keep):
+                break
+    except (EOFError, ConnectionError, OSError):
+        pass
+    finally:
+        conn.close()
+
+
 def main():
     addr = sys.argv[1] if len(sys.argv) > 1 else "127.0.0.1:9000"
     host, _, port = addr.rpartition(":")
@@ -181,23 +202,8 @@ def main():
     while True:
         conn, _ = srv.accept()
         conn_id += 1
-        req_seq = 0
-        try:
-            while True:
-                hdr = read_exact(conn, 8)
-                clen = (hdr[4] << 8) | hdr[5]
-                content = read_exact(conn, clen) if clen else b""
-                if hdr[1] != T_BEGIN_REQUEST:
-                    continue
-                req_seq += 1
-                keep = bool(content[2] & 1) if len(content) >= 3 else False
-                req_id = (hdr[2] << 8) | hdr[3]
-                if not handle_request(conn, req_id, conn_id, req_seq, keep):
-                    break
-        except (EOFError, ConnectionError, OSError):
-            pass
-        finally:
-            conn.close()
+        threading.Thread(target=serve_connection, args=(conn, conn_id),
+                         daemon=True).start()
 
 
 if __name__ == "__main__":
