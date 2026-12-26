@@ -395,9 +395,23 @@ server {
               st == 401 and b'missing_signature' in b and
               'Minnow-Signature' in h.get('www-authenticate', ''),
               'status=%d headers=%s body=%r' % (st, h, b))
+        get_signed_headers = sign_headers('GET', '/', b'')
         st, h, b = raw_request(
-            18193, path='/', headers=sign_headers('GET', '/', b''))
+            18193, path='/', headers=get_signed_headers)
         check('sign-valid-get-200', st == 200, 'status=%d body=%r' % (st, b))
+        # Replay of the exact same signed request within the skew window is
+        # rejected; a fresh timestamp/signature succeeds.
+        st, h, b = raw_request(
+            18193, path='/', headers=get_signed_headers)
+        check('sign-replay-rejected',
+              st == 401 and b'replay_detected' in b,
+              'status=%d body=%r' % (st, b))
+        fresh_ts = str(int(time.time()) + 1)
+        st, h, b = raw_request(
+            18193, path='/',
+            headers=sign_headers('GET', '/', b'', ts=fresh_ts))
+        check('sign-fresh-timestamp-after-replay-200',
+              st == 200, 'status=%d body=%r' % (st, b))
 
         post_body = b'signed-post-body'
         hdrs = sign_headers('POST', '/echo/signed', post_body)
