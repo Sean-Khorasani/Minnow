@@ -26,9 +26,11 @@
 typedef struct {
     int ipv6;
     int is_unix;                 /* backend is a unix-domain socket path */
+    int is_hostname;             /* backend configured by DNS hostname */
     unsigned char v4[4];
     unsigned char v6[16];
     uint16_t port;
+    char host[MF_NAME_LEN];      /* hostname when is_hostname */
     char path[MF_PATH_LEN];      /* unix socket path (is_unix) */
 } Address;
 
