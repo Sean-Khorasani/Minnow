@@ -264,7 +264,7 @@ def main():
                   status == 200 and
                   'text/plain' in hdrs.get('content-type', '') and
                   '# TYPE minnow_requests_total counter' in body and
-                  'minnow_build_info{version="0.3"} 1' in body and
+                  'minnow_build_info{version="0.4"} 1' in body and
                   'minnow_site_state{site="0",server_name=""} 0' in body and
                   'minnow_workers 2' in body and 'minnow_up 1' in body,
                   raw[:300])
