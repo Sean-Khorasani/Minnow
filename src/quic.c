@@ -1059,6 +1059,53 @@ int quic_frame_encode_stop_sending(uint8_t *out, size_t cap, uint64_t stream_id,
     return (int)off;
 }
 
+int quic_frame_encode_new_connection_id(uint8_t *out, size_t cap,
+                                        uint64_t seq, uint64_t retire_prior_to,
+                                        const uint8_t *cid, size_t cid_len,
+                                        const uint8_t reset_token[16]) {
+    size_t off = 0;
+    if (!out || !cid || !reset_token || cid_len == 0 || cid_len > 20 ||
+        retire_prior_to > seq)
+        return -1;
+    if (qf_put(out, cap, &off, QUIC_FRAME_NEW_CONNECTION_ID) != 0 ||
+        qf_put(out, cap, &off, seq) != 0 ||
+        qf_put(out, cap, &off, retire_prior_to) != 0)
+        return -1;
+    if (cap - off < 1 + cid_len + 16) return -1;
+    out[off++] = (uint8_t)cid_len;
+    memcpy(out + off, cid, cid_len);
+    off += cid_len;
+    memcpy(out + off, reset_token, 16);
+    off += 16;
+    return (int)off;
+}
+
+int quic_frame_encode_retire_connection_id(uint8_t *out, size_t cap,
+                                           uint64_t seq) {
+    size_t off = 0;
+    if (!out) return -1;
+    if (qf_put(out, cap, &off, QUIC_FRAME_RETIRE_CONNECTION_ID) != 0 ||
+        qf_put(out, cap, &off, seq) != 0)
+        return -1;
+    return (int)off;
+}
+
+int quic_frame_encode_path_challenge(uint8_t *out, size_t cap,
+                                     const uint8_t data[8]) {
+    if (!out || !data || cap < 9) return -1;
+    out[0] = QUIC_FRAME_PATH_CHALLENGE;
+    memcpy(out + 1, data, 8);
+    return 9;
+}
+
+int quic_frame_encode_path_response(uint8_t *out, size_t cap,
+                                    const uint8_t data[8]) {
+    if (!out || !data || cap < 9) return -1;
+    out[0] = QUIC_FRAME_PATH_RESPONSE;
+    memcpy(out + 1, data, 8);
+    return 9;
+}
+
 int quic_frame_encode_datagram(uint8_t *out, size_t cap,
                                const uint8_t *data, size_t len, int with_len) {
     size_t off = 0;
