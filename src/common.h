@@ -15,7 +15,7 @@
 #define MF_PREFETCH(p) ((void)0)
 #endif
 
-#define MF_VERSION "0.2"
+#define MF_VERSION "0.3"
 #define MF_MAX_ROUTES 64
 #define MF_NAME_LEN 128
 #define MF_PATH_LEN 1024
