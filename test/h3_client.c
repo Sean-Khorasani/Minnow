@@ -14,6 +14,7 @@
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include <unistd.h>
+#include <time.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -420,6 +421,64 @@ static void test_server_streams(void) {
     check(ok_enc && ok_dec, "server-qpack-unistreams");
 }
 
+/* Throughput load mode: keep `conc` HTTP/3 GET streams in flight for `total`
+ * requests (server headers/body drained without decoding) and print one
+ * H3LOAD rps=... line. Used by test/protocol_bench.py. */
+static int run_load_mode(SSL *conn, int total, int conc, const char *path) {
+    SSL *streams[256];
+    int nactive = 0, started = 0, done = 0, failures = 0;
+    struct timespec t0, t1;
+    double secs, rps;
+    if (total <= 0 || conc <= 0 || conc > (int)(sizeof(streams) /
+                                                sizeof(streams[0]))) {
+        check(0, "h3-load-args");
+        return 1;
+    }
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    while (done < total && failures < 64) {
+        while (nactive < conc && started < total) {
+            SSL *r = request_start(conn, "GET", path, NULL, 0, NULL, 0);
+            if (!r) { failures++; started++; break; }
+            streams[nactive++] = r;
+            started++;
+        }
+        SSL_handle_events(conn);
+        pump_incoming(conn);
+        for (int i = 0; i < nactive; ) {
+            unsigned char tmp[8192];
+            size_t n = 0;
+            int r = SSL_read_ex(streams[i], tmp, sizeof(tmp), &n);
+            if (r == 1) { i++; continue; }
+            int ec = SSL_get_error(streams[i], r);
+            if (ec == SSL_ERROR_WANT_READ || ec == SSL_ERROR_WANT_WRITE) {
+                i++;
+                continue;
+            }
+            if (ec == SSL_ERROR_ZERO_RETURN) {
+                done++;
+            } else {
+                /* A stream reset/close is a failed exchange for load stats. */
+                done++;
+                failures++;
+            }
+            SSL_free(streams[i]);
+            streams[i] = streams[--nactive];
+        }
+        if (nactive == 0 && started >= total) break;
+        if (nactive == 0 && started < total) usleep(200);
+    }
+    while (nactive > 0) SSL_free(streams[--nactive]);
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    secs = (double)(t1.tv_sec - t0.tv_sec) +
+           (double)(t1.tv_nsec - t0.tv_nsec) / 1e9;
+    if (secs <= 0) secs = 1e-9;
+    rps = (double)done / secs;
+    printf("H3LOAD done=%d failures=%d seconds=%.4f rps=%.0f\n",
+           done, failures, secs, rps);
+    fflush(stdout);
+    return failures ? 1 : 0;
+}
+
 /* Graceful-shutdown GOAWAY probe mode: make one request, tell the harness
  * we are ready, then wait for the server control stream GOAWAY frame. */
 static int run_goaway_mode(SSL *conn) {
@@ -500,6 +559,16 @@ int main(int argc, char **argv) {
     unsigned int sellen = 0;
     SSL_get0_alpn_selected(conn, &sel, &sellen);
     check(sel && sellen == 2 && memcmp(sel, "h3", 2) == 0, "alpn-h3");
+    if (argc > 3 && !strcmp(argv[2], "load")) {
+        int total = atoi(argv[3]);
+        int conc = argc > 4 ? atoi(argv[4]) : 8;
+        const char *path = argc > 5 ? argv[5] : "/index.html";
+        int lrc = run_load_mode(conn, total, conc, path);
+        SSL_free(conn);
+        SSL_CTX_free(ctx);
+        BIO_ADDR_free(sa);
+        return lrc;
+    }
     qpack_decoder_init(&g_qdec, 1024);
     g_qdec_ready = 1;
 
