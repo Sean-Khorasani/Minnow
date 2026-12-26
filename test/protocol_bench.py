@@ -64,6 +64,19 @@ def free_port(kind=socket.SOCK_STREAM):
     return p
 
 
+def free_port_both():
+    for _ in range(50):
+        p = free_port(socket.SOCK_DGRAM)
+        t = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            t.bind(('127.0.0.1', p))
+            t.close()
+            return p
+        except OSError:
+            t.close()
+    return free_port()
+
+
 def wait_port(port, proc, timeout=8.0):
     end = time.time() + timeout
     while time.time() < end:
@@ -356,6 +369,69 @@ http {
                 stop_proc(nproc, [nport])
         else:
             skip('nginx-h2-tls-compare', 'h2load or nginx not installed')
+
+        # Optional Caddy HTTP/3 comparison using the same OpenSSL h3 client.
+        caddy = os.environ.get('CADDY') or shutil.which('caddy')
+        if not caddy:
+            cand = os.path.expanduser('~/.local/bin/caddy')
+            if os.path.isfile(cand) and os.access(cand, os.X_OK):
+                caddy = cand
+        client = locals().get('client')
+        if caddy and client:
+            cport = free_port_both()
+            cdir = os.path.join(TMP, 'caddy')
+            os.makedirs(os.path.join(cdir, 'data'), exist_ok=True)
+            os.makedirs(os.path.join(cdir, 'config'), exist_ok=True)
+            cconf = os.path.join(TMP, 'Caddyfile')
+            with open(cconf, 'w') as f:
+                f.write('''{
+    auto_https off
+    admin off
+    storage file_system %s/data
+}
+:%d {
+    tls %s %s
+    root * %s
+    file_server
+}
+''' % (cdir, cport, CERT, KEY, root))
+            cenv = dict(os.environ)
+            cenv['XDG_DATA_HOME'] = os.path.join(cdir, 'data')
+            cenv['XDG_CONFIG_HOME'] = os.path.join(cdir, 'config')
+            clf = open(os.path.join(TMP, 'caddy.log'), 'wb')
+            cproc = subprocess.Popen([caddy, 'run', '--config', cconf,
+                                      '--adapter', 'caddyfile'],
+                                     stdout=clf, stderr=clf,
+                                     start_new_session=True, env=cenv)
+            PROCS.append(cproc)
+            try:
+                if wait_port(cport, cproc, 15):
+                    for key, path, total, conc in (
+                            ('caddy_h3_1k_c8', '/index.html', 10000, 8),
+                            ('caddy_h3_64k_c8', '/medium.bin', 500, 8),
+                            ('caddy_h3_1m_c8', '/large.bin', 100, 8)):
+                        vals = []
+                        mbps = []
+                        for _ in range(max(1, args.rounds)):
+                            r = run_h3_load(client, cport, total, conc, path)
+                            vals.append(r['rps'])
+                            mbps.append(r['mbps'])
+                        results[key] = median_run(vals)
+                        if '64k' in key or '1m' in key:
+                            results[key + '_mbps'] = median_run(mbps)
+                        ok(key, 'rps=%.0f%s' %
+                           (median_run(vals),
+                            (' mbps=%.1f' % median_run(mbps))
+                            if ('64k' in key or '1m' in key) else ''))
+                else:
+                    skip('caddy-h3-compare', 'caddy failed to start')
+            except Exception as e:
+                skip('caddy-h3-compare', str(e)[:160])
+            finally:
+                stop_proc(cproc, [cport])
+                clf.close()
+        else:
+            skip('caddy-h3-compare', 'caddy or OpenSSL 4 client unavailable')
     finally:
         stop_proc(proc, [h1_port, tls_port, quic_port])
         for p in list(PROCS):
