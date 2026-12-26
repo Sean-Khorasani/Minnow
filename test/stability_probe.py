@@ -146,6 +146,20 @@ def signed_headers(method='GET', path='/', body=b'', keyid='soak-sign',
             ('X-MF-Signature', 'v1=' + sig)]
 
 
+_signed_seq = None
+
+
+def signed_req(path='/', **kw):
+    """Return (target_with_unique_nonce, signed_headers) for one request."""
+    global _signed_seq
+    if _signed_seq is None:
+        import itertools
+        _signed_seq = itertools.count(1)
+    target = path + ('&' if '?' in path else '?') + \
+        'soak_sig=%d' % next(_signed_seq)
+    return target, signed_headers(path=target, **kw)
+
+
 def proc_tree_pids(root_pid):
     pids = {root_pid}
     changed = True
@@ -398,8 +412,8 @@ def main():
         # --- gateway auth + signing ---
         st, hdr, body, _ = request(p2, path='/')
         check('gateway-missing-key-401', st == 401, 'status=%d' % st)
-        st, hdr, body, _ = request(
-            p2, path='/', headers=signed_headers())
+        tgt, hdr = signed_req()
+        st, hdr, body, _ = request(p2, path=tgt, headers=hdr)
         check('gateway-missing-api-key-401',
               st == 401 and b'missing_api_key' in body,
               'status=%d body=%r' % (st, body[:100]))
@@ -408,8 +422,9 @@ def main():
         check('gateway-missing-signature-401',
               st == 401 and b'missing_signature' in body,
               'status=%d body=%r' % (st, body[:100]))
-        sig_hdrs = signed_headers() + [('X-API-Key', 'secret-soak')]
-        st, hdr, body, _ = request(p2, path='/', headers=sig_hdrs)
+        tgt, sig = signed_req()
+        sig_hdrs = sig + [('X-API-Key', 'secret-soak')]
+        st, hdr, body, _ = request(p2, path=tgt, headers=sig_hdrs)
         check('gateway-signed-ok',
               st == 200 and body == INDEX and
               hdr.get('x-stability-version') == 'v1' and
@@ -431,9 +446,10 @@ def main():
                               ('secret-soak', 'soak'),
                               ('secret-soak2', 'soak2'),
                               ('secret-soak', 'soak')):
-                gh = signed_headers() + [('X-API-Key', key)]
+                tgt, hdr = signed_req()
+                gh = hdr + [('X-API-Key', key)]
                 last_st, last_hdr, last_body, _ = request(
-                    p2, path='/', headers=gh, sock=gs)
+                    p2, path=tgt, headers=gh, sock=gs)
                 last_rid = last_hdr.get('x-request-id', '')
                 last_key = last_hdr.get('x-stability-key', '')
                 if (last_st != 200 or last_body != INDEX or
@@ -739,8 +755,9 @@ def main():
               'initial_vary=%s updated=%s' % (initial_vary, p3_updated))
         p2_ver = ''
         for _ in range(30):
-            sig_hdrs = signed_headers() + [('X-API-Key', 'secret-soak')]
-            st, hdr, body, _ = request(p2, path='/', headers=sig_hdrs)
+            tgt, sig = signed_req()
+            sig_hdrs = sig + [('X-API-Key', 'secret-soak')]
+            st, hdr, body, _ = request(p2, path=tgt, headers=sig_hdrs)
             p2_ver = hdr.get('x-stability-version', '')
             if p2_ver == 'v2':
                 break
@@ -852,9 +869,10 @@ def main():
             check('warmup-static-' + path.strip('/'),
                   request(p1, path=path, timeout=8)[0] == 200)
         check('warmup-proxy', request(p1, path='/proxy/fast')[0] == 200)
+        tgt, sig = signed_req()
         check('warmup-gateway',
-              request(p2, path='/',
-                      headers=signed_headers() + [('X-API-Key', 'secret-soak')]
+              request(p2, path=tgt,
+                      headers=sig + [('X-API-Key', 'secret-soak')]
                       )[0] == 200)
         check('warmup-site3', request(p3, path='/')[0] == 200)
         time.sleep(0.3)
@@ -955,14 +973,16 @@ def main():
                             if st != 200 or body != b'':
                                 raise AssertionError('head')
                         elif r < 0.93:
-                            h = signed_headers() + [('X-API-Key', 'secret-soak')]
-                            st, hdr, body = c2.do('/', headers=h)
+                            tgt, sh = signed_req()
+                            h = sh + [('X-API-Key', 'secret-soak')]
+                            st, hdr, body = c2.do(tgt, headers=h)
                             ver = hdr.get('x-stability-version', '')
                             if st != 200 or body != INDEX or ver not in ('v2', 'v3'):
                                 raise AssertionError('gateway %d %s' % (st, ver))
                             seen_versions.add(ver)
                         elif r < 0.97:
-                            st, hdr, body = c2.do('/', headers=signed_headers())
+                            tgt, sh = signed_req()
+                            st, hdr, body = c2.do(tgt, headers=sh)
                             if st != 401:
                                 raise AssertionError('gateway401')
                         else:
@@ -1021,8 +1041,9 @@ def main():
         time.sleep(0.4)
         v3_ok = False
         for _ in range(20):
-            h = signed_headers() + [('X-API-Key', 'secret-soak')]
-            st, hdr, body, _ = request(p2, path='/', headers=h)
+            tgt, sh = signed_req()
+            h = sh + [('X-API-Key', 'secret-soak')]
+            st, hdr, body, _ = request(p2, path=tgt, headers=h)
             if hdr.get('x-stability-version') == 'v3':
                 v3_ok = True
                 break
@@ -1119,8 +1140,9 @@ def main():
         time.sleep(0.5)
         rl_codes = []
         for _ in range(12):
-            h = signed_headers() + [('X-API-Key', 'secret-soak')]
-            rl_codes.append(request(p2, path='/', headers=h)[0])
+            tgt, sh = signed_req()
+            h = sh + [('X-API-Key', 'secret-soak')]
+            rl_codes.append(request(p2, path=tgt, headers=h)[0])
         check('shared-rate-limit-across-workers',
               rep.startswith('OK') and rl_codes.count(200) == 5 and
               rl_codes.count(429) == 7,
