@@ -408,7 +408,9 @@ server {
             rpss, mss = [], []
             for _ in range(2):
                 r, m = run_signed_wrk(wrk, SIGN_PORT, '/index.html',
-                                      duration=1.0, conns=20)
+                                      duration=1.0, conns=20,
+                                      keyid='perf-sign',
+                                      secret='perf-sign-secret')
                 rpss.append(r)
                 mss.append(m)
             results['signing_rps'] = med3(rpss)
