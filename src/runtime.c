@@ -205,6 +205,56 @@ void mf_ctl_gateway_unlock(void) {
     if (mf_ctl) ctl_spin_unlock(&mf_ctl->gateway_lock);
 }
 
+static MfReplayEntry local_replay[MF_REPLAY_ENTRIES];
+static volatile uint32_t local_replay_lock;
+
+static uint32_t replay_hash(const uint8_t id[32]) {
+    uint32_t h = 2166136261u;
+    size_t i;
+    for (i = 0; i < 32; i++) {
+        h ^= id[i];
+        h *= 16777619u;
+    }
+    return h;
+}
+
+int mf_replay_check_record(const uint8_t id[32], uint64_t now_ms,
+                           uint64_t max_age_ms) {
+    MfReplayEntry *tab;
+    volatile uint32_t *lock;
+    uint32_t base;
+    size_t i;
+    int rc = -1;
+    if (!id || max_age_ms == 0) return -1;
+    if (mf_ctl) {
+        tab = mf_ctl->replay;
+        lock = &mf_ctl->replay_lock;
+    } else {
+        tab = local_replay;
+        lock = &local_replay_lock;
+    }
+    base = replay_hash(id) % MF_REPLAY_ENTRIES;
+    ctl_spin_lock(lock);
+    for (i = 0; i < MF_REPLAY_ENTRIES; i++) {
+        MfReplayEntry *e = &tab[(base + i) % MF_REPLAY_ENTRIES];
+        uint32_t used = __atomic_load_n(&e->used, __ATOMIC_RELAXED);
+        if (!used || (e->seen_ms <= now_ms &&
+                      now_ms - e->seen_ms > max_age_ms)) {
+            memcpy(e->id, id, 32);
+            e->seen_ms = now_ms;
+            __atomic_store_n(&e->used, 1u, __ATOMIC_RELAXED);
+            rc = 0;
+            break;
+        }
+        if (memcmp(e->id, id, 32) == 0) {
+            rc = -1; /* replay detected */
+            break;
+        }
+    }
+    ctl_spin_unlock(lock);
+    return rc;
+}
+
 /* Protects the connection free list, row lifecycle and per-site active
  * counters across workers.  The previous lock-free Treiber stack was
  * vulnerable to ABA/lost slots under multi-worker churn (leaked
